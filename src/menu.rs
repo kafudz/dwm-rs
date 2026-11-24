@@ -57,6 +57,8 @@ const ASCII_P: u32 = 0x0070;
 const ASCII_U: u32 = 0x0075;
 const ASCII_W: u32 = 0x0077;
 
+/// Space below the final visible row.
+const LIST_PADDING: u32 = 4;
 /// Blank rows between application entries.
 const ROW_GAP: u32 = 8;
 /// Padding inside each application row, above and below the text.
@@ -748,6 +750,16 @@ fn menu_rect(area: Rect, screen_width: u32, screen_height: u32) -> (i16, i16, u1
     )
 }
 
+/// Height that fits all current results, capped by the monitor. One empty row
+/// is kept so the prompt never collapses while a query has no matches.
+fn desired_height(result_count: usize, input_h: u32, row_h: u32, max_height: u32) -> u32 {
+    let list_top = input_h.saturating_add(LIST_PADDING);
+    let rows = result_count.max(1) as u32;
+    let needed = list_top.saturating_add(rows.saturating_mul(row_h));
+    let minimum = list_top.saturating_add(row_h);
+    needed.clamp(minimum.min(max_height), max_height)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     conn: &RustConnection,
@@ -807,19 +819,6 @@ fn draw(
         prompt,
         colors.norm_fg,
     );
-    if state.query.is_empty() {
-        font.draw_text_at(
-            pixels,
-            width,
-            height,
-            query_x,
-            6,
-            query_width,
-            0,
-            "type to search",
-            colors.norm_border,
-        );
-    }
     font.draw_text_at(
         pixels,
         width,
@@ -844,18 +843,7 @@ fn draw(
             colors.norm_fg,
         );
     }
-    FontSet::fill_rect(
-        pixels,
-        width,
-        height,
-        4,
-        input_h as i32 - 2,
-        width - 8,
-        1,
-        colors.norm_border,
-    );
-
-    let visible_rows = height.saturating_sub(input_h + 4) / row_h;
+    let visible_rows = height.saturating_sub(input_h + LIST_PADDING) / row_h;
     let item_h = row_h.saturating_sub(ROW_GAP);
     for (row, &idx) in state
         .ranked
@@ -915,13 +903,21 @@ fn menu_loop(
     root_depth: u8,
     input_h: u32,
     row_h: u32,
-    visible_rows: usize,
+    max_height: u32,
 ) -> Result<()> {
     let mut state = MenuState::new(apps);
     let mut pixels = Vec::new();
     let mut image = None;
+    let mut current_height = height;
+    let visible_rows =
+        (max_height.saturating_sub(input_h.saturating_add(LIST_PADDING)) / row_h) as usize;
 
     loop {
+        let next_height = desired_height(state.ranked.len(), input_h, row_h, max_height);
+        if next_height != current_height {
+            conn.configure_window(window, &ConfigureWindowAux::new().height(next_height))?;
+            current_height = next_height;
+        }
         draw(
             conn,
             gc,
@@ -933,7 +929,7 @@ fn menu_loop(
             prompt,
             font,
             width,
-            height,
+            current_height,
             root_depth,
             input_h,
             row_h,
@@ -1079,12 +1075,12 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
         u32::from(screen.height_in_pixels),
     );
     let width = u32::from(width_u16);
-    let height = u32::from(height_u16);
+    let max_height = u32::from(height_u16);
 
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(15.0))?;
     let row_h = font.height + ROW_PADDING * 2 + ROW_GAP;
     let input_h = row_h + 12;
-    let visible_rows = height.saturating_sub(input_h + 4) / row_h;
+    let initial_height = desired_height(apps.len(), input_h, row_h, max_height);
 
     let previous_focus = conn.get_input_focus()?.reply()?;
     let gc = conn.generate_id()?;
@@ -1097,7 +1093,7 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
         x,
         y,
         width_u16,
-        height_u16,
+        initial_height as u16,
         0,
         WindowClass::INPUT_OUTPUT,
         screen.root_visual,
@@ -1153,11 +1149,11 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
         &font,
         &keymap(&conn)?,
         width,
-        height,
+        initial_height,
         screen.root_depth,
         input_h,
         row_h,
-        visible_rows as usize,
+        max_height,
     );
 
     conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
@@ -1267,6 +1263,20 @@ Terminal=false
         let (x, _, width, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080);
         assert_eq!(width, 400);
         assert_eq!(x, 760);
+    }
+
+    #[test]
+    fn menu_height_tracks_result_count() {
+        let three = desired_height(3, 50, 40, 560);
+        let one = desired_height(1, 50, 40, 560);
+        let none = desired_height(0, 50, 40, 560);
+        let many = desired_height(100, 50, 40, 560);
+        assert_eq!(three, 50 + 4 + 3 * 40);
+        assert_eq!(one, 50 + 4 + 40);
+        assert_eq!(none, one);
+        assert_eq!(many, 560);
+        assert_eq!(desired_height(3, 50, 40, 70), 70);
+        assert!(one < three && three < many);
     }
 
     #[test]

@@ -73,10 +73,12 @@ The WM and `dwmstatus` share three X11 contracts:
 short-lived child of the WM, so the WM keeps servicing X events while the menu
 owns the keyboard.
 
-The window is 400 px wide and centered on the focused monitor. Entries are
-rebuilt on every launch from XDG `.desktop` files or `PATH` executables, with
-vertical padding and blank space between rows. The mode-aware prompt is an
-editable text field with a visible caret: type to filter, use Left/Right and
+The window is 400 px wide and centered on the focused monitor. Its height
+follows the number of matching entries, up to the available screen height.
+Entries are rebuilt on every launch from XDG `.desktop` files or `PATH`
+executables, with vertical padding and blank space between rows. The mode-aware
+prompt is a clean editable text field with a visible caret and no divider line:
+type to filter, use Left/Right and
 Home/End to move inside the prompt, Backspace/Delete/Ctrl+U/Ctrl+K/Ctrl+W to
 edit it, and Up/Down, Page Up/Down, Tab or Ctrl+N/P to move through results.
 Clicking a row launches it directly. Executables are started with `Command`,
