@@ -79,6 +79,9 @@ pub struct Wm {
     /// Last observed geometry of the dwmstatus panels, used to ignore
     /// Map/ConfigureNotify events that changed nothing.
     panel_snapshot: Vec<PanelWindow>,
+    /// A root-window click grab is installed while a dismissible popup is
+    /// mapped, so a click outside it can close it.
+    popup_grab: bool,
 }
 
 impl Wm {
@@ -219,6 +222,7 @@ impl Wm {
             last_reap: Instant::now(),
             deferred_events: VecDeque::new(),
             panel_snapshot: Vec::new(),
+            popup_grab: false,
         };
 
         wm.create_bar_windows()?;
@@ -566,7 +570,7 @@ impl Wm {
             geom.width as u32,
             geom.height as u32,
         );
-        let (_, class) = self.atoms.get_wm_class(&self.conn, window);
+        let (instance, class) = self.atoms.get_wm_class(&self.conn, window);
         if cfg!(feature = "dwmstatus") && status_panel::is_panel_class(&class) {
             // The panel is override-redirect and paints itself over the bar.
             return Err(anyhow!("dwmstatus panel is not managed by the WM"));
@@ -621,6 +625,12 @@ impl Wm {
         client.is_floating = result.floating || trans.is_some() || is_dock || is_dialog;
         client.is_status_panel = false;
         client.is_status_popup = is_status_popup;
+        client.dismiss_on_outside_click = is_status_popup
+            || self
+                .config
+                .dismiss_classes
+                .iter()
+                .any(|name| *name == class || *name == instance);
         client.never_focus = is_dock;
         client.hints = read_size_hints(&self.atoms, &self.conn, window);
         client.is_fixed = client.hints.is_fixed();
@@ -699,6 +709,7 @@ impl Wm {
             .ok();
         self.arrange(mon_idx);
         self.focus(key);
+        self.sync_popup_grab();
         let _ = self.update_client_list();
         Ok(key)
     }
@@ -721,6 +732,7 @@ impl Wm {
         if was_focused {
             self.focus_visible();
         }
+        self.sync_popup_grab();
         let _ = self.update_client_list();
         let _ = self.update_focus();
     }
@@ -1519,11 +1531,9 @@ impl Wm {
 
     // ------------------------------------------------------------ lifecycle
 
-    pub fn kill_client(&mut self) {
-        let Some(key) = self.focused_client() else {
-            return;
-        };
-        let window = self.clients[key].window;
+    /// Ask `window` to close with `WM_DELETE_WINDOW`. Returns `false`, having
+    /// sent nothing, when the client does not support the protocol.
+    fn request_close(&self, window: Window) -> bool {
         let supports_delete = self
             .atoms
             .get_u32(&self.conn, window, self.atoms.wm_protocols)
@@ -1538,9 +1548,89 @@ impl Wm {
                 .send_event(false, window, EventMask::NO_EVENT, event)
                 .ok();
             self.conn.flush().ok();
-        } else {
+        }
+        supports_delete
+    }
+
+    pub fn kill_client(&mut self) {
+        let Some(key) = self.focused_client() else {
+            return;
+        };
+        let window = self.clients[key].window;
+        if !self.request_close(window) {
             self.conn.kill_client(window).ok();
         }
+    }
+
+    // -------------------------------------------------------------- popups
+
+    pub fn popup_grab_active(&self) -> bool {
+        self.popup_grab
+    }
+
+    /// Install or remove the root click grab depending on whether a dismissible
+    /// popup is currently mapped. The grab is synchronous: every click is
+    /// frozen until the handler has replayed it to the application below, so
+    /// ordinary clicks still work while a popup is open.
+    pub(crate) fn sync_popup_grab(&mut self) {
+        let wanted = self
+            .clients
+            .iter()
+            .any(|(_, c)| c.dismiss_on_outside_click && c.is_mapped);
+        if wanted == self.popup_grab {
+            return;
+        }
+        if wanted {
+            self.popup_grab = self
+                .conn
+                .grab_button(
+                    false,
+                    self.root,
+                    EventMask::BUTTON_PRESS,
+                    GrabMode::SYNC,
+                    GrabMode::ASYNC,
+                    x11rb::NONE,
+                    x11rb::NONE,
+                    ButtonIndex::ANY,
+                    ModMask::ANY,
+                )
+                .is_ok();
+        } else {
+            self.conn
+                .ungrab_button(ButtonIndex::ANY, self.root, ModMask::ANY)
+                .ok();
+            self.popup_grab = false;
+        }
+    }
+
+    /// Whether a click on top-level `window` counts as "inside" a popup: the
+    /// popup itself, or the dwmstatus panel that toggles it (closing the popup
+    /// here would let the panel's own click immediately reopen it).
+    pub(crate) fn is_popup_window(&self, window: Window) -> bool {
+        if window == x11rb::NONE {
+            return false;
+        }
+        self.client_key(window)
+            .is_some_and(|key| self.clients[key].dismiss_on_outside_click)
+            || self.dwmstatus_class(window) == Some("panel")
+    }
+
+    /// Close every mapped dismissible popup. Clients that do not speak
+    /// `WM_DELETE_WINDOW` are unmapped, never killed: `XKillClient` would take
+    /// down the whole connection, which for a dwmstatus popup is the status bar.
+    pub(crate) fn dismiss_popups(&mut self) {
+        let windows: Vec<Window> = self
+            .clients
+            .iter()
+            .filter(|(_, c)| c.dismiss_on_outside_click && c.is_mapped)
+            .map(|(_, c)| c.window)
+            .collect();
+        for window in windows {
+            if !self.request_close(window) {
+                self.conn.unmap_window(window).ok();
+            }
+        }
+        self.conn.flush().ok();
     }
 
     pub fn quit(&mut self) {

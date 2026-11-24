@@ -64,6 +64,10 @@ pub struct Config {
     pub colors: Colors,
     pub tags: [&'static str; NUM_TAGS],
     pub rules: &'static [Rule],
+    /// `WM_CLASS` instance or class names of popup windows (besides the
+    /// `dwmstatus-popup` clock popups) that close on a click outside them, such
+    /// as the window `sysmenu` opens.
+    pub dismiss_classes: &'static [&'static str],
     pub layouts: &'static [LayoutKind],
     pub master_factor: f32,
     pub master_count: usize,
@@ -366,6 +370,7 @@ pub const DEFAULT_CONFIG: Config = Config {
             monitor: None,
         },
     ],
+    dismiss_classes: &["sysmenu"],
     layouts: &[LayoutKind::Tile, LayoutKind::Floating, LayoutKind::Monocle],
     master_factor: 0.50,
     master_count: 1,
@@ -465,6 +470,11 @@ mod tests {
             .any(|r| r.class == Some("dwmstatus-popup") && r.floating));
         assert!(!DEFAULT_CONFIG.keys.is_empty());
         assert!(!DEFAULT_CONFIG.buttons.is_empty());
+    }
+
+    #[test]
+    fn popups_close_on_outside_click() {
+        assert!(DEFAULT_CONFIG.dismiss_classes.contains(&"sysmenu"));
     }
 
     #[test]

@@ -1057,17 +1057,34 @@ fn menu_loop(
                     }
                 }
             }
-            Event::ButtonPress(e) if e.detail == 1 => {
-                let y = i32::from(e.event_y);
-                if y >= input_h as i32 {
-                    let offset = (y - input_h as i32) as u32;
-                    let row = state.scroll + offset as usize / row_h as usize;
-                    let inside_row = offset % row_h < row_h.saturating_sub(ROW_GAP);
-                    if inside_row && row < state.ranked.len() {
-                        state.selected = row;
-                        apps[state.ranked[row]].launch();
-                        break;
+            Event::ButtonPress(e) => {
+                // The pointer is grabbed, so clicks anywhere on screen arrive
+                // here. One outside the menu closes it, like Escape.
+                let inside = e.event == window
+                    && e.event_x >= 0
+                    && e.event_y >= 0
+                    && i32::from(e.event_x) < width as i32
+                    && i32::from(e.event_y) < current_height as i32;
+                if !inside {
+                    break;
+                }
+                match e.detail {
+                    1 => {
+                        let y = i32::from(e.event_y);
+                        if y >= input_h as i32 {
+                            let offset = (y - input_h as i32) as u32;
+                            let row = state.scroll + offset as usize / row_h as usize;
+                            let inside_row = offset % row_h < row_h.saturating_sub(ROW_GAP);
+                            if inside_row && row < state.ranked.len() {
+                                state.selected = row;
+                                apps[state.ranked[row]].launch();
+                                break;
+                            }
+                        }
                     }
+                    4 => state.move_selection(-1, visible_rows),
+                    5 => state.move_selection(1, visible_rows),
+                    _ => {}
                 }
             }
             _ => {}
@@ -1187,6 +1204,19 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
         eprintln!("dwm-rs menu: could not grab the keyboard; typing may not reach the menu");
     }
     conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)?;
+    // Grab the pointer too (owner_events: clicks inside still reach the menu
+    // window normally) so that a click outside can close the menu.
+    conn.grab_pointer(
+        true,
+        window,
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+        GrabMode::ASYNC,
+        GrabMode::ASYNC,
+        x11rb::NONE,
+        x11rb::NONE,
+        x11rb::CURRENT_TIME,
+    )
+    .ok();
     conn.flush()?;
 
     let result = menu_loop(
@@ -1205,6 +1235,7 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
         max_height,
     );
 
+    conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
     conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
     conn.set_input_focus(
         previous_focus.revert_to,

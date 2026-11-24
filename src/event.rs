@@ -183,6 +183,16 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
             }
         }
         Event::ButtonPress(e) => {
+            if wm.popup_grab_active() && e.event == wm.root {
+                // The popup click grab froze this press. Replay it so the
+                // application underneath still gets the click, and close the
+                // popups when it landed outside them. Scroll buttons never close.
+                wm.conn.allow_events(Allow::REPLAY_POINTER, e.time).ok();
+                if e.detail <= 3 && !wm.is_popup_window(e.child) {
+                    wm.dismiss_popups();
+                }
+                return;
+            }
             handle_button(wm, e.event, e.detail, u16::from(e.state), e.event_x as i32);
         }
         Event::ClientMessage(e) => {

@@ -118,6 +118,9 @@ pub struct Client {
     pub is_status_panel: bool,
     /// A `dwmstatus-popup` client: floated, but placed by its owner.
     pub is_status_popup: bool,
+    /// Popup-style client (clock popup, system menu) that closes when the user
+    /// clicks anywhere outside it.
+    pub dismiss_on_outside_click: bool,
     pub never_focus: bool,
     pub title: String,
 }
@@ -141,6 +144,7 @@ impl Client {
             is_mapped: false,
             is_status_panel: false,
             is_status_popup: false,
+            dismiss_on_outside_click: false,
             never_focus: false,
             title: String::new(),
         }
