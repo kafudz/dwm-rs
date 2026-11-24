@@ -5,7 +5,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, PropMode, Window};
 use x11rb::rust_connection::RustConnection;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Atoms {
     pub wm_name: Atom,
     pub wm_class: Atom,
@@ -253,11 +253,14 @@ impl Atoms {
     }
 
     /// `WM_CLASS` is a pair of NUL-separated strings: instance, class.
+    ///
+    /// Read the property exactly once. The previous implementation first ran
+    /// the generic text reader (up to two round-trips) and then re-read the
+    /// same property, tripling the round-trips for a lookup that happens for
+    /// every window event.
     pub fn get_wm_class<C: Connection>(&self, conn: &C, window: Window) -> (String, String) {
-        let raw = self.get_text(conn, window, self.wm_class);
-        // get_text trims at the first NUL; read the raw bytes to get both.
         let bytes = conn
-            .get_property(false, window, AtomEnum::WM_CLASS, self.string, 0, 1024)
+            .get_property(false, window, self.wm_class, AtomEnum::ANY, 0, 1024)
             .ok()
             .and_then(|c| c.reply().ok())
             .map(|r| r.value)
@@ -265,11 +268,11 @@ impl Atoms {
         let mut parts = bytes.split(|&b| b == 0).filter(|p| !p.is_empty());
         let instance = parts
             .next()
-            .map(|p| String::from_utf8_lossy(p).to_string())
-            .unwrap_or(raw);
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .unwrap_or_default();
         let class = parts
             .next()
-            .map(|p| String::from_utf8_lossy(p).to_string())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
             .unwrap_or_default();
         (instance, class)
     }

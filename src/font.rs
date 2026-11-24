@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use anyhow::{anyhow, Result};
 use fontdb::{Database, Family, Query};
@@ -31,11 +32,15 @@ pub fn parse_pattern(pattern: &str) -> (String, f32) {
     (family, size)
 }
 
-#[derive(Clone)]
 struct Glyph {
     metrics: Metrics,
     pixels: Vec<u8>,
 }
+
+/// Upper bound on cached glyphs. Titles and status text can contain arbitrary
+/// Unicode, so an unbounded cache would be a slow memory leak in a long-running
+/// window manager. Cleared wholesale when the limit is reached.
+const MAX_CACHED_GLYPHS: usize = 4096;
 
 /// A small font set: the requested face plus fallbacks for missing glyphs.
 pub struct FontSet {
@@ -45,7 +50,8 @@ pub struct FontSet {
     pub height: u32,
     /// Equivalent of Xft's `font->ascent`, used for the baseline.
     pub ascent: i32,
-    cache: RefCell<HashMap<char, Option<Glyph>>>,
+    /// Shared glyphs: cache hits must not copy the rasterised bitmap.
+    cache: RefCell<HashMap<char, Option<Rc<Glyph>>>>,
 }
 
 impl FontSet {
@@ -147,7 +153,7 @@ impl FontSet {
         })
     }
 
-    fn glyph(&self, c: char) -> Option<Glyph> {
+    fn glyph(&self, c: char) -> Option<Rc<Glyph>> {
         if let Some(g) = self.cache.borrow().get(&c) {
             return g.clone();
         }
@@ -156,9 +162,13 @@ impl FontSet {
                 return None;
             }
             let (metrics, pixels) = font.rasterize(c, self.px);
-            Some(Glyph { metrics, pixels })
+            Some(Rc::new(Glyph { metrics, pixels }))
         });
-        self.cache.borrow_mut().insert(c, found.clone());
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= MAX_CACHED_GLYPHS {
+            cache.clear();
+        }
+        cache.insert(c, found.clone());
         found
     }
 
@@ -201,14 +211,18 @@ impl FontSet {
         let y1 = y0 + h as i64;
         let pixel = color & 0x00ff_ffff;
 
+        let xs = x0.max(0);
+        let xe = x1.min(iw);
+        if xe <= xs {
+            return;
+        }
+        let width = img_w as usize;
         for py in y0.max(0)..y1.min(ih) {
-            for px in x0.max(0)..x1.min(iw) {
-                let idx = (py as usize)
-                    .saturating_mul(img_w as usize)
-                    .saturating_add(px as usize);
-                if let Some(slot) = buf.get_mut(idx) {
-                    *slot = pixel;
-                }
+            let row_start = py as usize * width;
+            let start = row_start + xs as usize;
+            let end = row_start + xe as usize;
+            if let Some(row) = buf.get_mut(start..end) {
+                row.fill(pixel);
             }
         }
     }
@@ -331,6 +345,15 @@ mod tests {
             let glyph = font.text_width("");
             assert!(plain > 0 && glyph > 0);
             assert!(font.text_width("TT") > plain);
+        }
+    }
+
+    #[test]
+    fn glyph_cache_hands_out_shared_bitmaps() {
+        if let Ok(font) = FontSet::load("JetBrainsMono Nerd Font:size=12") {
+            let a = font.glyph('A').expect("A should have a glyph");
+            let b = font.glyph('A').expect("A should stay cached");
+            assert!(std::rc::Rc::ptr_eq(&a, &b));
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Window-manager lifecycle and commands.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,9 @@ pub struct Wm {
     pub atoms: Atoms,
     pub config: &'static Config,
     pub clients: Slab<Client>,
+    /// Reverse index from a client window to its slab key, so event dispatch
+    /// does not have to scan every managed window.
+    client_index: HashMap<Window, usize>,
     pub monitors: Vec<Monitor>,
     pub focused_monitor: usize,
     pub bar: Bar,
@@ -48,6 +51,9 @@ pub struct Wm {
     randr: bool,
     /// Child processes spawned by key bindings; reaped by the event loop.
     children: Vec<Child>,
+    /// Reaping calls `try_wait` for every tracked child, so it is throttled
+    /// instead of running on every X event.
+    last_reap: Instant,
     /// Events that arrived while a pointer grab was active. The nested grab
     /// loop consumes motion/release events and defers everything else so the
     /// main dispatch loop still sees it.
@@ -182,6 +188,7 @@ impl Wm {
             atoms,
             config,
             clients: Slab::new(),
+            client_index: HashMap::new(),
             monitors: vec![monitor],
             focused_monitor: 0,
             bar,
@@ -191,6 +198,7 @@ impl Wm {
             running: true,
             randr,
             children: Vec::new(),
+            last_reap: Instant::now(),
             deferred_events: VecDeque::new(),
             panel_snapshot: Vec::new(),
         };
@@ -210,6 +218,9 @@ impl Wm {
             None
         };
         wm.scan()?;
+        // Panels may already be mapped when the WM starts (dwmstatus launched
+        // first), and `update_geometry` can return early when nothing changed.
+        wm.panel_snapshot = wm.status_panel_windows();
         wm.update_client_list()?;
         wm.update_focus()?;
         wm.update_status();
@@ -373,6 +384,12 @@ impl Wm {
     }
 
     fn reap_children(&mut self) {
+        // Long-lived children (terminals, panels) would otherwise cost a
+        // `waitpid` syscall on every X event for the whole session.
+        if self.last_reap.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_reap = Instant::now();
         self.children.retain_mut(|child| match child.try_wait() {
             Ok(Some(_)) => false,
             Ok(None) => true,
@@ -413,22 +430,32 @@ impl Wm {
             self.atoms.net_client_list_stacking,
             &stacking,
         )?;
-        for (_, client) in self.clients.iter() {
-            let desktop = if client.tags == 0 {
-                0
-            } else {
-                client.tags.trailing_zeros()
-            };
-            self.atoms
-                .set_u32(
-                    &self.conn,
-                    client.window,
-                    self.atoms.net_wm_desktop,
-                    &[desktop],
-                )
-                .ok();
-        }
         Ok(())
+    }
+
+    /// Update `_NET_WM_DESKTOP` for a single client after its tags changed.
+    ///
+    /// This used to be done for every client from [`Self::update_client_list`],
+    /// which is also called on focus changes: switching focus then wrote one
+    /// property per window for no reason. The value is only meaningful when the
+    /// tag assignment actually moves.
+    pub(crate) fn update_client_desktop(&self, key: usize) {
+        let Some(client) = self.clients.get(key) else {
+            return;
+        };
+        let desktop = if client.tags == 0 {
+            0
+        } else {
+            client.tags.trailing_zeros()
+        };
+        self.atoms
+            .set_u32(
+                &self.conn,
+                client.window,
+                self.atoms.net_wm_desktop,
+                &[desktop],
+            )
+            .ok();
     }
 
     pub fn update_focus(&self) -> Result<()> {
@@ -469,10 +496,10 @@ impl Wm {
     // ------------------------------------------------------------- clients
 
     pub fn client_key(&self, window: Window) -> Option<usize> {
-        self.clients
-            .iter()
-            .find(|(_, c)| c.window == window)
-            .map(|(k, _)| k)
+        self.client_index
+            .get(&window)
+            .copied()
+            .filter(|&key| self.clients.contains(key))
     }
 
     pub fn focused_client(&self) -> Option<usize> {
@@ -571,6 +598,7 @@ impl Wm {
         let key = self
             .clients
             .insert(Client::new(window, mon_idx, tags, rect));
+        self.client_index.insert(window, key);
         let client = &mut self.clients[key];
         client.is_floating = result.floating || trans.is_some() || is_dock || is_dialog;
         client.is_status_panel = false;
@@ -587,7 +615,10 @@ impl Wm {
         let is_fixed = client.is_fixed;
         client.is_floating |= is_fixed;
 
-        self.conn.change_window_attributes(
+        // The client is tracked from this point on. Later X requests report
+        // errors instead of returning early, because a half-managed entry in
+        // the slab (and its reverse index) would otherwise leak forever.
+        if let Err(err) = self.conn.change_window_attributes(
             window,
             &ChangeWindowAttributesAux::new().event_mask(
                 EventMask::ENTER_WINDOW
@@ -595,22 +626,31 @@ impl Wm {
                     | EventMask::PROPERTY_CHANGE
                     | EventMask::STRUCTURE_NOTIFY,
             ),
-        )?;
+        ) {
+            tracing::warn!("failed to select events on {window:#x}: {err}");
+        }
         self.clients[key].border_width = self.config.border_px;
-        self.conn.configure_window(
+        if let Err(err) = self.conn.configure_window(
             window,
             &ConfigureWindowAux::new().border_width(self.config.border_px as u32),
-        )?;
-        self.conn.change_window_attributes(
+        ) {
+            tracing::warn!("failed to set border width on {window:#x}: {err}");
+        }
+        if let Err(err) = self.conn.change_window_attributes(
             window,
             &ChangeWindowAttributesAux::new().border_pixel(self.config.colors.norm_border),
-        )?;
-        self.grab_buttons(key, false)?;
+        ) {
+            tracing::warn!("failed to set border colour on {window:#x}: {err}");
+        }
+        if let Err(err) = self.grab_buttons(key, false) {
+            tracing::warn!("failed to grab buttons on {window:#x}: {err}");
+        }
         if mon_idx < self.monitors.len() {
             self.attach_client(key, mon_idx, tags);
         }
         self.update_window_type(key);
         self.update_wm_hints(key);
+        self.update_client_desktop(key);
         if mon_idx < self.monitors.len() {
             let area = self.monitors[mon_idx].geometry;
             let client = &mut self.clients[key];
@@ -625,8 +665,10 @@ impl Wm {
                     .ok();
             }
         }
-        self.conn.map_window(window)?;
-        self.clients[key].is_mapped = true;
+        match self.conn.map_window(window) {
+            Ok(_) => self.clients[key].is_mapped = true,
+            Err(err) => tracing::warn!("failed to map {window:#x}: {err}"),
+        }
         self.atoms
             .set_u32_as(
                 &self.conn,
@@ -638,7 +680,7 @@ impl Wm {
             .ok();
         self.arrange(mon_idx);
         self.focus(key);
-        self.update_client_list()?;
+        let _ = self.update_client_list();
         Ok(key)
     }
 
@@ -650,6 +692,7 @@ impl Wm {
         // looks the key up in `self.clients` and would otherwise always say no,
         // leaving focus on a dead window after every close.
         let was_focused = self.focused_client() == Some(key);
+        self.client_index.remove(&window);
         let client = self.clients.remove(key);
         let mon_idx = client.monitor;
         if let Some(mon) = self.monitors.get_mut(mon_idx) {
@@ -971,6 +1014,7 @@ impl Wm {
         self.clients[key].tags = self.monitors[new].selected_tags;
         let tags = self.clients[key].tags;
         self.attach_client(key, new, tags);
+        self.update_client_desktop(key);
         self.focused_monitor = new;
         self.arrange(old);
         self.arrange(new);
@@ -1030,6 +1074,7 @@ impl Wm {
         }
         self.clients[key].tags = mask & TAGMASK;
         let mon = self.clients[key].monitor;
+        self.update_client_desktop(key);
         self.focus_visible();
         self.arrange(mon);
     }
@@ -1040,6 +1085,7 @@ impl Wm {
         };
         self.clients[key].tags ^= mask & TAGMASK;
         let mon = self.clients[key].monitor;
+        self.update_client_desktop(key);
         self.arrange(mon);
     }
 
@@ -1553,7 +1599,10 @@ impl Wm {
         if !mon.showbar {
             return 0;
         }
-        status_panel::panel_width(mon.bar_y, self.bar.height, &self.status_panel_windows())
+        // Use the cached snapshot. Scanning root children here would happen on
+        // every bar redraw, and a redraw is triggered by panel events, so the
+        // scan would feed itself.
+        status_panel::panel_width(mon.bar_y, self.bar.height, &self.panel_snapshot)
     }
 
     /// Width reserved for the tray on one monitor. Upstream's
@@ -1591,46 +1640,39 @@ impl Wm {
     }
 
     /// Read the root window name, falling back to a fixed label.
+    fn read_status_text(&self) -> String {
+        let wm_name = self
+            .atoms
+            .get_text_opt(&self.conn, self.root, self.atoms.wm_name);
+        let net_wm_name = self
+            .atoms
+            .get_text_opt(&self.conn, self.root, self.atoms.net_wm_name);
+        let fallback = format!("dwm-rs {}", env!("CARGO_PKG_VERSION"));
+        status_panel::resolve_status_text(wm_name.as_deref(), net_wm_name.as_deref(), &fallback)
+    }
+
     /// Root-name change from `dwmstatus`: redraw only when the text really
     /// differs, since the status program rewrites it on a timer.
     pub fn update_status_if_changed(&mut self) {
         if !cfg!(feature = "dwmstatus") {
             return;
         }
-        let wm_name = self
-            .atoms
-            .get_text_opt(&self.conn, self.root, self.atoms.wm_name);
-        let net_wm_name = self
-            .atoms
-            .get_text_opt(&self.conn, self.root, self.atoms.net_wm_name);
-        let fallback = format!("dwm-rs {}", env!("CARGO_PKG_VERSION"));
-        let text = status_panel::resolve_status_text(
-            wm_name.as_deref(),
-            net_wm_name.as_deref(),
-            &fallback,
-        );
+        let text = self.read_status_text();
         if self.monitors.iter().all(|m| m.status_text == text) {
             return;
         }
-        self.update_status();
+        self.apply_status_text(text);
     }
 
     pub fn update_status(&mut self) {
         if !cfg!(feature = "dwmstatus") {
             return;
         }
-        let wm_name = self
-            .atoms
-            .get_text_opt(&self.conn, self.root, self.atoms.wm_name);
-        let net_wm_name = self
-            .atoms
-            .get_text_opt(&self.conn, self.root, self.atoms.net_wm_name);
-        let fallback = format!("dwm-rs {}", env!("CARGO_PKG_VERSION"));
-        let text = status_panel::resolve_status_text(
-            wm_name.as_deref(),
-            net_wm_name.as_deref(),
-            &fallback,
-        );
+        let text = self.read_status_text();
+        self.apply_status_text(text);
+    }
+
+    fn apply_status_text(&mut self, text: String) {
         for mon in &mut self.monitors {
             mon.status_text = text.clone();
         }
@@ -1664,6 +1706,25 @@ impl Wm {
         self.dwmstatus_class(window).is_some()
     }
 
+    /// Rescan root children and update the cached panel list. Returns whether
+    /// anything changed.
+    fn refresh_panel_snapshot(&mut self) -> bool {
+        let snapshot = self.status_panel_windows();
+        if snapshot == self.panel_snapshot {
+            return false;
+        }
+        self.panel_snapshot = snapshot;
+        true
+    }
+
+    /// Rebuild the panel cache after a status window disappeared.
+    pub(crate) fn rescan_status_panels(&mut self) {
+        if self.refresh_panel_snapshot() {
+            self.update_status();
+            self.raise_status_panels();
+        }
+    }
+
     /// Map/ConfigureNotify re-layout hook for the dwmstatus panel and popups.
     pub fn on_status_window_change(&mut self, window: Window) {
         if !self.is_dwmstatus_window(window) {
@@ -1672,11 +1733,9 @@ impl Wm {
         // Only react when a panel really appeared, moved or resized. Re-raising
         // panels on every event made their own restacking generate new events,
         // which pegged the CPU.
-        let snapshot = self.status_panel_windows();
-        if snapshot == self.panel_snapshot {
+        if !self.refresh_panel_snapshot() {
             return;
         }
-        self.panel_snapshot = snapshot;
         self.update_status();
         self.raise_status_panels();
     }
@@ -1973,6 +2032,9 @@ impl Wm {
             self.arrange(i);
         }
         self.update_focus()?;
+        // Panel overlap depends on each monitor's bar position, which may have
+        // moved during a hotplug.
+        self.panel_snapshot = self.status_panel_windows();
         Ok(())
     }
 
@@ -2022,7 +2084,7 @@ impl Wm {
         {
             return Ok(());
         }
-        let atoms = self.atoms.clone();
+        let atoms = self.atoms;
         if let Some(tray) = self.systray.as_mut() {
             tray.handle_dock_request(&self.conn, &atoms, icon, self.root, self.config)?;
         }
@@ -2030,7 +2092,7 @@ impl Wm {
     }
 
     pub(crate) fn update_systray_icon_state(&mut self, window: Window) {
-        let atoms = self.atoms.clone();
+        let atoms = self.atoms;
         if let Some(tray) = self.systray.as_mut() {
             if let Err(err) = tray.update_icon_state(&self.conn, &atoms, window) {
                 tracing::warn!("failed to update tray icon state: {err}");
@@ -2039,7 +2101,7 @@ impl Wm {
     }
 
     pub(crate) fn on_systray_icon_map(&mut self, window: Window) {
-        let atoms = self.atoms.clone();
+        let atoms = self.atoms;
         if let Some(tray) = self.systray.as_mut() {
             if let Err(err) = tray.on_icon_map(&self.conn, &atoms, window) {
                 tracing::warn!("failed to activate tray icon: {err}");

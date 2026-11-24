@@ -5,9 +5,11 @@
 //! uploads the finished bar as a 24-bit `PutImage`. No C code or unsafe FFI is
 //! involved.
 
+use std::cell::RefCell;
+
 use anyhow::Result;
 use x11rb::connection::Connection;
-use x11rb::image::Image;
+use x11rb::image::{BitsPerPixel, Image, ImageOrder};
 use x11rb::protocol::xproto::{
     AtomEnum, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gcontext, PropMode, Window,
     WindowClass,
@@ -33,6 +35,11 @@ pub struct Bar {
     /// Advance width of `M`, kept for callers that need a single-cell width.
     pub char_width: u32,
     depth: u8,
+    /// Scratch frame reused across redraws so drawing a bar does not allocate a
+    /// fresh multi-kilobyte buffer every time.
+    pixel_buf: RefCell<Vec<u32>>,
+    /// Upload buffer, reused while the bar keeps the same dimensions.
+    image: RefCell<Option<Image<'static>>>,
 }
 
 impl Bar {
@@ -59,6 +66,8 @@ impl Bar {
             height,
             char_width,
             depth,
+            pixel_buf: RefCell::new(Vec::new()),
+            image: RefCell::new(None),
         })
     }
 
@@ -153,7 +162,9 @@ impl Bar {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let mut pixels = vec![c.norm_bg & 0x00ff_ffff; width as usize * height as usize];
+        let mut pixels = self.pixel_buf.borrow_mut();
+        pixels.clear();
+        pixels.resize(width as usize * height as usize, c.norm_bg & 0x00ff_ffff);
 
         let textw = |text: &str| self.text_width(text);
         let text_box =
@@ -258,19 +269,83 @@ impl Bar {
             );
         }
 
-        let mut image =
-            Image::allocate_native(width as u16, height as u16, self.depth, conn.setup())?;
-        for (i, &pixel) in pixels.iter().enumerate() {
-            image.put_pixel(
-                (i % width as usize) as u16,
-                (i / width as usize) as u16,
-                pixel,
-            );
+        let mut image = self.image.borrow_mut();
+        let needs_buffer = image
+            .as_ref()
+            .is_none_or(|img| img.width() != width as u16 || img.height() != height as u16);
+        if needs_buffer {
+            *image = Some(Image::allocate_native(
+                width as u16,
+                height as u16,
+                self.depth,
+                conn.setup(),
+            )?);
         }
+        let image = image.as_mut().expect("image buffer was just allocated");
+        write_pixels(image, pixels.as_slice());
         let _ = image.put(conn, monitor.bar_window, self.gc, 0, 0)?;
         atoms.delete(conn, monitor.bar_window, atoms.net_wm_name)?;
-        conn.flush()?;
         Ok(())
+    }
+}
+
+/// Copy a 24-bit frame into an X11 `Image` in the server's native layout.
+///
+/// `Image::put_pixel` recomputes the stride and re-checks the `Cow` on every
+/// call; doing that once per row instead of once per pixel is measurably
+/// cheaper for a full-width bar. The common 32/24-bpp layouts are written in
+/// bulk; anything else falls back to the correctness-first path.
+fn write_pixels(image: &mut Image<'_>, pixels: &[u32]) {
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    if width == 0 || height == 0 || pixels.len() < width * height {
+        return;
+    }
+    let row_bytes = image.data().len() / height;
+    let order = image.byte_order();
+    match image.bits_per_pixel() {
+        BitsPerPixel::B32 => {
+            let data = image.data_mut();
+            for y in 0..height {
+                let src = &pixels[y * width..(y + 1) * width];
+                let start = y * row_bytes;
+                let row = &mut data[start..start + width * 4];
+                for (dst, &pixel) in row.chunks_exact_mut(4).zip(src) {
+                    let bytes = match order {
+                        ImageOrder::LsbFirst => pixel.to_le_bytes(),
+                        ImageOrder::MsbFirst => pixel.to_be_bytes(),
+                    };
+                    dst.copy_from_slice(&bytes);
+                }
+            }
+        }
+        BitsPerPixel::B24 => {
+            let data = image.data_mut();
+            for y in 0..height {
+                let src = &pixels[y * width..(y + 1) * width];
+                let start = y * row_bytes;
+                let row = &mut data[start..start + width * 3];
+                for (dst, &pixel) in row.chunks_exact_mut(3).zip(src) {
+                    let bytes = match order {
+                        ImageOrder::LsbFirst => {
+                            [pixel as u8, (pixel >> 8) as u8, (pixel >> 16) as u8]
+                        }
+                        ImageOrder::MsbFirst => {
+                            [(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8]
+                        }
+                    };
+                    dst.copy_from_slice(&bytes);
+                }
+            }
+        }
+        _ => {
+            for y in 0..height {
+                let src = &pixels[y * width..(y + 1) * width];
+                for (x, &pixel) in src.iter().enumerate() {
+                    image.put_pixel(x as u16, y as u16, pixel);
+                }
+            }
+        }
     }
 }
 
@@ -302,5 +377,24 @@ mod tests {
         assert!(font.height > 0);
         assert!(font.text_width("T") > 0);
         assert!(font.text_width("  T") > font.text_width("T"));
+    }
+
+    #[test]
+    fn writes_pixels_in_native_byte_order() {
+        use x11rb::image::ScanlinePad;
+
+        let mut image = Image::allocate(
+            2,
+            1,
+            ScanlinePad::Pad32,
+            24,
+            BitsPerPixel::B32,
+            ImageOrder::LsbFirst,
+        );
+        write_pixels(&mut image, &[0x0011_2233, 0x00aa_bbcc]);
+        assert_eq!(
+            image.data(),
+            &[0x33, 0x22, 0x11, 0x00, 0xcc, 0xbb, 0xaa, 0x00]
+        );
     }
 }
