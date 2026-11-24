@@ -1833,7 +1833,9 @@ impl Wm {
             .args(argv)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            // Keep stderr so menu failures reach the session log instead of
+            // vanishing (the menu child has no tracing subscriber of its own).
+            .stderr(Stdio::inherit())
             .spawn()
         {
             Ok(child) => self.children.push(child),

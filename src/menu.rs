@@ -5,19 +5,21 @@
 //! the results with `x11rb` + `fontdue`. It uses no GTK, Cairo, C helper or
 //! `unsafe` code; launching an app is a direct `Command::spawn`, not `sh -c`.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use x11rb::connection::Connection;
 use x11rb::image::Image;
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
-    GrabMode, InputFocus, PropMode, StackMode, Window, WindowClass,
+    GrabMode, GrabStatus, InputFocus, PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -501,6 +503,10 @@ fn application_dirs() -> Vec<PathBuf> {
 /// Load desktop applications from every XDG data directory.
 pub fn load_desktop_apps() -> Vec<DesktopApp> {
     let mut seen = HashSet::new();
+    // Desktop-file IDs already claimed by a higher-priority directory. A hidden
+    // entry in `~/.local/share/applications` must also mask the system file of
+    // the same name, so the ID is recorded before the entry is parsed.
+    let mut seen_ids = HashSet::new();
     let mut apps = Vec::new();
     for dir in application_dirs() {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -509,6 +515,9 @@ pub fn load_desktop_apps() -> Vec<DesktopApp> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
+                continue;
+            }
+            if !seen_ids.insert(entry.file_name()) {
                 continue;
             }
             let Ok(content) = fs::read_to_string(&path) else {
@@ -558,6 +567,15 @@ pub fn load_path_commands() -> Vec<DesktopApp> {
     apps
 }
 
+/// Case-insensitive name order that does not allocate, with the exact name as a
+/// tie-break so the result is deterministic.
+fn name_order(a: &str, b: &str) -> Ordering {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+        .then_with(|| a.cmp(b))
+}
+
 fn ranked_indices(apps: &[DesktopApp], query: &str) -> Vec<usize> {
     let mut scored: Vec<(u32, usize)> = apps
         .iter()
@@ -571,7 +589,7 @@ fn ranked_indices(apps: &[DesktopApp], query: &str) -> Vec<usize> {
         .collect();
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            .then_with(|| apps[a.1].name.cmp(&apps[b.1].name))
+            .then_with(|| name_order(&apps[a.1].name, &apps[b.1].name))
     });
     scored.into_iter().map(|(_, i)| i).collect()
 }
@@ -778,6 +796,9 @@ fn draw(
     row_h: u32,
 ) -> Result<()> {
     let colors = DEFAULT_CONFIG.colors;
+    // `resize` alone only fills *new* elements. Without clearing first, text,
+    // caret and rows from the previous frame stay on screen.
+    pixels.clear();
     pixels.resize(
         width as usize * height as usize,
         colors.norm_bg & 0x00ff_ffff,
@@ -940,7 +961,14 @@ fn menu_loop(
             Event::KeyPress(e) => {
                 let key_state = u16::from(e.state);
                 let clean = key_state & CLEANMASK;
-                let level = if key_state & (SHIFT | LOCK) != 0 {
+                // Caps Lock affects letters only; digits and punctuation must not
+                // turn into their shifted symbols.
+                let caps_letter = key_state & LOCK != 0
+                    && map
+                        .lookup(e.detail, 0)
+                        .and_then(char::from_u32)
+                        .is_some_and(char::is_alphabetic);
+                let level = if key_state & SHIFT != 0 || caps_letter {
                     1
                 } else {
                     0
@@ -1048,6 +1076,31 @@ fn menu_loop(
     Ok(())
 }
 
+/// Grab the keyboard for `window`. The shortcut that opened the menu is still
+/// held down when this process starts, and the WM's passive grab on it makes the
+/// first attempts fail with `AlreadyGrabbed`, so retry briefly and check the
+/// reply status instead of assuming the request worked.
+fn grab_keyboard(conn: &RustConnection, window: Window) -> bool {
+    for _ in 0..40 {
+        let status = conn
+            .grab_keyboard(
+                false,
+                window,
+                x11rb::CURRENT_TIME,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.status);
+        if status == Some(GrabStatus::SUCCESS) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
+}
+
 /// Run the menu event loop. The caller supplies the focused monitor geometry
 /// so the window appears in the same place as the dmenu key it replaces.
 pub fn run(invocation: MenuInvocation) -> Result<()> {
@@ -1056,7 +1109,7 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
         MenuMode::Commands => load_path_commands(),
     };
     let mut apps = apps;
-    apps.sort_by(|a, b| a.name.cmp(&b.name));
+    apps.sort_by(|a, b| name_order(&a.name, &b.name));
 
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn.setup().roots[screen_num].clone();
@@ -1130,13 +1183,9 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
         window,
         &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
     )?;
-    conn.grab_keyboard(
-        false,
-        window,
-        x11rb::CURRENT_TIME,
-        GrabMode::ASYNC,
-        GrabMode::ASYNC,
-    )?;
+    if !grab_keyboard(&conn, window) {
+        eprintln!("dwm-rs menu: could not grab the keyboard; typing may not reach the menu");
+    }
     conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)?;
     conn.flush()?;
 
@@ -1256,6 +1305,16 @@ Terminal=false
         ];
         let ranked = ranked_indices(&apps, "");
         assert_eq!(ranked, vec![1, 0]);
+    }
+
+    #[test]
+    fn names_sort_case_insensitively() {
+        let apps = vec![
+            DesktopApp::new("Zeta".into(), "z".into(), "zeta".into(), false),
+            DesktopApp::new("alpha".into(), "a".into(), "alpha".into(), false),
+            DesktopApp::new("Beta".into(), "b".into(), "beta".into(), false),
+        ];
+        assert_eq!(ranked_indices(&apps, ""), vec![1, 2, 0]);
     }
 
     #[test]
