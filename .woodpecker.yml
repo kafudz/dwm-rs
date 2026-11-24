@@ -1,0 +1,39 @@
+when:
+  - event: [push, pull_request, tag]
+    branch: [main, develop]
+
+steps:
+  fmt:
+    image: rust:1.82
+    commands:
+      - rustup component add rustfmt
+      - cargo fmt --all -- --check
+
+  clippy:
+    image: rust:1.82
+    commands:
+      - apt-get update && apt-get install -y libxcb1-dev pkg-config
+      - rustup component add clippy
+      - cargo clippy --all-targets --all-features -- -D warnings
+
+  build:
+    image: rust:1.82
+    commands:
+      - apt-get update && apt-get install -y libxcb1-dev pkg-config
+      - cargo build --release --all-features
+
+  test:
+    image: rust:1.82
+    commands:
+      - apt-get update && apt-get install -y libxcb1-dev pkg-config
+      - cargo test --all-features
+
+  unsafe-boundary:
+    image: rust:1.82
+    commands:
+      - |
+        HITS=$(grep -rln 'unsafe' src/ | grep -v '^src/systray/xcb_bridge.rs$' || true)
+        if [ -n "$HITS" ]; then
+          echo "unsafe code found outside xcb_bridge.rs: $HITS"
+          exit 1
+        fi
