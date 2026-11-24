@@ -59,6 +59,10 @@ pub struct Wm {
     client_index: HashMap<Window, usize>,
     pub monitors: Vec<Monitor>,
     pub focused_monitor: usize,
+    /// The client that actually has focus. This must not be derived from the
+    /// stack: tag changes and restarts mutate the stack before focus is
+    /// reassigned, and passive click-to-focus grabs follow this value.
+    focused: Option<usize>,
     pub bar: Bar,
     pub keymap: KeyMap,
     pub systray: Option<Systray>,
@@ -213,6 +217,7 @@ impl Wm {
             client_index: HashMap::new(),
             monitors: vec![monitor],
             focused_monitor: 0,
+            focused: None,
             bar,
             keymap,
             systray: None,
@@ -302,8 +307,12 @@ impl Wm {
     }
 
     fn grab_keys(&mut self) -> Result<()> {
-        // Clear previous grabs so MappingNotify can safely re-grab.
+        // Clear previous grabs so MappingNotify can safely re-grab. Button
+        // grabs matter too: a stale root ANY/ANY grab can preempt every
+        // client's click-to-focus grab after an exec-style restart.
         self.conn.ungrab_key(0u8, self.root, ModMask::ANY)?;
+        self.conn
+            .ungrab_button(ButtonIndex::ANY, self.root, ModMask::ANY)?;
         let locks = [0u16, LOCK, MOD2, LOCK | MOD2];
         for binding in self.config.keys {
             for keycode in self.keymap.codes_for(binding.key) {
@@ -526,12 +535,7 @@ impl Wm {
     }
 
     pub fn focused_client(&self) -> Option<usize> {
-        let mon = self.monitors.get(self.focused_monitor)?;
-        mon.stack.first().copied().filter(|&k| {
-            self.clients
-                .get(k)
-                .is_some_and(|c| c.is_visible_on(mon.selected_tags))
-        })
+        self.focused.filter(|&k| self.clients.contains(k))
     }
 
     /// Upstream's `attachaside()`: insert a client next to the first tiled
@@ -719,15 +723,17 @@ impl Wm {
         let Some(key) = self.client_key(window) else {
             return;
         };
-        // Must be computed before the slab entry goes away: `focused_client()`
-        // looks the key up in `self.clients` and would otherwise always say no,
-        // leaving focus on a dead window after every close.
-        let was_focused = self.focused_client() == Some(key);
+        // Must be computed before the slab entry goes away, otherwise focus
+        // stays on a dead window after every close.
+        let was_focused = self.focused == Some(key);
         self.client_index.remove(&window);
         let client = self.clients.remove(key);
         let mon_idx = client.monitor;
         if let Some(mon) = self.monitors.get_mut(mon_idx) {
             mon.detach(key);
+        }
+        if was_focused {
+            self.focused = None;
         }
         self.arrange(mon_idx);
         if was_focused {
@@ -882,9 +888,13 @@ impl Wm {
             key = visible;
         }
 
-        // Capture the previously focused client *before* changing the stack:
-        // raising `key` makes it the new head of the focus stack.
-        let previous_key = self.focused_client().filter(|&k| k != key);
+        // The previous focus is explicit, not inferred from the stack. During
+        // `scan()` and tag switches the stack has already changed before this
+        // call; deriving it from the stack left visible clients without their
+        // click-to-focus grab.
+        let previous_key = self
+            .focused
+            .filter(|&k| k != key && self.clients.contains(k));
         let previous = previous_key.and_then(|k| self.clients.get(k).map(|c| c.window));
         let (window, never_focus, was_urgent) = match self.clients.get(key) {
             Some(c) => (c.window, c.never_focus, c.is_urgent),
@@ -927,6 +937,7 @@ impl Wm {
             )
             .ok();
         self.grab_buttons(key, true).ok();
+        self.focused = Some(key);
         // Upstream's `setfocus()` always sends WM_TAKE_FOCUS, even to clients
         // that declined keyboard input.
         let event = crate::systray::client_message_bytes(
@@ -1009,7 +1020,21 @@ impl Wm {
         if let Some(k) = next {
             self.focus(k);
         } else {
-            // Upstream `focus(NULL)` deletes the active-window property.
+            // Upstream `focus(NULL)` deletes the active-window property and
+            // restores the click grab on the client that just lost focus.
+            if let Some(k) = self.focused.take().filter(|&k| self.clients.contains(k)) {
+                let window = self.clients.get(k).map(|c| c.window);
+                if let Some(window) = window {
+                    self.conn
+                        .change_window_attributes(
+                            window,
+                            &ChangeWindowAttributesAux::new()
+                                .border_pixel(opaque_border(self.config.colors.norm_border)),
+                        )
+                        .ok();
+                }
+                self.grab_buttons(k, false).ok();
+            }
             self.conn
                 .set_input_focus(InputFocus::POINTER_ROOT, self.root, x11rb::CURRENT_TIME)
                 .ok();
@@ -1470,6 +1495,9 @@ impl Wm {
                     .ok();
             }
         }
+        // A popup moved off-screen by a tag change must not keep the root
+        // click grab that would otherwise swallow every client ButtonPress.
+        self.sync_popup_grab();
     }
 
     pub fn draw_bar(&mut self, mon_idx: usize) {
@@ -1589,10 +1617,14 @@ impl Wm {
     /// frozen until the handler has replayed it to the application below, so
     /// ordinary clicks still work while a popup is open.
     pub(crate) fn sync_popup_grab(&mut self) {
-        let wanted = self
-            .clients
-            .iter()
-            .any(|(_, c)| c.dismiss_on_outside_click && c.is_mapped);
+        let wanted = self.clients.iter().any(|(_, c)| {
+            c.dismiss_on_outside_click
+                && c.is_mapped
+                && self
+                    .monitors
+                    .get(c.monitor)
+                    .is_some_and(|m| c.is_visible_on(m.selected_tags))
+        });
         if wanted == self.popup_grab {
             return;
         }
@@ -1646,6 +1678,7 @@ impl Wm {
                 self.conn.unmap_window(window).ok();
             }
         }
+        self.sync_popup_grab();
         self.conn.flush().ok();
     }
 
@@ -1659,6 +1692,15 @@ impl Wm {
         // replaced file: /proc/self/exe ends in " (deleted)". Exec the installed
         // path instead so Alt+Shift+R works without a full session restart.
         let exe = strip_deleted_suffix(exe);
+        // Drop any pointer/root button grabs owned by this connection before
+        // exec. Normally the socket close does this, but doing it explicitly
+        // keeps a failed exec from leaving the session with dead mouse input.
+        self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        self.conn
+            .ungrab_button(ButtonIndex::ANY, self.root, ModMask::ANY)
+            .ok();
+        self.popup_grab = false;
+        self.conn.flush().ok();
         let err = std::os::unix::process::CommandExt::exec(&mut Command::new(exe));
         Err(anyhow!("failed to restart dwm-rs: {err}"))
     }
@@ -1669,6 +1711,7 @@ impl Wm {
         for i in 0..count {
             self.arrange(i);
         }
+        self.sync_popup_grab();
         self.update_status();
         self.refresh_systray().ok();
         self.raise_status_panels();
