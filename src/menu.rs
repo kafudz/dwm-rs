@@ -36,15 +36,33 @@ const XK_TAB: u32 = 0xff09;
 const XK_RETURN: u32 = 0xff0d;
 const XK_ESCAPE: u32 = 0xff1b;
 const XK_HOME: u32 = 0xff50;
+const XK_LEFT: u32 = 0xff51;
 const XK_UP: u32 = 0xff52;
-const XK_PAGE_UP: u32 = 0xff55;
+const XK_RIGHT: u32 = 0xff53;
 const XK_DOWN: u32 = 0xff54;
+const XK_PAGE_UP: u32 = 0xff55;
 const XK_PAGE_DOWN: u32 = 0xff56;
 const XK_END: u32 = 0xff57;
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_KP_0: u32 = 0xffb0;
 const XK_KP_9: u32 = 0xffb9;
 const XK_DELETE: u32 = 0xffff;
+
+const ASCII_A: u32 = 0x0061;
+const ASCII_E: u32 = 0x0065;
+const ASCII_H: u32 = 0x0068;
+const ASCII_K: u32 = 0x006b;
+const ASCII_N: u32 = 0x006e;
+const ASCII_P: u32 = 0x0070;
+const ASCII_U: u32 = 0x0075;
+const ASCII_W: u32 = 0x0077;
+
+/// Blank rows between application entries.
+const ROW_GAP: u32 = 8;
+/// Padding inside each application row, above and below the text.
+const ROW_PADDING: u32 = 6;
+/// Requested menu width in pixels. Narrow screens still clamp it down.
+const MENU_WIDTH: u32 = 400;
 
 /// Parsed command line for the menu child process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -557,7 +575,10 @@ fn ranked_indices(apps: &[DesktopApp], query: &str) -> Vec<usize> {
 }
 
 struct MenuState {
+    /// Editable prompt text, stored as a `String` for ranking.
     query: String,
+    /// Caret position as a character index, not a byte index.
+    cursor: usize,
     ranked: Vec<usize>,
     selected: usize,
     scroll: usize,
@@ -568,6 +589,7 @@ impl MenuState {
         let ranked = ranked_indices(apps, "");
         Self {
             query: String::new(),
+            cursor: 0,
             ranked,
             selected: 0,
             scroll: 0,
@@ -575,9 +597,83 @@ impl MenuState {
     }
 
     fn refresh(&mut self, apps: &[DesktopApp], visible_rows: usize) {
+        self.cursor = self.cursor.min(self.query.chars().count());
         self.ranked = ranked_indices(apps, &self.query);
         self.selected = self.selected.min(self.ranked.len().saturating_sub(1));
         self.clamp_scroll(visible_rows);
+    }
+
+    fn replace_query(&mut self, chars: Vec<char>, apps: &[DesktopApp], visible_rows: usize) {
+        self.cursor = self.cursor.min(chars.len());
+        self.query = chars.into_iter().collect();
+        self.refresh(apps, visible_rows);
+    }
+
+    /// Text before the caret, for positioning the visible caret.
+    fn prefix(&self) -> String {
+        self.query.chars().take(self.cursor).collect()
+    }
+
+    fn move_cursor(&mut self, delta: i32) {
+        let len = self.query.chars().count() as i32;
+        self.cursor = (self.cursor as i32).saturating_add(delta).clamp(0, len) as usize;
+    }
+
+    fn insert(&mut self, c: char, apps: &[DesktopApp], visible_rows: usize) {
+        let mut chars: Vec<char> = self.query.chars().collect();
+        chars.insert(self.cursor.min(chars.len()), c);
+        self.cursor += 1;
+        self.replace_query(chars, apps, visible_rows);
+    }
+
+    fn backspace(&mut self, apps: &[DesktopApp], visible_rows: usize) {
+        if self.cursor == 0 {
+            return;
+        }
+        let mut chars: Vec<char> = self.query.chars().collect();
+        chars.remove(self.cursor - 1);
+        self.cursor -= 1;
+        self.replace_query(chars, apps, visible_rows);
+    }
+
+    fn delete(&mut self, apps: &[DesktopApp], visible_rows: usize) {
+        let chars: Vec<char> = self.query.chars().collect();
+        if self.cursor >= chars.len() {
+            return;
+        }
+        let mut chars = chars;
+        chars.remove(self.cursor);
+        self.replace_query(chars, apps, visible_rows);
+    }
+
+    /// Ctrl+U: delete from the start of the prompt up to the caret.
+    fn clear_before(&mut self, apps: &[DesktopApp], visible_rows: usize) {
+        let mut chars: Vec<char> = self.query.chars().collect();
+        chars.drain(..self.cursor.min(chars.len()));
+        self.cursor = 0;
+        self.replace_query(chars, apps, visible_rows);
+    }
+
+    /// Ctrl+K: delete from the caret to the end of the prompt.
+    fn clear_after(&mut self, apps: &[DesktopApp], visible_rows: usize) {
+        let mut chars: Vec<char> = self.query.chars().collect();
+        chars.truncate(self.cursor.min(chars.len()));
+        self.replace_query(chars, apps, visible_rows);
+    }
+
+    /// Ctrl+W: delete the word immediately before the caret.
+    fn delete_word_before(&mut self, apps: &[DesktopApp], visible_rows: usize) {
+        let mut chars: Vec<char> = self.query.chars().collect();
+        let mut start = self.cursor.min(chars.len());
+        while start > 0 && chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        chars.drain(start..self.cursor.min(chars.len()));
+        self.cursor = start;
+        self.replace_query(chars, apps, visible_rows);
     }
 
     fn clamp_scroll(&mut self, visible_rows: usize) {
@@ -636,10 +732,9 @@ fn keymap(conn: &RustConnection) -> Result<KeyMap> {
 }
 
 fn menu_rect(area: Rect, screen_width: u32, screen_height: u32) -> (i16, i16, u16, u16) {
-    let margin_x = 40u32.min(area.w / 2);
     let margin_y = 80u32.min(area.h / 2);
     let limit = u32::from(u16::MAX);
-    let width = area.w.saturating_sub(margin_x * 2).clamp(1, 760.min(limit));
+    let width = MENU_WIDTH.min(area.w).min(screen_width).clamp(1, limit);
     let height = area.h.saturating_sub(margin_y * 2).clamp(1, 560.min(limit));
     let x = area.x.saturating_add(((area.w - width) / 2) as i32);
     let y = area.y.saturating_add(margin_y as i32);
@@ -662,6 +757,7 @@ fn draw(
     pixels: &mut Vec<u32>,
     state: &MenuState,
     apps: &[DesktopApp],
+    prompt: &str,
     font: &FontSet,
     width: u32,
     height: u32,
@@ -697,7 +793,9 @@ fn draw(
         colors.norm_border,
     );
 
-    let prompt = format!("> {}", state.query);
+    let prompt_width = font.text_width(prompt);
+    let query_x = 8 + prompt_width as i32;
+    let query_width = width.saturating_sub(prompt_width + 16);
     font.draw_text_at(
         pixels,
         width,
@@ -706,9 +804,46 @@ fn draw(
         6,
         width.saturating_sub(16),
         0,
-        &prompt,
+        prompt,
         colors.norm_fg,
     );
+    if state.query.is_empty() {
+        font.draw_text_at(
+            pixels,
+            width,
+            height,
+            query_x,
+            6,
+            query_width,
+            0,
+            "type to search",
+            colors.norm_border,
+        );
+    }
+    font.draw_text_at(
+        pixels,
+        width,
+        height,
+        query_x,
+        6,
+        query_width,
+        0,
+        &state.query,
+        colors.sel_fg,
+    );
+    let caret_x = query_x + font.text_width(&state.prefix()) as i32;
+    if caret_x >= 0 && caret_x < width as i32 - 2 {
+        FontSet::fill_rect(
+            pixels,
+            width,
+            height,
+            caret_x,
+            5,
+            2,
+            input_h.saturating_sub(10),
+            colors.norm_fg,
+        );
+    }
     FontSet::fill_rect(
         pixels,
         width,
@@ -721,6 +856,7 @@ fn draw(
     );
 
     let visible_rows = height.saturating_sub(input_h + 4) / row_h;
+    let item_h = row_h.saturating_sub(ROW_GAP);
     for (row, &idx) in state
         .ranked
         .iter()
@@ -735,13 +871,13 @@ fn draw(
         } else {
             (colors.norm_fg, colors.norm_bg)
         };
-        FontSet::fill_rect(pixels, width, height, 2, y, width - 4, row_h, bg);
+        FontSet::fill_rect(pixels, width, height, 2, y, width - 4, item_h, bg);
         font.draw_text_at(
             pixels,
             width,
             height,
             8,
-            y + ((row_h - font.height) / 2) as i32,
+            y + ROW_PADDING as i32,
             width.saturating_sub(16),
             0,
             &apps[idx].name,
@@ -771,6 +907,7 @@ fn menu_loop(
     gc: Gcontext,
     window: Window,
     apps: &[DesktopApp],
+    prompt: &str,
     font: &FontSet,
     map: &KeyMap,
     width: u32,
@@ -793,6 +930,7 @@ fn menu_loop(
             &mut pixels,
             &state,
             apps,
+            prompt,
             font,
             width,
             height,
@@ -817,26 +955,51 @@ fn menu_loop(
                     .unwrap_or(0);
 
                 if clean & CONTROL != 0 {
-                    match sym {
-                        0x0075 | 0x0055 => {
-                            state.query.clear();
-                            state.refresh(apps, visible_rows);
-                            continue;
+                    let handled = match sym {
+                        ASCII_U | 0x0055 => {
+                            state.clear_before(apps, visible_rows);
+                            true
                         }
-                        0x0068 | 0x0048 => {
-                            state.query.pop();
-                            state.refresh(apps, visible_rows);
-                            continue;
+                        ASCII_H | 0x0048 => {
+                            state.backspace(apps, visible_rows);
+                            true
                         }
-                        0x006e | 0x004e => {
+                        ASCII_W | 0x0057 => {
+                            state.delete_word_before(apps, visible_rows);
+                            true
+                        }
+                        ASCII_K | 0x004b => {
+                            state.clear_after(apps, visible_rows);
+                            true
+                        }
+                        ASCII_A | 0x0041 => {
+                            state.move_cursor(i32::MIN);
+                            true
+                        }
+                        ASCII_E | 0x0045 => {
+                            state.move_cursor(i32::MAX);
+                            true
+                        }
+                        ASCII_N | 0x004e => {
                             state.move_selection(1, visible_rows);
-                            continue;
+                            true
                         }
-                        0x0070 | 0x0050 => {
+                        ASCII_P | 0x0050 => {
                             state.move_selection(-1, visible_rows);
-                            continue;
+                            true
                         }
-                        _ => {}
+                        XK_HOME => {
+                            state.jump(0, visible_rows);
+                            true
+                        }
+                        XK_END => {
+                            state.jump(state.ranked.len().saturating_sub(1), visible_rows);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                        continue;
                     }
                 }
 
@@ -848,28 +1011,23 @@ fn menu_loop(
                         }
                         break;
                     }
-                    XK_BACKSPACE => {
-                        state.query.pop();
-                        state.refresh(apps, visible_rows);
-                    }
-                    XK_DELETE => {
-                        state.query.clear();
-                        state.refresh(apps, visible_rows);
-                    }
+                    XK_BACKSPACE => state.backspace(apps, visible_rows),
+                    XK_DELETE => state.delete(apps, visible_rows),
+                    XK_LEFT => state.move_cursor(-1),
+                    XK_RIGHT => state.move_cursor(1),
+                    XK_HOME => state.move_cursor(i32::MIN),
+                    XK_END => state.move_cursor(i32::MAX),
                     XK_UP => state.move_selection(-1, visible_rows),
                     XK_DOWN => state.move_selection(1, visible_rows),
                     XK_PAGE_UP => state.move_selection(-(visible_rows as i32), visible_rows),
                     XK_PAGE_DOWN => state.move_selection(visible_rows as i32, visible_rows),
-                    XK_HOME => state.jump(0, visible_rows),
-                    XK_END => state.jump(state.ranked.len().saturating_sub(1), visible_rows),
                     XK_TAB => {
                         state.move_selection(if clean & SHIFT != 0 { -1 } else { 1 }, visible_rows)
                     }
                     _ => {
                         if clean & (CONTROL | MOD4) == 0 {
                             if let Some(c) = keysym_to_char(sym) {
-                                state.query.push(c);
-                                state.refresh(apps, visible_rows);
+                                state.insert(c, apps, visible_rows);
                             }
                         }
                     }
@@ -878,8 +1036,10 @@ fn menu_loop(
             Event::ButtonPress(e) if e.detail == 1 => {
                 let y = i32::from(e.event_y);
                 if y >= input_h as i32 {
-                    let row = state.scroll + (y - input_h as i32) as usize / row_h as usize;
-                    if row < state.ranked.len() {
+                    let offset = (y - input_h as i32) as u32;
+                    let row = state.scroll + offset as usize / row_h as usize;
+                    let inside_row = offset % row_h < row_h.saturating_sub(ROW_GAP);
+                    if inside_row && row < state.ranked.len() {
                         state.selected = row;
                         apps[state.ranked[row]].launch();
                         break;
@@ -922,7 +1082,7 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
     let height = u32::from(height_u16);
 
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(15.0))?;
-    let row_h = font.height + 8;
+    let row_h = font.height + ROW_PADDING * 2 + ROW_GAP;
     let input_h = row_h + 12;
     let visible_rows = height.saturating_sub(input_h + 4) / row_h;
 
@@ -989,6 +1149,7 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
         gc,
         window,
         &apps,
+        invocation.mode.prompt(),
         &font,
         &keymap(&conn)?,
         width,
@@ -1099,5 +1260,46 @@ Terminal=false
         ];
         let ranked = ranked_indices(&apps, "");
         assert_eq!(ranked, vec![1, 0]);
+    }
+
+    #[test]
+    fn menu_window_is_400_pixels_wide() {
+        let (x, _, width, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080);
+        assert_eq!(width, 400);
+        assert_eq!(x, 760);
+    }
+
+    #[test]
+    fn prompt_text_edits_at_the_caret() {
+        let mut state = MenuState::new(&[]);
+        state.insert('f', &[], 1);
+        state.insert('i', &[], 1);
+        state.move_cursor(-1);
+        state.insert('r', &[], 1);
+        assert_eq!(state.query, "fri");
+        assert_eq!(state.prefix(), "fr");
+
+        state.backspace(&[], 1);
+        assert_eq!(state.query, "fi");
+        state.move_cursor(i32::MAX);
+        state.delete(&[], 1);
+        state.clear_before(&[], 1);
+        assert_eq!(state.query, "");
+    }
+
+    #[test]
+    fn prompt_edit_helpers_handle_words_and_tails() {
+        let mut state = MenuState::new(&[]);
+        for c in "alpha beta".chars() {
+            state.insert(c, &[], 1);
+        }
+        assert_eq!(state.query, "alpha beta");
+        state.delete_word_before(&[], 1);
+        assert_eq!(state.query, "alpha ");
+        state.clear_after(&[], 1);
+        assert_eq!(state.query, "alpha ");
+        state.move_cursor(i32::MIN);
+        state.clear_after(&[], 1);
+        assert_eq!(state.query, "");
     }
 }

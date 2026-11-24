@@ -80,6 +80,14 @@ impl MenuMode {
             None
         }
     }
+
+    /// Label drawn in the menu input row.
+    pub const fn prompt(self) -> &'static str {
+        match self {
+            Self::Apps => "Applications > ",
+            Self::Commands => "Commands > ",
+        }
+    }
 }
 
 const fn str_eq(left: &str, right: &str) -> bool {
@@ -234,6 +242,7 @@ mod tests {
     fn menu_modes_round_trip() {
         for mode in [MenuMode::Apps, MenuMode::Commands] {
             assert_eq!(MenuMode::parse(mode.as_arg()), Some(mode));
+            assert!(!mode.prompt().is_empty());
         }
         assert_eq!(MenuMode::parse("dmenu"), None);
     }
