@@ -347,7 +347,7 @@ fn handle_button(wm: &mut Wm, window: Window, button: u8, state: u16, x: i32) {
 fn handle_property(wm: &mut Wm, window: Window, atom: Atom, state: Property) {
     if window == wm.root {
         if atom == wm.atoms.wm_name || atom == wm.atoms.net_wm_name {
-            wm.update_status();
+            wm.update_status_if_changed();
         }
         return;
     }

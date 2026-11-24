@@ -1413,13 +1413,11 @@ impl Wm {
             status_width,
             is_selected,
         );
-        // Keep the bar stacked above normal windows.
-        self.conn
-            .configure_window(
-                mon.bar_window,
-                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-            )
-            .ok();
+        // Do not raise the bar here. Raising it on every redraw buried the
+        // dwmstatus panel; the panel's restack then fired another event, which
+        // redrew the bar again: an endless loop that showed as flicker. The bar
+        // is stacked once when it is created and kept below floating windows
+        // and the panel by `restack()`.
     }
 
     pub fn draw_all_bars(&mut self) {
@@ -1585,6 +1583,30 @@ impl Wm {
     }
 
     /// Read the root window name, falling back to a fixed label.
+    /// Root-name change from `dwmstatus`: redraw only when the text really
+    /// differs, since the status program rewrites it on a timer.
+    pub fn update_status_if_changed(&mut self) {
+        if !cfg!(feature = "dwmstatus") {
+            return;
+        }
+        let wm_name = self
+            .atoms
+            .get_text_opt(&self.conn, self.root, self.atoms.wm_name);
+        let net_wm_name = self
+            .atoms
+            .get_text_opt(&self.conn, self.root, self.atoms.net_wm_name);
+        let fallback = format!("dwm-rs {}", env!("CARGO_PKG_VERSION"));
+        let text = status_panel::resolve_status_text(
+            wm_name.as_deref(),
+            net_wm_name.as_deref(),
+            &fallback,
+        );
+        if self.monitors.iter().all(|m| m.status_text == text) {
+            return;
+        }
+        self.update_status();
+    }
+
     pub fn update_status(&mut self) {
         if !cfg!(feature = "dwmstatus") {
             return;
