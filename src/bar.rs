@@ -35,6 +35,8 @@ pub struct Bar {
     /// Optional separate font for workspace/tag numbers. `None` means the
     /// labels share `font`, as in upstream.
     workspace_font: Option<FontSet>,
+    /// Optional separate font for the layout icons. `None` inherits `font`.
+    layout_font: Option<FontSet>,
     pub height: u32,
     /// Advance width of `M`, kept for callers that need a single-cell width.
     pub char_width: u32,
@@ -65,6 +67,11 @@ impl Bar {
                     config.workspace_font_size,
                 )?)
             };
+        let layout_font = if config.layout_font.is_empty() || config.layout_font == config.font {
+            None
+        } else {
+            Some(FontSet::load(config.layout_font)?)
+        };
         // Upstream uses the configured height verbatim; zero requests the
         // font-derived height (`lrpad + 2`).
         let height = if config.bar_height > 0 {
@@ -84,6 +91,7 @@ impl Bar {
             gc,
             font,
             workspace_font,
+            layout_font,
             height,
             char_width,
             depth,
@@ -120,6 +128,19 @@ impl Bar {
             return 0;
         }
         self.workspace_font().text_width(text)
+    }
+
+    /// Font used for the tile/float/monocle layout icons.
+    fn layout_font(&self) -> &FontSet {
+        self.layout_font.as_ref().unwrap_or(&self.font)
+    }
+
+    /// Width of layout icon text, honouring the layout font.
+    pub fn layout_text_width(&self, text: &str) -> u32 {
+        if !cfg!(feature = "text") {
+            return 0;
+        }
+        self.layout_font().text_width(text)
     }
 
     pub fn create_window(
@@ -205,10 +226,12 @@ impl Bar {
         pixels.clear();
         pixels.resize(width as usize * height as usize, c.norm_bg & 0x00ff_ffff);
 
-        // Workspace numbers may use their own face/size; the layout symbol and
-        // status text keep the main font. The bar height follows the main font.
+        // Workspace numbers and layout icons may use their own face/size; the
+        // status text keeps the main font. The bar height follows the main font.
         let wfont = self.workspace_font();
         let wlrpad = wfont.height;
+        let lfont = self.layout_font();
+        let llrpad = lfont.height;
         let text_box = |pixels: &mut Vec<u32>,
                         x: i32,
                         w: u32,
@@ -276,7 +299,7 @@ impl Bar {
         }
 
         let symbol = monitor.layout().symbol();
-        let sw = self.text_width(symbol) + lrpad;
+        let sw = self.layout_text_width(symbol) + llrpad;
         text_box(
             &mut pixels,
             x,
@@ -285,8 +308,8 @@ impl Bar {
             c.norm_fg,
             c.norm_bg,
             false,
-            &self.font,
-            lrpad,
+            lfont,
+            llrpad,
         );
         x += sw as i32;
 
@@ -443,6 +466,14 @@ mod tests {
         let font = FontSet::load(config.workspace_font).expect("workspace font must be loadable");
         assert!((font.size() - 18.0).abs() < 0.01);
         assert!(font.text_width("1") > 0);
+    }
+
+    #[test]
+    fn layout_font_pattern_loads_at_configured_size() {
+        let config = &crate::config::DEFAULT_CONFIG;
+        let font = FontSet::load(config.layout_font).expect("layout font must be loadable");
+        assert!((font.size() - 17.0).abs() < 0.01);
+        assert!(font.text_width("T") > 0);
     }
 
     #[test]

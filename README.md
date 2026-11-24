@@ -72,9 +72,10 @@ There is deliberately no runtime `config.toml`: upstream is configured by
 editing `config.h` and recompiling, so this port mirrors that model in
 `src/config.rs`. Screenshot scripts and `sysmenu` remain external commands, but
 they are bound to the same keys as upstream. Workspace/tag numbers use
-`workspace_font` (currently `Cairo:size=18`); leave it empty to inherit the main
-`font`, or set `workspace_font_size` to override its size. The layout symbol and
-status text keep the main font. Alt+Shift+R restarts the WM, matching upstream.
+`workspace_font` (currently `Cairo:size=18`), and the tile/float/monocle layout
+icons use `layout_font` (currently `Cairo:size=17`); leave either empty to
+inherit the main `font`. Status text keeps the main font. Alt+Shift+R restarts
+the WM, matching upstream.
 
 ## Build
 

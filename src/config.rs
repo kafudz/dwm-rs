@@ -106,6 +106,9 @@ pub struct Config {
     /// Pixel size for the workspace/tag labels. `None` uses the size in
     /// `workspace_font` (or `font` when `workspace_font` is empty).
     pub workspace_font_size: Option<f32>,
+    /// Fontconfig pattern for the tile/float/monocle layout icons in the bar.
+    /// Empty inherits `font`.
+    pub layout_font: &'static str,
     pub colors: Colors,
     pub tags: [&'static str; NUM_TAGS],
     pub rules: &'static [Rule],
@@ -373,6 +376,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     font: "JetBrainsMono Nerd Font:size=12",
     workspace_font: "Cairo:size=18",
     workspace_font_size: None,
+    layout_font: "Cairo:size=17",
     colors: Colors {
         norm_fg: GRAY3,
         norm_bg: GRAY1,
@@ -500,6 +504,7 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.refresh_rate, 60);
         assert_eq!(DEFAULT_CONFIG.workspace_font, "Cairo:size=18");
         assert_eq!(DEFAULT_CONFIG.workspace_font_size, None);
+        assert_eq!(DEFAULT_CONFIG.layout_font, "Cairo:size=17");
         assert_eq!(DEFAULT_CONFIG.rules.len(), 3);
         assert!(DEFAULT_CONFIG
             .rules
