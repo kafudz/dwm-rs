@@ -287,21 +287,26 @@ impl Wm {
         let Some(client) = self.clients.get(key) else {
             return Ok(());
         };
+        let locks = [0u16, LOCK, MOD2, LOCK | MOD2];
+        self.conn
+            .ungrab_button(0u8, client.window, ModMask::from(0u16))?;
         for binding in self.config.buttons {
             if binding.click != crate::keys::Click::ClientWin {
                 continue;
             }
-            self.conn.grab_button(
-                false,
-                client.window,
-                EventMask::NO_EVENT,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-                self.root,
-                x11rb::NONE,
-                binding.button.into(),
-                ModMask::from(binding.mods),
-            )?;
+            for &lock in &locks {
+                self.conn.grab_button(
+                    false,
+                    client.window,
+                    EventMask::NO_EVENT,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                    self.root,
+                    x11rb::NONE,
+                    binding.button.into(),
+                    ModMask::from(binding.mods | lock),
+                )?;
+            }
         }
         Ok(())
     }
@@ -352,6 +357,19 @@ impl Wm {
 
     // ---------------------------------------------------------- EWMH state
 
+    fn current_desktop_index(&self) -> u32 {
+        let tags = self
+            .monitors
+            .get(self.focused_monitor)
+            .map(|m| m.selected_tags)
+            .unwrap_or(1);
+        if tags == 0 {
+            0
+        } else {
+            tags.trailing_zeros()
+        }
+    }
+
     pub fn update_client_list(&self) -> Result<()> {
         let windows: Vec<u32> = self.clients.iter().map(|(_, c)| c.window).collect();
         let mut stacking = Vec::new();
@@ -370,9 +388,14 @@ impl Wm {
             self.atoms.net_client_list_stacking,
             &stacking,
         )?;
-        for &window in &windows {
+        for (_, client) in self.clients.iter() {
+            let desktop = if client.tags == 0 {
+                0
+            } else {
+                client.tags.trailing_zeros()
+            };
             self.atoms
-                .set_u32(&self.conn, window, self.atoms.net_wm_desktop, &[0])
+                .set_u32(&self.conn, client.window, self.atoms.net_wm_desktop, &[desktop])
                 .ok();
         }
         Ok(())
@@ -390,8 +413,12 @@ impl Wm {
             self.atoms.net_active_window,
             &[active],
         )?;
-        self.atoms
-            .set_u32(&self.conn, self.root, self.atoms.net_current_desktop, &[0])?;
+        self.atoms.set_u32(
+            &self.conn,
+            self.root,
+            self.atoms.net_current_desktop,
+            &[self.current_desktop_index()],
+        )?;
         let workareas: Vec<u32> = self
             .monitors
             .iter()
@@ -875,6 +902,7 @@ impl Wm {
             self.atoms
                 .delete(&self.conn, self.root, self.atoms.net_active_window)
                 .ok();
+            let _ = self.update_focus();
             self.draw_all_bars();
         }
     }
@@ -1066,7 +1094,7 @@ impl Wm {
         }
         let (window, mon_idx) = (client.window, client.monitor);
         let area = self.monitors[mon_idx].geometry;
-        let old = (client.geom, client.is_floating, client.restore_border);
+        let old = (client.geom, client.is_floating, client.border_width);
 
         if enabled {
             self.write_net_wm_state(window, &[self.atoms.net_wm_state_fullscreen]);
@@ -1074,7 +1102,7 @@ impl Wm {
             client.is_fullscreen = true;
             client.restore_geom = Some(old.0);
             client.restore_floating = old.1;
-            client.restore_border = self.config.border_px;
+            client.restore_border = old.2;
             client.is_floating = true;
             client.border_width = 0;
             self.conn
@@ -1413,7 +1441,8 @@ impl Wm {
     }
 
     pub fn restart(&mut self) -> Result<()> {
-        let err = std::os::unix::process::CommandExt::exec(&mut Command::new("/proc/self/exe"));
+        let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
+        let err = std::os::unix::process::CommandExt::exec(&mut Command::new(exe));
         Err(anyhow!("failed to restart dwm-rs: {err}"))
     }
 
@@ -1952,7 +1981,7 @@ impl Wm {
         let Some(key) = self.focused_client() else {
             return;
         };
-        let (win, start, mon_idx) = {
+        let (win, mut start, mon_idx) = {
             let c = &self.clients[key];
             (c.window, c.geom, c.monitor)
         };
@@ -1966,6 +1995,12 @@ impl Wm {
             return;
         };
         let (px, py) = (ptr.root_x as i32, ptr.root_y as i32);
+        if self.clients[key].is_fullscreen {
+            self.set_fullscreen(key, false);
+            if let Some(c) = self.clients.get(key) {
+                start = c.geom;
+            }
+        }
         if self
             .conn
             .grab_pointer(
@@ -1991,24 +2026,33 @@ impl Wm {
         while let Ok(evt) = self.conn.wait_for_event() {
             match evt {
                 x11rb::protocol::Event::MotionNotify(e) => {
+                    let Some(c) = self.clients.get_mut(key) else {
+                        break;
+                    };
                     if last.elapsed() < interval {
                         continue;
                     }
                     last = Instant::now();
                     let mut x = start.x + (e.root_x as i32 - px);
                     let mut y = start.y + (e.root_y as i32 - py);
-                    // Snap to the monitor edge and to other visible windows.
+                    let bw = c.border_width as i32;
+                    let right_edge = area.x + area.w as i32 - (c.geom.w as i32 + 2 * bw);
+                    let bottom_edge = area.y + area.h as i32 - (c.geom.h as i32 + 2 * bw);
                     if (x - area.x).abs() < self.config.snap {
                         x = area.x;
+                    } else if (x - right_edge).abs() < self.config.snap {
+                        x = right_edge;
                     }
                     if (y - area.y).abs() < self.config.snap {
                         y = area.y;
+                    } else if (y - bottom_edge).abs() < self.config.snap {
+                        y = bottom_edge;
                     }
+                    c.geom.x = x;
+                    c.geom.y = y;
                     self.conn
                         .configure_window(win, &ConfigureWindowAux::new().x(x).y(y))
                         .ok();
-                    self.clients[key].geom.x = x;
-                    self.clients[key].geom.y = y;
                 }
                 x11rb::protocol::Event::ButtonRelease(_) => break,
                 other => self.deferred_events.push_back(other),
@@ -2022,7 +2066,7 @@ impl Wm {
         let Some(key) = self.focused_client() else {
             return;
         };
-        let (win, start) = {
+        let (win, mut start) = {
             let c = &self.clients[key];
             (c.window, c.geom)
         };
@@ -2037,6 +2081,9 @@ impl Wm {
         let (px, py) = (ptr.root_x as i32, ptr.root_y as i32);
         if self.clients[key].is_fullscreen {
             self.set_fullscreen(key, false);
+            if let Some(c) = self.clients.get(key) {
+                start = c.geom;
+            }
         }
         let hints = self.clients[key].hints;
         if self
@@ -2064,6 +2111,9 @@ impl Wm {
         while let Ok(evt) = self.conn.wait_for_event() {
             match evt {
                 x11rb::protocol::Event::MotionNotify(e) => {
+                    let Some(c) = self.clients.get_mut(key) else {
+                        break;
+                    };
                     if last.elapsed() < interval {
                         continue;
                     }
@@ -2076,14 +2126,14 @@ impl Wm {
                     } else {
                         proposed
                     };
+                    c.geom.w = rect.w;
+                    c.geom.h = rect.h;
                     self.conn
                         .configure_window(
                             win,
                             &ConfigureWindowAux::new().width(rect.w).height(rect.h),
                         )
                         .ok();
-                    self.clients[key].geom.w = rect.w;
-                    self.clients[key].geom.h = rect.h;
                 }
                 x11rb::protocol::Event::ButtonRelease(_) => break,
                 other => self.deferred_events.push_back(other),
