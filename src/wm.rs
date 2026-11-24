@@ -289,7 +289,7 @@ impl Wm {
         };
         let locks = [0u16, LOCK, MOD2, LOCK | MOD2];
         self.conn
-            .ungrab_button(0u8, client.window, ModMask::from(0u16))?;
+            .ungrab_button(0u8.into(), client.window, ModMask::from(0u16))?;
         for binding in self.config.buttons {
             if binding.click != crate::keys::Click::ClientWin {
                 continue;
