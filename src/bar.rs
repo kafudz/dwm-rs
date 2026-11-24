@@ -441,7 +441,7 @@ mod tests {
     fn workspace_font_pattern_loads_at_configured_size() {
         let config = &crate::config::DEFAULT_CONFIG;
         let font = FontSet::load(config.workspace_font).expect("workspace font must be loadable");
-        assert!((font.size() - 16.0).abs() < 0.01);
+        assert!((font.size() - 18.0).abs() < 0.01);
         assert!(font.text_width("1") > 0);
     }
 
