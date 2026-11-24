@@ -54,7 +54,7 @@ pub const XF86_AUDIO_RAISE_VOLUME: u32 = 0x1008_ff13;
 /// to store in the static configuration tables.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
-    /// Execute an external program (argv[0] is the program).
+    /// Execute an external program (`argv[0]` is the program).
     Spawn(&'static [&'static str]),
     /// Run dmenu with `-m <current monitor>` filled in at press time.
     SpawnDmenu,

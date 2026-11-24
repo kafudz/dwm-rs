@@ -162,6 +162,22 @@ impl Atoms {
 
     /// Read a text property, preferring UTF8_STRING over legacy STRING.
     pub fn get_text<C: Connection>(&self, conn: &C, window: Window, property: Atom) -> String {
+        self.get_text_opt(conn, window, property)
+            .unwrap_or_default()
+    }
+
+    /// Like [`Self::get_text`], but distinguishes a missing property from one
+    /// that is present with a blank value.
+    ///
+    /// `dwmstatus` sets a single space as the root's `WM_NAME` to tell the WM
+    /// not to draw status text behind its own panel. Treating that as a missing
+    /// property would make dwm-rs draw its fallback label instead.
+    pub fn get_text_opt<C: Connection>(
+        &self,
+        conn: &C,
+        window: Window,
+        property: Atom,
+    ) -> Option<String> {
         for type_ in [self.utf8_string, self.string] {
             let reply = conn
                 .get_property(false, window, property, type_, 0, 1024)
@@ -174,13 +190,15 @@ impl Atoms {
                         .iter()
                         .position(|&b| b == 0)
                         .unwrap_or(reply.value.len());
-                    return String::from_utf8_lossy(&reply.value[..end])
-                        .trim()
-                        .to_string();
+                    return Some(
+                        String::from_utf8_lossy(&reply.value[..end])
+                            .trim()
+                            .to_string(),
+                    );
                 }
             }
         }
-        String::new()
+        None
     }
 
     /// Read a 32-bit property regardless of its declared atom type. X11

@@ -59,6 +59,23 @@ pub fn effective_status_width(text_width: u32, char_width: u32, panel_width: u32
     text_width.saturating_sub(char_width / 2).saturating_add(2)
 }
 
+/// Resolve the status text drawn on the bar.
+///
+/// `WM_NAME` is the status contract shared with dwmstatus and takes priority.
+/// A present-but-blank value (dwmstatus writes a single space) deliberately
+/// suppresses dwm-rs's fallback label; only a missing `WM_NAME` falls through
+/// to `_NET_WM_NAME` and then to the built-in label.
+pub fn resolve_status_text(
+    wm_name: Option<&str>,
+    net_wm_name: Option<&str>,
+    fallback: &str,
+) -> String {
+    match wm_name {
+        Some(name) => name.trim().to_string(),
+        None => net_wm_name.unwrap_or(fallback).trim().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,5 +119,24 @@ mod tests {
     fn panel_width_wins_over_text_width() {
         assert_eq!(effective_status_width(400, 8, 260), 260);
         assert_eq!(effective_status_width(400, 8, 0), 398);
+    }
+
+    #[test]
+    fn blank_root_name_suppresses_fallback() {
+        assert_eq!(resolve_status_text(Some(" "), Some("other"), "dwm-rs"), "");
+    }
+
+    #[test]
+    fn net_name_is_only_a_fallback_for_a_missing_wm_name() {
+        assert_eq!(
+            resolve_status_text(Some("root"), Some("other"), "dwm-rs"),
+            "root"
+        );
+        assert_eq!(resolve_status_text(None, Some("other"), "dwm-rs"), "other");
+    }
+
+    #[test]
+    fn fallback_is_used_when_no_status_property_exists() {
+        assert_eq!(resolve_status_text(None, None, "dwm-rs"), "dwm-rs");
     }
 }

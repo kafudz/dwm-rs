@@ -3,13 +3,18 @@
 use anyhow::Result;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ConnectionExt, CreateWindowAux, EventMask, Font, Gcontext, Rectangle, Window, WindowClass,
+    AtomEnum, ConnectionExt, CreateWindowAux, EventMask, Font, Gcontext, PropMode, Rectangle,
+    Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
 use crate::config::Config;
 use crate::monitor::Monitor;
+
+/// `WM_CLASS` advertised by every bar window. `dwmstatus` discovers the bar
+/// through this hint so its panels can inherit the bar height and geometry.
+pub const BAR_WM_CLASS: &[u8] = b"dwm\0dwm\0";
 
 pub struct Bar {
     pub gc: Gcontext,
@@ -63,6 +68,17 @@ impl Bar {
             &CreateWindowAux::new()
                 .background_pixel(bg)
                 .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS),
+        )?;
+        // Keep the class hint byte-for-byte compatible with upstream's
+        // `dwm`/`dwm` bar windows; dwmstatus matches on both strings.
+        conn.change_property(
+            PropMode::REPLACE,
+            window,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            8,
+            u32::try_from(BAR_WM_CLASS.len()).unwrap_or(0),
+            BAR_WM_CLASS,
         )?;
         conn.create_gc(
             self.gc,
@@ -239,5 +255,10 @@ mod tests {
         assert_eq!(truncate_to_width("hello", 3), "hel");
         assert_eq!(truncate_to_width("hello", 99), "hello");
         assert_eq!(truncate_to_width("über", 3), "übe");
+    }
+
+    #[test]
+    fn bar_class_matches_dwmstatus_contract() {
+        assert_eq!(BAR_WM_CLASS, b"dwm\0dwm\0");
     }
 }

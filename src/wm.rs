@@ -1174,17 +1174,18 @@ impl Wm {
         if !cfg!(feature = "dwmstatus") {
             return;
         }
-        let mut text = self
+        let wm_name = self
             .atoms
-            .get_text(&self.conn, self.root, self.atoms.net_wm_name);
-        if text.is_empty() {
-            text = self
-                .atoms
-                .get_text(&self.conn, self.root, self.atoms.wm_name);
-        }
-        if text.is_empty() {
-            text = format!("dwm-rs {}", env!("CARGO_PKG_VERSION"));
-        }
+            .get_text_opt(&self.conn, self.root, self.atoms.wm_name);
+        let net_wm_name = self
+            .atoms
+            .get_text_opt(&self.conn, self.root, self.atoms.net_wm_name);
+        let fallback = format!("dwm-rs {}", env!("CARGO_PKG_VERSION"));
+        let text = status_panel::resolve_status_text(
+            wm_name.as_deref(),
+            net_wm_name.as_deref(),
+            &fallback,
+        );
         for mon in &mut self.monitors {
             mon.status_text = text.clone();
         }

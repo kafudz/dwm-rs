@@ -48,6 +48,18 @@ All features are enabled by default. Each one maps to a concrete behaviour;
 | `dwmstatus` | `dwmstatus-panel` | Panel reservation, popups, root status text |
 | `refresh-rate` | `refresh_rate` | Throttled interactive move/resize |
 
+### dwmstatus interoperability
+
+The WM and `dwmstatus` share three X11 contracts:
+
+- bar windows advertise `WM_CLASS=dwm/dwm`, so the panel can find the bar and
+  adopt its geometry and height;
+- panels advertise `WM_CLASS=dwmstatus`, so dwm reserves status space and keeps
+  them above the bar; popups use `dwmstatus-popup` and stay outside that
+  reservation;
+- a root `WM_NAME` — including the single blank space `dwmstatus` writes —
+  suppresses dwm-rs's fallback status text instead of being treated as missing.
+
 ### Known gaps (deliberate, not accidental)
 
 - **Xft/Nerd Font text.** The bar uses the X core font protocol (`fixed` by
