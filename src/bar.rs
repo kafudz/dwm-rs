@@ -376,7 +376,7 @@ impl Bar {
 /// call; doing that once per row instead of once per pixel is measurably
 /// cheaper for a full-width bar. The common 32/24-bpp layouts are written in
 /// bulk; anything else falls back to the correctness-first path.
-fn write_pixels(image: &mut Image<'_>, pixels: &[u32]) {
+pub(crate) fn write_pixels(image: &mut Image<'_>, pixels: &[u32]) {
     let width = image.width() as usize;
     let height = image.height() as usize;
     if width == 0 || height == 0 || pixels.len() < width * height {

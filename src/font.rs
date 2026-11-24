@@ -241,6 +241,46 @@ impl FontSet {
         }
     }
 
+    /// Draw `text` with `y` as the top of the line rather than vertically
+    /// centring it in the whole image. Used by the standalone application menu,
+    /// where every row needs its own baseline.
+    pub fn draw_text_at(
+        &self,
+        buf: &mut [u32],
+        img_w: u32,
+        img_h: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        lpad: u32,
+        text: &str,
+        fg: u32,
+    ) -> i32 {
+        let x64 = x as i64;
+        let right = x64 + width as i64;
+        let mut cx = x64 + lpad as i64;
+        let baseline = y as i64 + self.ascent as i64;
+        let fg = fg & 0x00ff_ffff;
+
+        for c in text.chars() {
+            let advance = self.advance(c) as i64;
+            if cx + advance > right {
+                for e in "...".chars() {
+                    let ea = self.advance(e) as i64;
+                    if cx + ea > right {
+                        break;
+                    }
+                    self.blit(buf, img_w, img_h, cx, baseline, e, fg);
+                    cx += ea;
+                }
+                break;
+            }
+            self.blit(buf, img_w, img_h, cx, baseline, c, fg);
+            cx += advance;
+        }
+        right.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    }
+
     /// Draw `text` into a 24-bit ZPixmap buffer, clipped to `width` pixels
     /// starting at `x`. Returns `x + width`, like upstream's `drw_text()`.
     pub fn draw_text(

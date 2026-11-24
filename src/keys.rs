@@ -54,14 +54,58 @@ pub const XF86_AUDIO_LOWER_VOLUME: u32 = 0x1008_ff11;
 pub const XF86_AUDIO_MUTE: u32 = 0x1008_ff12;
 pub const XF86_AUDIO_RAISE_VOLUME: u32 = 0x1008_ff13;
 
+/// Dataset shown by the native menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuMode {
+    /// Freedesktop `.desktop` applications.
+    Apps,
+    /// Executables found on `PATH`, replacing `dmenu_run`.
+    Commands,
+}
+
+impl MenuMode {
+    pub const fn as_arg(self) -> &'static str {
+        match self {
+            Self::Apps => "apps",
+            Self::Commands => "commands",
+        }
+    }
+
+    pub const fn parse(value: &str) -> Option<Self> {
+        if str_eq(value, "apps") {
+            Some(Self::Apps)
+        } else if str_eq(value, "commands") {
+            Some(Self::Commands)
+        } else {
+            None
+        }
+    }
+}
+
+const fn str_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// What a key or button press does. Kept data-only so it is `Copy` and cheap
 /// to store in the static configuration tables.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
     /// Execute an external program (`argv[0]` is the program).
     Spawn(&'static [&'static str]),
-    /// Run dmenu with `-m <current monitor>` filled in at press time.
-    SpawnDmenu,
+    /// Open the built-in Rust application menu.
+    Menu(MenuMode),
     ToggleBar,
     FocusStack(i32),
     IncNmMaster(i32),
@@ -184,5 +228,13 @@ mod tests {
         assert_eq!(CLEANMASK & LOCK, 0);
         assert_eq!(CLEANMASK & MOD2, 0);
         assert_eq!((MODKEY | SHIFT | LOCK) & CLEANMASK, MODKEY | SHIFT);
+    }
+
+    #[test]
+    fn menu_modes_round_trip() {
+        for mode in [MenuMode::Apps, MenuMode::Commands] {
+            assert_eq!(MenuMode::parse(mode.as_arg()), Some(mode));
+        }
+        assert_eq!(MenuMode::parse("dmenu"), None);
     }
 }

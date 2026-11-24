@@ -21,7 +21,7 @@ use crate::bar::Bar;
 use crate::client::{Client, SizeHints};
 use crate::config::Config;
 use crate::event;
-use crate::keys::{Action, KeyMap, CLEANMASK, LOCK, MOD2};
+use crate::keys::{Action, KeyMap, MenuMode, CLEANMASK, LOCK, MOD2};
 use crate::layout::{self, LayoutKind};
 use crate::monitor::Monitor;
 use crate::rules;
@@ -1815,30 +1815,36 @@ impl Wm {
         }
     }
 
-    pub fn spawn_dmenu(&mut self) {
-        let monitor = self.focused_monitor.to_string();
-        let argv = [
-            "dmenu_run",
-            "-m",
-            &monitor,
-            "-fn",
-            "monospace:size=10",
-            "-nb",
-            "#222222",
-            "-nf",
-            "#bbbbbb",
-            "-sb",
-            "#005577",
-            "-sf",
-            "#eeeeee",
-        ];
-        self.spawn(&argv);
+    /// Launch the built-in menu as a short-lived child process. Reusing the
+    /// current executable avoids depending on an external `dmenu` binary while
+    /// keeping the WM event loop responsive while the menu owns the keyboard.
+    pub fn spawn_menu(&mut self, mode: MenuMode) {
+        let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
+        let exe = strip_deleted_suffix(exe);
+        let mode = mode.as_arg().to_owned();
+        let area = self
+            .monitors
+            .get(self.focused_monitor)
+            .map(|mon| mon.full_geometry)
+            .unwrap_or(self.screen_rect);
+        let geometry = format!("{},{},{},{}", area.x, area.y, area.w, area.h);
+        let argv = ["--menu", &mode, "--geometry", &geometry];
+        match Command::new(exe)
+            .args(argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => self.children.push(child),
+            Err(e) => tracing::error!("failed to open applications menu: {e}"),
+        }
     }
 
     pub fn execute(&mut self, action: Action) {
         match action {
             Action::Spawn(argv) => self.spawn(argv),
-            Action::SpawnDmenu => self.spawn_dmenu(),
+            Action::Menu(mode) => self.spawn_menu(mode),
             Action::ToggleBar => self.toggle_bar(),
             Action::FocusStack(dir) => self.focus_stack(dir),
             Action::IncNmMaster(d) => self.inc_nmaster(d),

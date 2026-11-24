@@ -1,0 +1,1103 @@
+//! Native, dynamic application menu in pure Rust.
+//!
+//! This is the dmenu replacement. It scans freedesktop `.desktop` files or
+//! `PATH` executables on every launch, ranks them as the user types, and draws
+//! the results with `x11rb` + `fontdue`. It uses no GTK, Cairo, C helper or
+//! `unsafe` code; launching an app is a direct `Command::spawn`, not `sh -c`.
+
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{anyhow, Result};
+use x11rb::connection::Connection;
+use x11rb::image::Image;
+use x11rb::protocol::xproto::{
+    AtomEnum, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
+    GrabMode, InputFocus, PropMode, StackMode, Window, WindowClass,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+
+use crate::bar::write_pixels;
+use crate::config::DEFAULT_CONFIG;
+use crate::font::FontSet;
+use crate::keys::{KeyMap, MenuMode, CLEANMASK, CONTROL, LOCK, MOD4, SHIFT};
+use crate::util::Rect;
+
+const MENU_WM_CLASS: &[u8] = b"dwm-rs-menu\0dwm-rs-menu\0";
+const MENU_TITLE: &[u8] = b"dwm-rs menu";
+
+const XK_BACKSPACE: u32 = 0xff08;
+const XK_TAB: u32 = 0xff09;
+const XK_RETURN: u32 = 0xff0d;
+const XK_ESCAPE: u32 = 0xff1b;
+const XK_HOME: u32 = 0xff50;
+const XK_UP: u32 = 0xff52;
+const XK_PAGE_UP: u32 = 0xff55;
+const XK_DOWN: u32 = 0xff54;
+const XK_PAGE_DOWN: u32 = 0xff56;
+const XK_END: u32 = 0xff57;
+const XK_KP_ENTER: u32 = 0xff8d;
+const XK_KP_0: u32 = 0xffb0;
+const XK_KP_9: u32 = 0xffb9;
+const XK_DELETE: u32 = 0xffff;
+
+/// Parsed command line for the menu child process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuInvocation {
+    pub mode: MenuMode,
+    pub geometry: Option<Rect>,
+}
+
+/// Parse `--menu apps|commands [--geometry x,y,w,h]` and the short
+/// `--commands` form. `None` means the arguments are not a menu invocation.
+pub fn parse_cli(args: &[String]) -> Option<Result<MenuInvocation>> {
+    match args.first().map(String::as_str) {
+        Some("--menu" | "--commands") => Some(parse_menu_args(args)),
+        _ => None,
+    }
+}
+
+fn parse_menu_args(args: &[String]) -> Result<MenuInvocation> {
+    let first = args
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| anyhow!("missing menu mode"))?;
+    let (mode, rest) = if first == "--commands" {
+        (MenuMode::Commands, &args[1..])
+    } else {
+        let value = args
+            .get(1)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow!("--menu needs apps or commands"))?;
+        let mode = MenuMode::parse(value).ok_or_else(|| anyhow!("unknown menu mode: {value}"))?;
+        (mode, &args[2..])
+    };
+
+    let mut geometry = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = &rest[i];
+        if arg == "--geometry" {
+            let value = rest
+                .get(i + 1)
+                .map(String::as_str)
+                .ok_or_else(|| anyhow!("--geometry needs x,y,width,height"))?;
+            geometry = Some(parse_rect(value)?);
+            i += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--geometry=") {
+            geometry = Some(parse_rect(value)?);
+            i += 1;
+            continue;
+        }
+        return Err(anyhow!("unknown menu argument: {arg}"));
+    }
+
+    Ok(MenuInvocation { mode, geometry })
+}
+
+fn parse_rect(value: &str) -> Result<Rect> {
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    let parse = |index: usize, label: &str| -> Result<String> {
+        parts
+            .get(index)
+            .map(|part| (*part).to_owned())
+            .ok_or_else(|| anyhow!("missing {label} in menu geometry"))
+    };
+    if parts.len() != 4 {
+        return Err(anyhow!("menu geometry must be x,y,width,height"));
+    }
+    Ok(Rect::new(
+        parse(0, "x")?.parse()?,
+        parse(1, "y")?.parse()?,
+        parse(2, "width")?.parse()?,
+        parse(3, "height")?.parse()?,
+    ))
+}
+
+/// One launchable entry. `argv` is already split and field codes are removed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopApp {
+    pub name: String,
+    pub exec: String,
+    pub argv: Vec<String>,
+    pub search: String,
+    pub terminal: bool,
+}
+
+impl DesktopApp {
+    fn new(name: String, exec: String, search: String, terminal: bool) -> Self {
+        let argv = split_exec(&exec);
+        Self {
+            name,
+            exec,
+            argv,
+            search,
+            terminal,
+        }
+    }
+
+    fn launch(&self) {
+        if self.argv.is_empty() {
+            return;
+        }
+        let mut argv = if self.terminal {
+            let mut args = vec!["st".to_owned(), "-e".to_owned()];
+            args.extend(self.argv.iter().cloned());
+            args
+        } else {
+            self.argv.clone()
+        };
+        let Some(program) = argv.first().cloned() else {
+            return;
+        };
+        argv.remove(0);
+        let _ = Command::new(program)
+            .args(argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+/// Parse the `[Desktop Entry]` group of a freedesktop `.desktop` file.
+pub(crate) fn parse_desktop_entry(content: &str) -> Option<DesktopApp> {
+    let mut in_entry = false;
+    let mut kind = None;
+    let mut name = None;
+    let mut localized_names = Vec::new();
+    let mut generic = None;
+    let mut keywords = None;
+    let mut comment = None;
+    let mut exec = None;
+    let mut try_exec = None;
+    let mut hidden = false;
+    let mut terminal = false;
+    let mut only_show_in: Vec<String> = Vec::new();
+    let mut not_show_in: Vec<String> = Vec::new();
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "Type" => kind = Some(value.to_owned()),
+            "Name" => name = Some(value.to_owned()),
+            k if k.starts_with("Name[") && k.ends_with(']') => {
+                localized_names.push((k[5..k.len() - 1].to_owned(), value.to_owned()));
+            }
+            "GenericName" => generic = Some(value.to_owned()),
+            "Keywords" => keywords = Some(value.to_owned()),
+            "Comment" => comment = Some(value.to_owned()),
+            "Exec" => exec = Some(value.to_owned()),
+            "TryExec" => try_exec = Some(value.to_owned()),
+            "Hidden" | "NoDisplay" => hidden |= is_true(value),
+            "Terminal" => terminal = is_true(value),
+            "OnlyShowIn" => only_show_in = split_list(value),
+            "NotShowIn" => not_show_in = split_list(value),
+            _ => {}
+        }
+    }
+
+    if kind.as_deref().is_some_and(|kind| kind != "Application") || hidden {
+        return None;
+    }
+    if let Some(try_exec) = try_exec {
+        if !try_exec.is_empty() && !executable_exists(&try_exec) {
+            return None;
+        }
+    }
+    if !only_show_in.is_empty() {
+        let current = desktop_names();
+        if !current.is_empty()
+            && !only_show_in
+                .iter()
+                .any(|v| current.iter().any(|c| eq_ignore(v, c)))
+        {
+            return None;
+        }
+    }
+    if !not_show_in.is_empty() {
+        let current = desktop_names();
+        if not_show_in
+            .iter()
+            .any(|v| current.iter().any(|c| eq_ignore(v, c)))
+        {
+            return None;
+        }
+    }
+
+    let mut name = name?;
+    for locale in locale_candidates() {
+        if let Some((_, localized)) = localized_names
+            .iter()
+            .find(|(key, _)| eq_ignore(key, &locale))
+        {
+            name = localized.clone();
+            break;
+        }
+    }
+    let raw_exec = expand_exec(&exec?);
+    if name.is_empty() || raw_exec.is_empty() || split_exec(&raw_exec).is_empty() {
+        return None;
+    }
+    let search = [name.as_str(), generic.as_deref().unwrap_or(""), &raw_exec]
+        .iter()
+        .copied()
+        .chain(keywords.as_deref())
+        .chain(comment.as_deref())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    Some(DesktopApp::new(name, raw_exec, search, terminal))
+}
+
+fn is_true(value: &str) -> bool {
+    eq_ignore(value, "true")
+}
+
+fn eq_ignore(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+fn split_list(value: &str) -> Vec<String> {
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn desktop_names() -> Vec<String> {
+    env::var("XDG_CURRENT_DESKTOP")
+        .map(|value| split_list(&value))
+        .unwrap_or_default()
+}
+
+fn locale_candidates() -> Vec<String> {
+    let raw = env::var("LC_MESSAGES")
+        .or_else(|_| env::var("LANG"))
+        .unwrap_or_default();
+    let locale = raw.split('.').next().unwrap_or("").replace('-', "_");
+    let mut out = Vec::new();
+    if !locale.is_empty() {
+        out.push(locale.clone());
+        if let Some((language, _)) = locale.split_once('_') {
+            out.push(language.to_owned());
+        }
+    }
+    out
+}
+
+/// Remove freedesktop field codes. The menu launches apps without file or URL
+/// arguments, so `%f`, `%U`, etc. all disappear; `%%` becomes a literal `%`.
+pub(crate) fn expand_exec(exec: &str) -> String {
+    let mut out = String::with_capacity(exec.len());
+    let mut chars = exec.chars();
+    let mut skip_space = false;
+    while let Some(c) = chars.next() {
+        if skip_space && c.is_whitespace() {
+            skip_space = false;
+            continue;
+        }
+        skip_space = false;
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('f' | 'F' | 'u' | 'U' | 'i' | 'c' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm') => {
+                skip_space = true;
+            }
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// Split an Exec value into argv without invoking a shell. Handles quotes and
+/// backslash escapes, which are the quoting forms used by `.desktop` files.
+pub(crate) fn split_exec(command: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut started = false;
+
+    for c in command.chars() {
+        if escaped {
+            current.push(c);
+            escaped = false;
+            started = true;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            started = true;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            match quote {
+                Some(active) if active == c => quote = None,
+                None => {
+                    quote = Some(c);
+                    started = true;
+                }
+                _ => current.push(c),
+            }
+            continue;
+        }
+        if c.is_whitespace() && quote.is_none() {
+            if started {
+                args.push(std::mem::take(&mut current));
+                started = false;
+            }
+            continue;
+        }
+        current.push(c);
+        started = true;
+    }
+    if started {
+        args.push(current);
+    }
+    args
+}
+
+/// Subsequence score with bonuses for prefix, word-start and adjacent matches.
+/// `None` means the query does not match.
+pub(crate) fn fuzzy_score(text: &str, query: &str) -> Option<u32> {
+    let needle: Vec<char> = query.trim().to_lowercase().chars().collect();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let haystack: Vec<char> = text.to_lowercase().chars().collect();
+    let mut score = 0u32;
+    let mut next = 0usize;
+    let mut previous_match = false;
+
+    for (i, c) in haystack.iter().enumerate() {
+        if *c != needle[next] {
+            previous_match = false;
+            continue;
+        }
+        score += 10;
+        if i == 0 {
+            score += 20;
+        }
+        if previous_match {
+            score += 15;
+        }
+        if i > 0 && !haystack[i - 1].is_alphanumeric() {
+            score += 12;
+        }
+        previous_match = true;
+        next += 1;
+        if next == needle.len() {
+            return Some(score);
+        }
+    }
+    None
+}
+
+fn executable_exists(name: &str) -> bool {
+    if name.contains('/') {
+        Path::new(name).is_file()
+    } else {
+        find_in_path(name).is_some()
+    }
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    for dir in env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn unique_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    dirs.into_iter()
+        .filter(|dir| seen.insert(dir.clone()))
+        .collect()
+}
+
+fn application_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    match env::var_os("XDG_DATA_HOME") {
+        Some(home) => dirs.push(PathBuf::from(home).join("applications")),
+        None => {
+            if let Some(home) = env::var_os("HOME") {
+                dirs.push(PathBuf::from(home).join(".local/share/applications"));
+            }
+        }
+    }
+    match env::var_os("XDG_DATA_DIRS") {
+        Some(value) => {
+            for dir in env::split_paths(&value) {
+                dirs.push(dir.join("applications"));
+            }
+        }
+        None => {
+            dirs.push(PathBuf::from("/usr/local/share/applications"));
+            dirs.push(PathBuf::from("/usr/share/applications"));
+        }
+    }
+    unique_dirs(dirs)
+}
+
+/// Load desktop applications from every XDG data directory.
+pub fn load_desktop_apps() -> Vec<DesktopApp> {
+    let mut seen = HashSet::new();
+    let mut apps = Vec::new();
+    for dir in application_dirs() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some(app) = parse_desktop_entry(&content) else {
+                continue;
+            };
+            if seen.insert(app.name.clone()) {
+                apps.push(app);
+            }
+        }
+    }
+    apps
+}
+
+/// Load PATH executables for the classic dmenu_run replacement mode.
+pub fn load_path_commands() -> Vec<DesktopApp> {
+    let Some(path) = env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut apps = Vec::new();
+    for dir in env::split_paths(&path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_executable(&path) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || !seen.insert(name.to_owned()) {
+                continue;
+            }
+            apps.push(DesktopApp::new(
+                name.to_owned(),
+                name.to_owned(),
+                name.to_owned(),
+                false,
+            ));
+        }
+    }
+    apps
+}
+
+fn ranked_indices(apps: &[DesktopApp], query: &str) -> Vec<usize> {
+    let mut scored: Vec<(u32, usize)> = apps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, app)| {
+            let score = fuzzy_score(&app.name, query)
+                .map(|score| score.saturating_add(1000))
+                .or_else(|| fuzzy_score(&app.search, query))?;
+            Some((score, i))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| apps[a.1].name.cmp(&apps[b.1].name))
+    });
+    scored.into_iter().map(|(_, i)| i).collect()
+}
+
+struct MenuState {
+    query: String,
+    ranked: Vec<usize>,
+    selected: usize,
+    scroll: usize,
+}
+
+impl MenuState {
+    fn new(apps: &[DesktopApp]) -> Self {
+        let ranked = ranked_indices(apps, "");
+        Self {
+            query: String::new(),
+            ranked,
+            selected: 0,
+            scroll: 0,
+        }
+    }
+
+    fn refresh(&mut self, apps: &[DesktopApp], visible_rows: usize) {
+        self.ranked = ranked_indices(apps, &self.query);
+        self.selected = self.selected.min(self.ranked.len().saturating_sub(1));
+        self.clamp_scroll(visible_rows);
+    }
+
+    fn clamp_scroll(&mut self, visible_rows: usize) {
+        let visible = visible_rows.max(1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        }
+        if self.selected >= self.scroll + visible {
+            self.scroll = self.selected + 1 - visible;
+        }
+    }
+
+    fn move_selection(&mut self, delta: i32, visible_rows: usize) {
+        if self.ranked.is_empty() {
+            self.selected = 0;
+            self.scroll = 0;
+            return;
+        }
+        let len = self.ranked.len() as i32;
+        self.selected = (self.selected as i32 + delta).clamp(0, len - 1) as usize;
+        self.clamp_scroll(visible_rows);
+    }
+
+    fn jump(&mut self, index: usize, visible_rows: usize) {
+        if self.ranked.is_empty() {
+            return;
+        }
+        self.selected = index.min(self.ranked.len() - 1);
+        self.clamp_scroll(visible_rows);
+    }
+}
+
+fn keysym_to_char(sym: u32) -> Option<char> {
+    if sym & 0xff00_0000 == 0x0100_0000 {
+        return char::from_u32(sym & 0x00ff_ffff);
+    }
+    if (XK_KP_0..=XK_KP_9).contains(&sym) {
+        return char::from_digit(sym - XK_KP_0, 10);
+    }
+    if sym < 0x100 {
+        return char::from_u32(sym);
+    }
+    None
+}
+
+fn keymap(conn: &RustConnection) -> Result<KeyMap> {
+    let setup = conn.setup();
+    let reply = conn
+        .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?
+        .reply()?;
+    Ok(KeyMap::new(
+        setup.min_keycode,
+        reply.keysyms_per_keycode,
+        reply.keysyms,
+    ))
+}
+
+fn menu_rect(area: Rect, screen_width: u32, screen_height: u32) -> (i16, i16, u16, u16) {
+    let margin_x = 40u32.min(area.w / 2);
+    let margin_y = 80u32.min(area.h / 2);
+    let limit = u32::from(u16::MAX);
+    let width = area.w.saturating_sub(margin_x * 2).clamp(1, 760.min(limit));
+    let height = area.h.saturating_sub(margin_y * 2).clamp(1, 560.min(limit));
+    let x = area.x.saturating_add(((area.w - width) / 2) as i32);
+    let y = area.y.saturating_add(margin_y as i32);
+    let max_x = screen_width.saturating_sub(width) as i32;
+    let max_y = screen_height.saturating_sub(height) as i32;
+    (
+        x.clamp(0, max_x).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        y.clamp(0, max_y).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        width as u16,
+        height as u16,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    conn: &RustConnection,
+    gc: Gcontext,
+    window: Window,
+    image: &mut Option<Image<'static>>,
+    pixels: &mut Vec<u32>,
+    state: &MenuState,
+    apps: &[DesktopApp],
+    font: &FontSet,
+    width: u32,
+    height: u32,
+    root_depth: u8,
+    input_h: u32,
+    row_h: u32,
+) -> Result<()> {
+    let colors = DEFAULT_CONFIG.colors;
+    pixels.resize(
+        width as usize * height as usize,
+        colors.norm_bg & 0x00ff_ffff,
+    );
+    FontSet::fill_rect(pixels, width, height, 0, 0, width, 1, colors.norm_border);
+    FontSet::fill_rect(
+        pixels,
+        width,
+        height,
+        0,
+        height as i32 - 1,
+        width,
+        1,
+        colors.norm_border,
+    );
+    FontSet::fill_rect(pixels, width, height, 0, 0, 1, height, colors.norm_border);
+    FontSet::fill_rect(
+        pixels,
+        width,
+        height,
+        width as i32 - 1,
+        0,
+        1,
+        height,
+        colors.norm_border,
+    );
+
+    let prompt = format!("> {}", state.query);
+    font.draw_text_at(
+        pixels,
+        width,
+        height,
+        8,
+        6,
+        width.saturating_sub(16),
+        0,
+        &prompt,
+        colors.norm_fg,
+    );
+    FontSet::fill_rect(
+        pixels,
+        width,
+        height,
+        4,
+        input_h as i32 - 2,
+        width - 8,
+        1,
+        colors.norm_border,
+    );
+
+    let visible_rows = height.saturating_sub(input_h + 4) / row_h;
+    for (row, &idx) in state
+        .ranked
+        .iter()
+        .skip(state.scroll)
+        .take(visible_rows as usize)
+        .enumerate()
+    {
+        let y = input_h as i32 + row as i32 * row_h as i32;
+        let selected = state.scroll + row == state.selected;
+        let (fg, bg) = if selected {
+            (colors.sel_fg, colors.sel_bg)
+        } else {
+            (colors.norm_fg, colors.norm_bg)
+        };
+        FontSet::fill_rect(pixels, width, height, 2, y, width - 4, row_h, bg);
+        font.draw_text_at(
+            pixels,
+            width,
+            height,
+            8,
+            y + ((row_h - font.height) / 2) as i32,
+            width.saturating_sub(16),
+            0,
+            &apps[idx].name,
+            fg,
+        );
+    }
+
+    let needs_buffer = image
+        .as_ref()
+        .is_none_or(|img| img.width() != width as u16 || img.height() != height as u16);
+    if needs_buffer {
+        *image = Some(Image::allocate_native(
+            width as u16,
+            height as u16,
+            root_depth,
+            conn.setup(),
+        )?);
+    }
+    let image = image.as_mut().expect("image buffer was just allocated");
+    write_pixels(image, pixels.as_slice());
+    image.put(conn, window, gc, 0, 0)?;
+    Ok(())
+}
+
+fn menu_loop(
+    conn: &RustConnection,
+    gc: Gcontext,
+    window: Window,
+    apps: &[DesktopApp],
+    font: &FontSet,
+    map: &KeyMap,
+    width: u32,
+    height: u32,
+    root_depth: u8,
+    input_h: u32,
+    row_h: u32,
+    visible_rows: usize,
+) -> Result<()> {
+    let mut state = MenuState::new(apps);
+    let mut pixels = Vec::new();
+    let mut image = None;
+
+    loop {
+        draw(
+            conn,
+            gc,
+            window,
+            &mut image,
+            &mut pixels,
+            &state,
+            apps,
+            font,
+            width,
+            height,
+            root_depth,
+            input_h,
+            row_h,
+        )?;
+        conn.flush()?;
+
+        match conn.wait_for_event()? {
+            Event::KeyPress(e) => {
+                let key_state = u16::from(e.state);
+                let clean = key_state & CLEANMASK;
+                let level = if key_state & (SHIFT | LOCK) != 0 {
+                    1
+                } else {
+                    0
+                };
+                let sym = map
+                    .lookup(e.detail, level)
+                    .or_else(|| map.lookup(e.detail, 0))
+                    .unwrap_or(0);
+
+                if clean & CONTROL != 0 {
+                    match sym {
+                        0x0075 | 0x0055 => {
+                            state.query.clear();
+                            state.refresh(apps, visible_rows);
+                            continue;
+                        }
+                        0x0068 | 0x0048 => {
+                            state.query.pop();
+                            state.refresh(apps, visible_rows);
+                            continue;
+                        }
+                        0x006e | 0x004e => {
+                            state.move_selection(1, visible_rows);
+                            continue;
+                        }
+                        0x0070 | 0x0050 => {
+                            state.move_selection(-1, visible_rows);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+
+                match sym {
+                    XK_ESCAPE => break,
+                    XK_RETURN | XK_KP_ENTER => {
+                        if let Some(&idx) = state.ranked.get(state.selected) {
+                            apps[idx].launch();
+                        }
+                        break;
+                    }
+                    XK_BACKSPACE => {
+                        state.query.pop();
+                        state.refresh(apps, visible_rows);
+                    }
+                    XK_DELETE => {
+                        state.query.clear();
+                        state.refresh(apps, visible_rows);
+                    }
+                    XK_UP => state.move_selection(-1, visible_rows),
+                    XK_DOWN => state.move_selection(1, visible_rows),
+                    XK_PAGE_UP => state.move_selection(-(visible_rows as i32), visible_rows),
+                    XK_PAGE_DOWN => state.move_selection(visible_rows as i32, visible_rows),
+                    XK_HOME => state.jump(0, visible_rows),
+                    XK_END => state.jump(state.ranked.len().saturating_sub(1), visible_rows),
+                    XK_TAB => {
+                        state.move_selection(if clean & SHIFT != 0 { -1 } else { 1 }, visible_rows)
+                    }
+                    _ => {
+                        if clean & (CONTROL | MOD4) == 0 {
+                            if let Some(c) = keysym_to_char(sym) {
+                                state.query.push(c);
+                                state.refresh(apps, visible_rows);
+                            }
+                        }
+                    }
+                }
+            }
+            Event::ButtonPress(e) if e.detail == 1 => {
+                let y = i32::from(e.event_y);
+                if y >= input_h as i32 {
+                    let row = state.scroll + (y - input_h as i32) as usize / row_h as usize;
+                    if row < state.ranked.len() {
+                        state.selected = row;
+                        apps[state.ranked[row]].launch();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Run the menu event loop. The caller supplies the focused monitor geometry
+/// so the window appears in the same place as the dmenu key it replaces.
+pub fn run(invocation: MenuInvocation) -> Result<()> {
+    let apps = match invocation.mode {
+        MenuMode::Apps => load_desktop_apps(),
+        MenuMode::Commands => load_path_commands(),
+    };
+    let mut apps = apps;
+    apps.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let (conn, screen_num) = RustConnection::connect(None)?;
+    let screen = conn.setup().roots[screen_num].clone();
+    let root = screen.root;
+    let area = invocation.geometry.unwrap_or_else(|| {
+        Rect::new(
+            0,
+            0,
+            u32::from(screen.width_in_pixels),
+            u32::from(screen.height_in_pixels),
+        )
+    });
+    let (x, y, width_u16, height_u16) = menu_rect(
+        area,
+        u32::from(screen.width_in_pixels),
+        u32::from(screen.height_in_pixels),
+    );
+    let width = u32::from(width_u16);
+    let height = u32::from(height_u16);
+
+    let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(15.0))?;
+    let row_h = font.height + 8;
+    let input_h = row_h + 12;
+    let visible_rows = height.saturating_sub(input_h + 4) / row_h;
+
+    let previous_focus = conn.get_input_focus()?.reply()?;
+    let gc = conn.generate_id()?;
+    conn.create_gc(gc, root, &CreateGCAux::new())?;
+    let window = conn.generate_id()?;
+    conn.create_window(
+        screen.root_depth,
+        window,
+        root,
+        x,
+        y,
+        width_u16,
+        height_u16,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(DEFAULT_CONFIG.colors.norm_bg)
+            .override_redirect(1)
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::KEY_PRESS
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::STRUCTURE_NOTIFY,
+            ),
+    )?;
+    conn.change_property(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        8,
+        MENU_WM_CLASS.len() as u32,
+        MENU_WM_CLASS,
+    )?;
+    conn.change_property(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        8,
+        MENU_TITLE.len() as u32,
+        MENU_TITLE,
+    )?;
+    conn.map_window(window)?;
+    conn.configure_window(
+        window,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+    )?;
+    conn.grab_keyboard(
+        false,
+        window,
+        x11rb::CURRENT_TIME,
+        GrabMode::ASYNC,
+        GrabMode::ASYNC,
+    )?;
+    conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)?;
+    conn.flush()?;
+
+    let result = menu_loop(
+        &conn,
+        gc,
+        window,
+        &apps,
+        &font,
+        &keymap(&conn)?,
+        width,
+        height,
+        screen.root_depth,
+        input_h,
+        row_h,
+        visible_rows as usize,
+    );
+
+    conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+    conn.set_input_focus(
+        previous_focus.revert_to,
+        previous_focus.focus,
+        x11rb::CURRENT_TIME,
+    )
+    .ok();
+    conn.flush().ok();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli() {
+        let args = vec![
+            "--menu".to_owned(),
+            "apps".to_owned(),
+            "--geometry".to_owned(),
+            "10,20,400,500".to_owned(),
+        ];
+        let invocation = parse_cli(&args).unwrap().unwrap();
+        assert_eq!(invocation.mode, MenuMode::Apps);
+        assert_eq!(invocation.geometry, Some(Rect::new(10, 20, 400, 500)));
+        assert_eq!(
+            parse_cli(&["--commands".to_owned()]).unwrap().unwrap().mode,
+            MenuMode::Commands
+        );
+        assert!(parse_cli(&["--wm".to_owned()]).is_none());
+    }
+
+    #[test]
+    fn parses_desktop_entry() {
+        let entry = r#"
+[Desktop Entry]
+Type=Application
+Name=Firefox
+Exec=firefox %u
+Keywords=web;browser;
+Terminal=false
+"#;
+        let app = parse_desktop_entry(entry).expect("valid desktop entry");
+        assert_eq!(app.name, "Firefox");
+        assert_eq!(app.exec, "firefox");
+        assert_eq!(app.argv, vec!["firefox"]);
+        assert!(app.search.contains("browser"));
+        assert!(!app.terminal);
+    }
+
+    #[test]
+    fn skips_hidden_non_app_and_try_exec_failures() {
+        let hidden = "[Desktop Entry]\nName=Hidden\nExec=hidden\nHidden=true\n";
+        assert!(parse_desktop_entry(hidden).is_none());
+        let missing =
+            "[Desktop Entry]\nName=Missing\nExec=missing\nTryExec=definitely-not-a-real-binary\n";
+        assert!(parse_desktop_entry(missing).is_none());
+        let panel = "[Desktop Entry]\nType=Application\nName=Panel\nExec=panel\nNoDisplay=true\n";
+        assert!(parse_desktop_entry(panel).is_none());
+    }
+
+    #[test]
+    fn expands_field_codes() {
+        assert_eq!(expand_exec("app %f %U %% %i"), "app %");
+        assert_eq!(expand_exec("env FOO=1 app"), "env FOO=1 app");
+    }
+
+    #[test]
+    fn splits_exec_without_a_shell() {
+        assert_eq!(
+            split_exec("app --title=\"My App\" 'two words' plain\\ space"),
+            vec!["app", "--title=My App", "two words", "plain space"]
+        );
+    }
+
+    #[test]
+    fn fuzzy_score_prefers_prefix_matches() {
+        let prefix = fuzzy_score("Firefox Web Browser", "fir").unwrap();
+        let middle = fuzzy_score("Firefox Web Browser", "web").unwrap();
+        assert!(prefix > middle);
+        assert!(fuzzy_score("Firefox", "zzz").is_none());
+    }
+
+    #[test]
+    fn maps_only_real_text_keysyms() {
+        assert_eq!(keysym_to_char(0x0061), Some('a'));
+        assert_eq!(keysym_to_char(XK_KP_0 + 7), Some('7'));
+        assert_eq!(keysym_to_char(0x0101_f600), Some('😀'));
+        assert_eq!(keysym_to_char(XK_UP), None);
+    }
+
+    #[test]
+    fn empty_query_lists_everything_alphabetically() {
+        let apps = vec![
+            DesktopApp::new("zebra".into(), "z".into(), "zebra".into(), false),
+            DesktopApp::new("alpha".into(), "a".into(), "alpha".into(), false),
+        ];
+        let ranked = ranked_indices(&apps, "");
+        assert_eq!(ranked, vec![1, 0]);
+    }
+}

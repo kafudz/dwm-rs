@@ -1,10 +1,11 @@
 //! Compile-time configuration mirroring the upstream `config.def.h`.
 
 use crate::keys::{
-    Action, ButtonBinding, Click, KeyBinding, CONTROL, MODKEY, SHIFT, XF86_AUDIO_LOWER_VOLUME,
-    XF86_AUDIO_MUTE, XF86_AUDIO_RAISE_VOLUME, XF86_MON_BRIGHTNESS_DOWN, XF86_MON_BRIGHTNESS_UP,
-    XK_0, XK_1, XK_B, XK_COMMA, XK_D, XK_F, XK_H, XK_I, XK_J, XK_K, XK_L, XK_M, XK_O, XK_P,
-    XK_PERIOD, XK_PRINT, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T, XK_TAB, XK_V, XK_Z,
+    Action, ButtonBinding, Click, KeyBinding, MenuMode, CONTROL, MODKEY, SHIFT,
+    XF86_AUDIO_LOWER_VOLUME, XF86_AUDIO_MUTE, XF86_AUDIO_RAISE_VOLUME, XF86_MON_BRIGHTNESS_DOWN,
+    XF86_MON_BRIGHTNESS_UP, XK_0, XK_1, XK_B, XK_COMMA, XK_D, XK_F, XK_H, XK_I, XK_J, XK_K, XK_L,
+    XK_M, XK_O, XK_P, XK_PERIOD, XK_PRINT, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T, XK_TAB, XK_V,
+    XK_Z,
 };
 use crate::layout::LayoutKind;
 use crate::rules::Rule;
@@ -27,55 +28,6 @@ const BRIGHTER: &[&str] = &["brightnessctl", "set", "10%+"];
 const DIMMER: &[&str] = &["brightnessctl", "set", "10%-"];
 const TERM: &[&str] = &["st"];
 
-// Upstream `config.h` commands, kept byte-for-byte so key bindings behave the
-// same as the C fork. `dmenumon` is written by `spawn()` for `DMENU`; the
-// current config does not pass it to dmenu, but the command shape is preserved.
-pub const DMENU: &[&str] = &[
-    "dmenu_run",
-    "-C",
-    "-i",
-    "-L",
-    "-R",
-    "-l",
-    "10",
-    "-pp",
-    "30",
-    "-ip",
-    "30",
-    "-z",
-    "400",
-    "-y",
-    "30",
-    "-x",
-    "760",
-    "-bw",
-    "1",
-    "-nb",
-    "#101113",
-];
-pub const DMENU_DESKTOP: &[&str] = &[
-    "dmenu_apps",
-    "-C",
-    "-i",
-    "-L",
-    "-R",
-    "-l",
-    "10",
-    "-pp",
-    "30",
-    "-ip",
-    "30",
-    "-z",
-    "400",
-    "-y",
-    "30",
-    "-x",
-    "760",
-    "-bw",
-    "1",
-    "-nb",
-    "#101113",
-];
 const SYSMENU: &[&str] = &["sysmenu"];
 const SCREENSHOT: &[&str] = &["/bin/sh", "-c", "$HOME/bin/screenshot.sh"];
 const SCREENSHOT_SEL: &[&str] = &["/bin/sh", "-c", "$HOME/bin/screenshotsel.sh"];
@@ -158,11 +110,12 @@ const BASE_KEYS: &[KeyBinding] = &[
         key: XF86_AUDIO_MUTE,
         action: Action::Spawn(VOL_MUTE),
     },
-    // Programs and window commands, in upstream `config.h` order.
+    // Programs and window commands, in upstream `config.h` order. The two
+    // dmenu keys now open the built-in Rust menu without changing shortcuts.
     KeyBinding {
         mods: MODKEY,
         key: XK_P,
-        action: Action::Spawn(DMENU_DESKTOP),
+        action: Action::Menu(MenuMode::Apps),
     },
     KeyBinding {
         mods: MODKEY,
@@ -182,7 +135,7 @@ const BASE_KEYS: &[KeyBinding] = &[
     KeyBinding {
         mods: MODKEY,
         key: XK_O,
-        action: Action::Spawn(DMENU),
+        action: Action::Menu(MenuMode::Commands),
     },
     KeyBinding {
         mods: MODKEY,
@@ -520,6 +473,20 @@ mod tests {
             binding.mods == MODKEY | SHIFT
                 && binding.key == XK_R
                 && matches!(binding.action, Action::Restart)
+        }));
+    }
+
+    #[test]
+    fn dmenu_keys_open_the_native_menu() {
+        assert!(DEFAULT_CONFIG.keys.iter().any(|binding| {
+            binding.mods == MODKEY
+                && binding.key == XK_P
+                && matches!(binding.action, Action::Menu(MenuMode::Apps))
+        }));
+        assert!(DEFAULT_CONFIG.keys.iter().any(|binding| {
+            binding.mods == MODKEY
+                && binding.key == XK_O
+                && matches!(binding.action, Action::Menu(MenuMode::Commands))
         }));
     }
 

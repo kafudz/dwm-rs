@@ -19,6 +19,7 @@ pub mod event;
 pub mod font;
 pub mod keys;
 pub mod layout;
+pub mod menu;
 pub mod monitor;
 pub mod rules;
 pub mod status_panel;

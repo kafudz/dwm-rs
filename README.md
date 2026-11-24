@@ -33,8 +33,8 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
 - Mouse move/resize with snap and the upstream `refreshrate` throttle
 - `dwmstatus`: panel geometry reservation, root status text, popup floating with
   self-placed geometry, and re-raise after restart
-- Media keys (brightness/volume), dmenu, terminal, screenshot scripts, `sysmenu`,
-  refresh, restart, quit
+- Media keys (brightness/volume), native dynamic application menu (dmenu
+  replacement), terminal, screenshot scripts, `sysmenu`, refresh, restart, quit
 - Config mirrors upstream `config.h`: rules, key/button tables, colours, fonts
 - Xft-style Nerd Font text rendered in pure Rust (`fontdb` + `fontdue`), with
   `TEXTW()`-equivalent hit testing and bar layout
@@ -65,6 +65,26 @@ The WM and `dwmstatus` share three X11 contracts:
   reservation;
 - a root `WM_NAME` — including the single blank space `dwmstatus` writes —
   suppresses dwm-rs's fallback status text instead of being treated as missing.
+
+### Application menu
+
+`Alt+P` opens the built-in application menu instead of `dmenu_apps`, and
+`Alt+O` opens the PATH-command menu instead of `dmenu_run`. The menu is a
+short-lived child of the WM, so the WM keeps servicing X events while the menu
+owns the keyboard.
+
+Entries are rebuilt on every launch from XDG `.desktop` files or `PATH`
+executables. Typing ranks results by name, keywords and comments; arrows,
+Page Up/Down, Tab, Home/End, Backspace, Delete, Ctrl+U/H/N/P, Enter and Escape
+are supported. Clicking a row launches it directly. Executables are started
+with `Command`, never through a shell.
+
+It can also be invoked manually:
+
+```sh
+dwm-rs --menu apps
+dwm-rs --menu commands --geometry 0,30,1920,1050
+```
 
 ### Configuration
 
