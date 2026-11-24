@@ -288,7 +288,6 @@ impl Wm {
         let locks = [0u16, LOCK, MOD2, LOCK | MOD2];
         self.conn
             .ungrab_button(0u8.into(), client.window, ModMask::from(0u16))?;
-<<<<<<< HEAD
         if !focused {
             // Click-to-focus, as upstream `grabbuttons()`: freeze the pointer
             // on any click in an unfocused client; the button handler focuses
@@ -305,8 +304,6 @@ impl Wm {
                 ModMask::ANY,
             )?;
         }
-=======
->>>>>>> 808fb2e48c4c2f1a59a1c52b872c60314a028175
         for binding in self.config.buttons {
             if binding.click != crate::keys::Click::ClientWin {
                 continue;
