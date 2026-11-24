@@ -4,8 +4,7 @@ use crate::keys::{
     Action, ButtonBinding, Click, KeyBinding, MenuMode, CONTROL, MODKEY, SHIFT,
     XF86_AUDIO_LOWER_VOLUME, XF86_AUDIO_MUTE, XF86_AUDIO_RAISE_VOLUME, XF86_MON_BRIGHTNESS_DOWN,
     XF86_MON_BRIGHTNESS_UP, XK_0, XK_1, XK_B, XK_COMMA, XK_D, XK_F, XK_H, XK_I, XK_J, XK_K, XK_L,
-    XK_M, XK_O, XK_P, XK_PERIOD, XK_PRINT, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T, XK_TAB, XK_V,
-    XK_Z,
+    XK_M, XK_O, XK_P, XK_PERIOD, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T, XK_TAB, XK_Z,
 };
 use crate::layout::LayoutKind;
 use crate::rules::Rule;
@@ -27,10 +26,6 @@ const VOL_MUTE: &[&str] = &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"
 const BRIGHTER: &[&str] = &["brightnessctl", "set", "10%+"];
 const DIMMER: &[&str] = &["brightnessctl", "set", "10%-"];
 const TERM: &[&str] = &["st"];
-
-const SYSMENU: &[&str] = &["sysmenu"];
-const SCREENSHOT: &[&str] = &["/bin/sh", "-c", "$HOME/bin/screenshot.sh"];
-const SCREENSHOT_SEL: &[&str] = &["/bin/sh", "-c", "$HOME/bin/screenshotsel.sh"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Colors {
@@ -66,7 +61,7 @@ pub struct Config {
     pub rules: &'static [Rule],
     /// `WM_CLASS` instance or class names of popup windows (besides the
     /// `dwmstatus-popup` clock popups) that close on a click outside them, such
-    /// as the window `sysmenu` opens.
+    /// as a menu window of your own. Empty by default.
     pub dismiss_classes: &'static [&'static str],
     pub layouts: &'static [LayoutKind],
     pub master_factor: f32,
@@ -120,21 +115,6 @@ const BASE_KEYS: &[KeyBinding] = &[
         mods: MODKEY,
         key: XK_P,
         action: Action::Menu(MenuMode::Apps),
-    },
-    KeyBinding {
-        mods: MODKEY,
-        key: XK_V,
-        action: Action::Spawn(SYSMENU),
-    },
-    KeyBinding {
-        mods: 0,
-        key: XK_PRINT,
-        action: Action::Spawn(SCREENSHOT),
-    },
-    KeyBinding {
-        mods: SHIFT,
-        key: XK_PRINT,
-        action: Action::Spawn(SCREENSHOT_SEL),
     },
     KeyBinding {
         mods: MODKEY,
@@ -370,7 +350,7 @@ pub const DEFAULT_CONFIG: Config = Config {
             monitor: None,
         },
     ],
-    dismiss_classes: &["sysmenu"],
+    dismiss_classes: &[],
     layouts: &[LayoutKind::Tile, LayoutKind::Floating, LayoutKind::Monocle],
     master_factor: 0.50,
     master_count: 1,
@@ -470,11 +450,6 @@ mod tests {
             .any(|r| r.class == Some("dwmstatus-popup") && r.floating));
         assert!(!DEFAULT_CONFIG.keys.is_empty());
         assert!(!DEFAULT_CONFIG.buttons.is_empty());
-    }
-
-    #[test]
-    fn popups_close_on_outside_click() {
-        assert!(DEFAULT_CONFIG.dismiss_classes.contains(&"sysmenu"));
     }
 
     #[test]

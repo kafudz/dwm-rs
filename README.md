@@ -34,7 +34,7 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
 - `dwmstatus`: panel geometry reservation, root status text, popup floating with
   self-placed geometry, and re-raise after restart
 - Media keys (brightness/volume), native dynamic application menu (dmenu
-  replacement), terminal, screenshot scripts, `sysmenu`, refresh, restart, quit
+  replacement), terminal, refresh, restart, quit
 - Per-workspace settings (dwm `pertag`): every tag remembers its own layout,
   master count, master size and bar visibility
 - Config mirrors upstream `config.h`: rules, key/button tables, colours, fonts
@@ -97,8 +97,7 @@ dwm-rs --menu commands --geometry 0,30,1920,1050
 
 There is deliberately no runtime `config.toml`: upstream is configured by
 editing `config.h` and recompiling, so this port mirrors that model in
-`src/config.rs`. Screenshot scripts and `sysmenu` remain external commands, but
-they are bound to the same keys as upstream. Workspace/tag numbers use
+`src/config.rs`. Workspace/tag numbers use
 `workspace_font` (currently `Cairo:size=17`), and the tile/float/monocle layout
 icons use `layout_font` (currently `Cairo:size=17`); leave either empty to
 inherit the main `font`. Status text keeps the main font. Alt+Shift+R restarts
