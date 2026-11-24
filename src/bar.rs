@@ -32,8 +32,8 @@ pub struct Bar {
     pub gc: Gcontext,
     /// Main font, used for the clock/status text and the bar height.
     pub font: FontSet,
-    /// Optional separate font for workspace/tag labels. `None` means the labels
-    /// share `font`, so their size matches the clock/status text by default.
+    /// Optional separate font for workspace/tag numbers. `None` means the
+    /// labels share `font`, as in upstream.
     workspace_font: Option<FontSet>,
     pub height: u32,
     /// Advance width of `M`, kept for callers that need a single-cell width.
@@ -49,15 +49,22 @@ pub struct Bar {
 impl Bar {
     pub fn create(conn: &RustConnection, screen_num: usize, config: &Config) -> Result<Self> {
         let font = FontSet::load(config.font)?;
-        // Only rasterise a second face when the workspace size really differs.
-        // The default `None` inherits the main size, which is what the clock and
-        // status text use.
-        let workspace_font = match config.workspace_font_size {
-            Some(size) if (size - font.size()).abs() > 0.01 => {
-                Some(FontSet::load_sized(config.font, Some(size))?)
-            }
-            _ => None,
+        // Workspace numbers can use a different face and/or size. An empty
+        // pattern inherits the main face, which is the upstream behaviour.
+        let workspace_pattern = if config.workspace_font.is_empty() {
+            config.font
+        } else {
+            config.workspace_font
         };
+        let workspace_font =
+            if workspace_pattern == config.font && config.workspace_font_size.is_none() {
+                None
+            } else {
+                Some(FontSet::load_sized(
+                    workspace_pattern,
+                    config.workspace_font_size,
+                )?)
+            };
         // Upstream uses the configured height verbatim; zero requests the
         // font-derived height (`lrpad + 2`).
         let height = if config.bar_height > 0 {
@@ -85,7 +92,7 @@ impl Bar {
         })
     }
 
-    /// Font used for the workspace/tag labels and the layout symbol.
+    /// Font used for the workspace/tag numbers.
     fn workspace_font(&self) -> &FontSet {
         self.workspace_font.as_ref().unwrap_or(&self.font)
     }
@@ -198,23 +205,29 @@ impl Bar {
         pixels.clear();
         pixels.resize(width as usize * height as usize, c.norm_bg & 0x00ff_ffff);
 
-        let textw = |text: &str| self.workspace_text_width(text);
-        // Workspace labels and the layout symbol may use a different size from
-        // the clock/status text; the bar height still follows the main font.
+        // Workspace numbers may use their own face/size; the layout symbol and
+        // status text keep the main font. The bar height follows the main font.
         let wfont = self.workspace_font();
         let wlrpad = wfont.height;
-        let text_box =
-            |pixels: &mut Vec<u32>, x: i32, w: u32, text: &str, fg: u32, bg: u32, invert: bool| {
-                let (box_bg, box_fg) = if invert { (fg, bg) } else { (bg, fg) };
-                FontSet::fill_rect(pixels, width, height, x, 0, w, height, box_bg);
-                if cfg!(feature = "text") {
-                    wfont.draw_text(pixels, width, height, x, 0, w, wlrpad / 2, text, box_fg);
-                }
-            };
+        let text_box = |pixels: &mut Vec<u32>,
+                        x: i32,
+                        w: u32,
+                        text: &str,
+                        fg: u32,
+                        bg: u32,
+                        invert: bool,
+                        font: &FontSet,
+                        pad: u32| {
+            let (box_bg, box_fg) = if invert { (fg, bg) } else { (bg, fg) };
+            FontSet::fill_rect(pixels, width, height, x, 0, w, height, box_bg);
+            if cfg!(feature = "text") {
+                font.draw_text(pixels, width, height, x, 0, w, pad / 2, text, box_fg);
+            }
+        };
 
         let mut x = 0i32;
         for (i, &label) in config.tags.iter().enumerate() {
-            let w = textw(label) + wlrpad;
+            let w = self.workspace_text_width(label) + wlrpad;
             let mask = 1u32 << i;
             let selected = monitor.selected_tags & mask != 0;
             let (fg, bg) = if selected {
@@ -223,7 +236,7 @@ impl Bar {
                 (c.norm_fg, c.norm_bg)
             };
             let invert = urgent & mask != 0;
-            text_box(&mut pixels, x, w, label, fg, bg, invert);
+            text_box(&mut pixels, x, w, label, fg, bg, invert, wfont, wlrpad);
 
             if occupied & mask != 0 {
                 let boxs = (wlrpad / 9).max(1) as i32;
@@ -263,8 +276,18 @@ impl Bar {
         }
 
         let symbol = monitor.layout().symbol();
-        let sw = textw(symbol) + wlrpad;
-        text_box(&mut pixels, x, sw, symbol, c.norm_fg, c.norm_bg, false);
+        let sw = self.text_width(symbol) + lrpad;
+        text_box(
+            &mut pixels,
+            x,
+            sw,
+            symbol,
+            c.norm_fg,
+            c.norm_bg,
+            false,
+            &self.font,
+            lrpad,
+        );
         x += sw as i32;
 
         // No window title: clear everything up to the status slot. The tray is
@@ -412,6 +435,14 @@ mod tests {
         assert!(font.height > 0);
         assert!(font.text_width("T") > 0);
         assert!(font.text_width("  T") > font.text_width("T"));
+    }
+
+    #[test]
+    fn workspace_font_pattern_loads_at_configured_size() {
+        let config = &crate::config::DEFAULT_CONFIG;
+        let font = FontSet::load(config.workspace_font).expect("workspace font must be loadable");
+        assert!((font.size() - 14.0).abs() < 0.01);
+        assert!(font.text_width("1") > 0);
     }
 
     #[test]
