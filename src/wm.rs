@@ -9,8 +9,8 @@ use slab::Slab;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, NotifyMask as RandrNotifyMask};
 use x11rb::protocol::xproto::{
-    ChangeWindowAttributesAux, ConfigureNotifyEvent, ConfigureWindowAux, ConnectionExt, EventMask,
-    GrabMode, InputFocus, MapState, ModMask, StackMode, Window,
+    ButtonIndex, ChangeWindowAttributesAux, ConfigureNotifyEvent, ConfigureWindowAux,
+    ConnectionExt, EventMask, GrabMode, InputFocus, MapState, ModMask, StackMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -74,9 +74,7 @@ impl Wm {
                 EventMask::SUBSTRUCTURE_REDIRECT
                     | EventMask::SUBSTRUCTURE_NOTIFY
                     | EventMask::BUTTON_PRESS
-                    | EventMask::POINTER_MOTION
                     | EventMask::ENTER_WINDOW
-                    | EventMask::LEAVE_WINDOW
                     | EventMask::STRUCTURE_NOTIFY
                     | EventMask::PROPERTY_CHANGE,
             ),
@@ -283,13 +281,29 @@ impl Wm {
         Ok(())
     }
 
-    pub fn grab_buttons(&self, key: usize, _focused: bool) -> Result<()> {
+    pub fn grab_buttons(&self, key: usize, focused: bool) -> Result<()> {
         let Some(client) = self.clients.get(key) else {
             return Ok(());
         };
         let locks = [0u16, LOCK, MOD2, LOCK | MOD2];
         self.conn
-            .ungrab_button(0u8, client.window, ModMask::from(0u16))?;
+            .ungrab_button(0u8.into(), client.window, ModMask::from(0u16))?;
+        if !focused {
+            // Click-to-focus, as upstream `grabbuttons()`: freeze the pointer
+            // on any click in an unfocused client; the button handler focuses
+            // it and replays the click to the application.
+            self.conn.grab_button(
+                false,
+                client.window,
+                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+                GrabMode::SYNC,
+                GrabMode::SYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                ButtonIndex::ANY,
+                ModMask::ANY,
+            )?;
+        }
         for binding in self.config.buttons {
             if binding.click != crate::keys::Click::ClientWin {
                 continue;
@@ -321,7 +335,10 @@ impl Wm {
                 .ok()
                 .and_then(|c| c.reply().ok());
             if let Some(attrs) = attrs {
-                if !attrs.override_redirect {
+                if !attrs.override_redirect
+                    && attrs.map_state == MapState::VIEWABLE
+                    && !self.monitors.iter().any(|m| m.bar_window == window)
+                {
                     candidates.push(window);
                 }
             }
@@ -395,7 +412,12 @@ impl Wm {
                 client.tags.trailing_zeros()
             };
             self.atoms
-                .set_u32(&self.conn, client.window, self.atoms.net_wm_desktop, &[desktop])
+                .set_u32(
+                    &self.conn,
+                    client.window,
+                    self.atoms.net_wm_desktop,
+                    &[desktop],
+                )
                 .ok();
         }
         Ok(())
@@ -477,7 +499,9 @@ impl Wm {
             || attrs.class == x11rb::protocol::xproto::WindowClass::INPUT_ONLY
             || self.client_key(window).is_some()
             || window == self.wm_check
+            || self.monitors.iter().any(|m| m.bar_window == window)
             || self.systray.as_ref().is_some_and(|s| s.window == window)
+            || self.systray.as_ref().is_some_and(|s| s.is_icon(window))
         {
             return Err(anyhow!("window is not manageable"));
         }
@@ -614,9 +638,12 @@ impl Wm {
         let Some(key) = self.client_key(window) else {
             return;
         };
+        // Must be computed before the slab entry goes away: `focused_client()`
+        // looks the key up in `self.clients` and would otherwise always say no,
+        // leaving focus on a dead window after every close.
+        let was_focused = self.focused_client() == Some(key);
         let client = self.clients.remove(key);
         let mon_idx = client.monitor;
-        let was_focused = self.focused_client() == Some(key);
         if let Some(mon) = self.monitors.get_mut(mon_idx) {
             mon.detach(key);
         }
@@ -774,10 +801,8 @@ impl Wm {
 
         // Capture the previously focused client *before* changing the stack:
         // raising `key` makes it the new head of the focus stack.
-        let previous = self
-            .focused_client()
-            .filter(|&k| k != key)
-            .and_then(|k| self.clients.get(k).map(|c| c.window));
+        let previous_key = self.focused_client().filter(|&k| k != key);
+        let previous = previous_key.and_then(|k| self.clients.get(k).map(|c| c.window));
         let (window, never_focus, was_urgent) = match self.clients.get(key) {
             Some(c) => (c.window, c.never_focus, c.is_urgent),
             None => return,
@@ -790,6 +815,10 @@ impl Wm {
                     &ChangeWindowAttributesAux::new().border_pixel(self.config.colors.norm_border),
                 )
                 .ok();
+        }
+        if let Some(pk) = previous_key {
+            // Upstream `unfocus()`: the old client goes back to click-to-focus.
+            self.grab_buttons(pk, false).ok();
         }
         self.focused_monitor = mon_idx;
         if let Some(mon) = self.monitors.get_mut(mon_idx) {
@@ -986,6 +1015,11 @@ impl Wm {
         let Some(key) = self.focused_client() else {
             return;
         };
+        // Upstream ignores an empty tag mask; applying it would hide the
+        // client on every tag with no way to bring it back.
+        if mask & TAGMASK == 0 {
+            return;
+        }
         self.clients[key].tags = mask & TAGMASK;
         let mon = self.clients[key].monitor;
         self.focus_visible();

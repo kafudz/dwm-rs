@@ -104,4 +104,3 @@ mod tests {
         assert!(!rule_matches(&substring, "Firefox", "Navigator", "Other"));
     }
 }
-

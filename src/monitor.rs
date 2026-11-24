@@ -160,4 +160,3 @@ mod tests {
         assert_eq!(m.geometry, Rect::new(0, 0, 800, 600));
     }
 }
-

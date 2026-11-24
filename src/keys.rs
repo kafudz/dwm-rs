@@ -11,7 +11,7 @@ pub const MOD3: u16 = 1 << 5;
 pub const MOD4: u16 = 1 << 6;
 pub const MOD5: u16 = 1 << 7;
 /// Strip the lock modifiers before matching bindings.
-pub const CLEANMASK: u16 = 0x7f & !(LOCK | MOD2);
+pub const CLEANMASK: u16 = 0xff & !(LOCK | MOD2);
 
 // Keysyms (from X11/keysymdef.h and X11/XF86keysym.h).
 pub const XK_SPACE: u32 = 0x0020;
@@ -186,4 +186,3 @@ mod tests {
         assert_eq!((MODKEY | SHIFT | LOCK) & CLEANMASK, MODKEY | SHIFT);
     }
 }
-

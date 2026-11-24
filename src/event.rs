@@ -1,6 +1,6 @@
 //! X11 event dispatch. All policy lives on `Wm`; this module only routes.
 
-use x11rb::protocol::xproto::{Atom, ConfigureWindowAux, ConnectionExt, Property, Window};
+use x11rb::protocol::xproto::{Allow, Atom, ConfigureWindowAux, ConnectionExt, Property, Window};
 use x11rb::protocol::Event;
 
 use crate::keys::{Click, CLEANMASK, SHIFT};
@@ -36,10 +36,19 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
             }
         }
         Event::DestroyNotify(e) => {
+            let was_icon = wm
+                .systray
+                .as_ref()
+                .is_some_and(|tray| tray.is_icon(e.window));
             if let Some(tray) = wm.systray.as_mut() {
                 tray.undock(e.window);
             }
             wm.unmanage(e.window);
+            if was_icon {
+                // Give the icon's slot back to the bar.
+                let _ = wm.refresh_systray();
+                wm.draw_all_bars();
+            }
         }
         Event::ConfigureRequest(e) => {
             if let Some(key) = wm.client_key(e.window) {
@@ -75,12 +84,10 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                     let max_x = area.x + area.w as i32;
                     let max_y = area.y + area.h as i32;
                     if client.is_floating && client.geom.x + client.geom.w as i32 + bw > max_x {
-                        client.geom.x =
-                            area.x + (area.w as i32 - (client.geom.w as i32 + bw)) / 2;
+                        client.geom.x = area.x + (area.w as i32 - (client.geom.w as i32 + bw)) / 2;
                     }
                     if client.is_floating && client.geom.y + client.geom.h as i32 + bw > max_y {
-                        client.geom.y =
-                            area.y + (area.h as i32 - (client.geom.h as i32 + bw)) / 2;
+                        client.geom.y = area.y + (area.h as i32 - (client.geom.h as i32 + bw)) / 2;
                     }
                     if mask & (CW_X | CW_Y) != 0 && mask & (CW_WIDTH | CW_HEIGHT) == 0 {
                         wm.send_configure_notify(key);
@@ -319,6 +326,12 @@ fn handle_button(wm: &mut Wm, window: Window, button: u8, state: u16, x: i32) {
     }
 
     if let Some(key) = wm.client_key(window) {
+        // Upstream `buttonpress()`: focus the clicked client, then replay the
+        // click that the click-to-focus grab froze so the application gets it.
+        wm.focus(key);
+        wm.conn
+            .allow_events(Allow::REPLAY_POINTER, x11rb::CURRENT_TIME)
+            .ok();
         let action = wm
             .config
             .buttons
@@ -326,7 +339,6 @@ fn handle_button(wm: &mut Wm, window: Window, button: u8, state: u16, x: i32) {
             .find(|b| b.click == Click::ClientWin && b.button == button && b.mods == mods)
             .map(|b| b.action);
         if let Some(action) = action {
-            wm.focus(key);
             wm.execute(action);
         }
     }
@@ -387,4 +399,3 @@ fn handle_property(wm: &mut Wm, window: Window, atom: Atom, state: Property) {
         wm.update_window_type(key);
     }
 }
-

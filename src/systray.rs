@@ -395,4 +395,87 @@ impl Systray {
             &ConfigureWindowAux::new()
                 .x(x)
                 .y(mon.y)
+                .width(total)
+                .height(mon.h)
+                .stack_mode(StackMode::ABOVE)
+                .sibling(bar_window),
+        )?;
+        conn.map_window(self.window)?;
 
+        let mut cursor = x + config.systray_spacing as i32;
+        for icon in self.icons.iter().filter(|i| i.active) {
+            let h = icon.height.min(mon.h).max(1);
+            let w = icon.width.min(mon.w).max(1);
+            conn.configure_window(
+                icon.window,
+                &ConfigureWindowAux::new()
+                    .x(cursor - x)
+                    .y((mon.h as i32 - h as i32) / 2)
+                    .width(w)
+                    .height(h),
+            )?;
+            conn.change_window_attributes(
+                icon.window,
+                &ChangeWindowAttributesAux::new().background_pixel(config.colors.norm_bg),
+            )?;
+            conn.map_window(icon.window)?;
+            cursor += w as i32 + config.systray_spacing as i32;
+        }
+        for icon in self.icons.iter().filter(|i| !i.active) {
+            conn.unmap_window(icon.window)?;
+        }
+        conn.flush()?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Send a XEmbed message to every embedded icon.
+    pub fn broadcast(&self, conn: &RustConnection, atoms: &Atoms, message: u32) -> Result<()> {
+        for icon in &self.icons {
+            let event = client_message_bytes(icon.window, atoms.xembed, [0, message, 0, 0, 0]);
+            conn.send_event(false, icon.window, EventMask::NO_EVENT, event)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_message_layout() {
+        let bytes = client_message_bytes(0x1234, 0x99, [1, 2, 3, 4, 5]);
+        assert_eq!(bytes[0], 33);
+        assert_eq!(bytes[1], 32);
+        assert_eq!(u32::from_ne_bytes(bytes[4..8].try_into().unwrap()), 0x1234);
+        assert_eq!(u32::from_ne_bytes(bytes[8..12].try_into().unwrap()), 0x99);
+        assert_eq!(u32::from_ne_bytes(bytes[12..16].try_into().unwrap()), 1);
+        assert_eq!(u32::from_ne_bytes(bytes[28..32].try_into().unwrap()), 5);
+    }
+
+    #[test]
+    fn tray_width_includes_trailing_spacing_and_skips_inactive_icons() {
+        let config = &crate::config::DEFAULT_CONFIG;
+        let tray = Systray {
+            window: 1,
+            icons: vec![
+                Icon {
+                    window: 2,
+                    width: 16,
+                    height: 16,
+                    active: true,
+                },
+                Icon {
+                    window: 3,
+                    width: 16,
+                    height: 16,
+                    active: false,
+                },
+            ],
+            failed: false,
+            dirty: false,
+        };
+        assert_eq!(tray.width(config), 2 * config.systray_spacing + 16);
+    }
+}

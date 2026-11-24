@@ -230,9 +230,7 @@ impl FontSet {
         let x64 = x as i64;
         let right = x64 + width as i64;
         let mut cx = x64 + lpad as i64;
-        let baseline = y as i64
-            + ((img_h as i64 - self.height as i64) / 2)
-            + self.ascent as i64;
+        let baseline = y as i64 + ((img_h as i64 - self.height as i64) / 2) + self.ascent as i64;
         let fg = fg & 0x00ff_ffff;
 
         for c in text.chars() {
@@ -268,7 +266,9 @@ impl FontSet {
         let Some(glyph) = self.glyph(c) else { return };
         let m = &glyph.metrics;
         let left = x + m.xmin as i64;
-        let top = baseline + m.ymin as i64 - m.height as i64;
+        // fontdue's y axis points up: the bitmap's bottom edge sits `ymin`
+        // above the baseline, so in screen coordinates (y down) it is `- ymin`.
+        let top = baseline - m.ymin as i64 - m.height as i64;
         let iw = img_w as i64;
         let ih = img_h as i64;
 
@@ -334,4 +334,3 @@ mod tests {
         }
     }
 }
-

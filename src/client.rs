@@ -214,4 +214,3 @@ mod tests {
         assert!(r.w <= r.h + 1);
     }
 }
-

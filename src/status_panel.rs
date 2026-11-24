@@ -150,4 +150,3 @@ mod tests {
         assert_eq!(resolve_status_text(None, None, "dwm-rs"), "dwm-rs");
     }
 }
-

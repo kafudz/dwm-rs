@@ -47,6 +47,11 @@ impl Bar {
         };
         let char_width = font.text_width("M").max(1);
         let gc = conn.generate_id()?;
+        let root = conn.setup().roots[screen_num].root;
+        // One GC for every bar window. It is created against the root so that
+        // adding a second monitor does not re-create the same GC id (which the
+        // server rejects with BadIDChoice). Bar windows copy the root's depth.
+        conn.create_gc(gc, root, &CreateGCAux::new())?;
         let depth = conn.setup().roots[screen_num].root_depth;
         Ok(Self {
             gc,
@@ -85,8 +90,11 @@ impl Bar {
             0,
             WindowClass::INPUT_OUTPUT,
             x11rb::COPY_FROM_PARENT,
+            // Like upstream, the bar is override-redirect: it must never be
+            // picked up by `scan()` and managed (tiled) as a normal client.
             &CreateWindowAux::new()
                 .background_pixel(bg)
+                .override_redirect(1)
                 .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS),
         )?;
         // Keep the class hint byte-for-byte compatible with upstream's
@@ -100,7 +108,6 @@ impl Bar {
             u32::try_from(BAR_WM_CLASS.len()).unwrap_or(0),
             BAR_WM_CLASS,
         )?;
-        conn.create_gc(self.gc, window, &CreateGCAux::new())?;
         Ok(())
     }
 
@@ -224,4 +231,76 @@ impl Bar {
         let gap = config.status_gap.min(width) as i32;
         let status_x = (width as i32 - status_reserved as i32 - gap).max(x);
         if status_x > x {
+            FontSet::fill_rect(
+                &mut pixels,
+                width,
+                height,
+                x,
+                0,
+                (status_x - x) as u32,
+                height,
+                c.norm_bg,
+            );
+        }
 
+        if is_selected && status_reserved > 0 && !monitor.status_text.is_empty() {
+            let lpad = (lrpad / 2).saturating_sub(2);
+            self.font.draw_text(
+                &mut pixels,
+                width,
+                height,
+                status_x,
+                0,
+                status_reserved,
+                lpad,
+                &monitor.status_text,
+                c.norm_fg,
+            );
+        }
+
+        let mut image =
+            Image::allocate_native(width as u16, height as u16, self.depth, conn.setup())?;
+        for (i, &pixel) in pixels.iter().enumerate() {
+            image.put_pixel(
+                (i % width as usize) as u16,
+                (i / width as usize) as u16,
+                pixel,
+            );
+        }
+        let _ = image.put(conn, monitor.bar_window, self.gc, 0, 0)?;
+        atoms.delete(conn, monitor.bar_window, atoms.net_wm_name)?;
+        conn.flush()?;
+        Ok(())
+    }
+}
+
+/// Truncate to at most `max_chars` characters (ASCII status text by contract).
+pub fn truncate_to_width(text: &str, max_chars: u32) -> String {
+    text.chars().take(max_chars as usize).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncation() {
+        assert_eq!(truncate_to_width("hello", 3), "hel");
+        assert_eq!(truncate_to_width("hello", 99), "hello");
+        assert_eq!(truncate_to_width("über", 3), "übe");
+    }
+
+    #[test]
+    fn bar_class_matches_dwmstatus_contract() {
+        assert_eq!(BAR_WM_CLASS, b"dwm\0dwm\0");
+    }
+
+    #[test]
+    fn loads_nerd_font_for_bar() {
+        let config = &crate::config::DEFAULT_CONFIG;
+        let font = FontSet::load(config.font).expect("configured font must be loadable");
+        assert!(font.height > 0);
+        assert!(font.text_width("T") > 0);
+        assert!(font.text_width("  T") > font.text_width("T"));
+    }
+}

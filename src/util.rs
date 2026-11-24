@@ -116,4 +116,3 @@ mod tests {
         assert!(!r.contains(4, 6));
     }
 }
-
