@@ -61,10 +61,16 @@ const ASCII_W: u32 = 0x0077;
 
 /// Space below the final visible row.
 const LIST_PADDING: u32 = 4;
-/// Blank rows between application entries.
-const ROW_GAP: u32 = 8;
+/// Blank space between application entries.
+const ROW_GAP: u32 = 6;
 /// Padding inside each application row, above and below the text.
-const ROW_PADDING: u32 = 6;
+const ROW_PADDING: u32 = 9;
+/// Margin between the window edge and the input field / result rows.
+const OUTER_PAD: u32 = 12;
+/// Vertical padding inside the input field.
+const FIELD_PAD_Y: u32 = 10;
+/// Horizontal padding between a box's edge and its text.
+const TEXT_INSET: u32 = 14;
 /// Requested menu width in pixels. Narrow screens still clamp it down.
 const MENU_WIDTH: u32 = 400;
 
@@ -778,6 +784,50 @@ fn desired_height(result_count: usize, input_h: u32, row_h: u32, max_height: u32
     needed.clamp(minimum.min(max_height), max_height)
 }
 
+/// Linear blend of two 24-bit colours: `t = 0` is `base`, `t = 1` is `over`.
+fn mix(base: u32, over: u32, t: f32) -> u32 {
+    let channel = |shift: u32| {
+        let a = ((base >> shift) & 0xff) as f32;
+        let b = ((over >> shift) & 0xff) as f32;
+        (a + (b - a) * t).round().clamp(0.0, 255.0) as u32
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+/// Height of the input field for `font`.
+fn field_height(font: &FontSet) -> u32 {
+    font.height + FIELD_PAD_Y * 2
+}
+
+/// Soften the four corners of a filled rectangle by repainting a few pixels
+/// with the colour underneath it.
+fn round_corners(
+    pixels: &mut [u32],
+    img_w: u32,
+    img_h: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    under: u32,
+) {
+    if w < 6 || h < 6 {
+        return;
+    }
+    let (right, bottom) = (x + w as i32 - 1, y + h as i32 - 1);
+    let cuts = [(0, 0), (1, 0), (0, 1)];
+    for (dx, dy) in cuts {
+        for (px, py) in [
+            (x + dx, y + dy),
+            (right - dx, y + dy),
+            (x + dx, bottom - dy),
+            (right - dx, bottom - dy),
+        ] {
+            FontSet::fill_rect(pixels, img_w, img_h, px, py, 1, 1, under);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     conn: &RustConnection,
@@ -796,14 +846,18 @@ fn draw(
     row_h: u32,
 ) -> Result<()> {
     let colors = DEFAULT_CONFIG.colors;
+    let bg = colors.norm_bg & 0x00ff_ffff;
+    let dim = mix(bg, colors.norm_fg, 0.55);
+    let field_bg = mix(bg, colors.norm_fg, 0.09);
+    let accent = colors.sel_bg & 0x00ff_ffff;
+    let border = mix(colors.norm_border, accent, 0.6);
     // `resize` alone only fills *new* elements. Without clearing first, text,
     // caret and rows from the previous frame stay on screen.
     pixels.clear();
-    pixels.resize(
-        width as usize * height as usize,
-        colors.norm_bg & 0x00ff_ffff,
-    );
-    FontSet::fill_rect(pixels, width, height, 0, 0, width, 1, colors.norm_border);
+    pixels.resize(width as usize * height as usize, bg);
+
+    // Window outline.
+    FontSet::fill_rect(pixels, width, height, 0, 0, width, 1, border);
     FontSet::fill_rect(
         pixels,
         width,
@@ -812,9 +866,9 @@ fn draw(
         height as i32 - 1,
         width,
         1,
-        colors.norm_border,
+        border,
     );
-    FontSet::fill_rect(pixels, width, height, 0, 0, 1, height, colors.norm_border);
+    FontSet::fill_rect(pixels, width, height, 0, 0, 1, height, border);
     FontSet::fill_rect(
         pixels,
         width,
@@ -823,74 +877,137 @@ fn draw(
         0,
         1,
         height,
-        colors.norm_border,
+        border,
     );
 
+    // Input field: a slightly lighter rounded box with an accent edge.
+    let pad = OUTER_PAD as i32;
+    let field_w = width.saturating_sub(OUTER_PAD * 2);
+    let field_h = field_height(font);
+    FontSet::fill_rect(pixels, width, height, pad, pad, field_w, field_h, field_bg);
+    FontSet::fill_rect(pixels, width, height, pad, pad, 3, field_h, accent);
+    round_corners(pixels, width, height, pad, pad, field_w, field_h, bg);
+
+    let text_y = pad + FIELD_PAD_Y as i32;
+    let prompt_x = pad + TEXT_INSET as i32;
     let prompt_width = font.text_width(prompt);
-    let query_x = 8 + prompt_width as i32;
-    let query_width = width.saturating_sub(prompt_width + 16);
+    font.draw_text_at(
+        pixels, width, height, prompt_x, text_y, field_w, 0, prompt, dim,
+    );
+
+    // Result counter, right-aligned inside the field.
+    let count = state.ranked.len().to_string();
+    let count_width = font.text_width(&count);
+    let count_x = pad + field_w as i32 - TEXT_INSET as i32 - count_width as i32;
     font.draw_text_at(
         pixels,
         width,
         height,
-        8,
-        6,
-        width.saturating_sub(16),
+        count_x,
+        text_y,
+        count_width + 2,
         0,
-        prompt,
-        colors.norm_fg,
+        &count,
+        dim,
     );
+
+    let query_x = prompt_x + prompt_width as i32 + 4;
+    let query_width = (count_x - 12 - query_x).max(0) as u32;
     font.draw_text_at(
         pixels,
         width,
         height,
         query_x,
-        6,
+        text_y,
         query_width,
         0,
         &state.query,
         colors.sel_fg,
     );
     let caret_x = query_x + font.text_width(&state.prefix()) as i32;
-    if caret_x >= 0 && caret_x < width as i32 - 2 {
+    if caret_x < count_x - 8 {
         FontSet::fill_rect(
             pixels,
             width,
             height,
             caret_x,
-            5,
+            text_y,
             2,
-            input_h.saturating_sub(10),
-            colors.norm_fg,
+            font.height,
+            colors.sel_fg,
         );
     }
-    let visible_rows = height.saturating_sub(input_h + LIST_PADDING) / row_h;
+
+    // Result rows.
+    let visible_rows = (height.saturating_sub(input_h + LIST_PADDING) / row_h) as usize;
     let item_h = row_h.saturating_sub(ROW_GAP);
-    for (row, &idx) in state
-        .ranked
-        .iter()
-        .skip(state.scroll)
-        .take(visible_rows as usize)
-        .enumerate()
-    {
-        let y = input_h as i32 + row as i32 * row_h as i32;
-        let selected = state.scroll + row == state.selected;
-        let (fg, bg) = if selected {
-            (colors.sel_fg, colors.sel_bg)
-        } else {
-            (colors.norm_fg, colors.norm_bg)
-        };
-        FontSet::fill_rect(pixels, width, height, 2, y, width - 4, item_h, bg);
+    let item_w = width.saturating_sub(OUTER_PAD * 2);
+    let text_dy = (item_h.saturating_sub(font.height) / 2) as i32;
+    let row_text_x = pad + TEXT_INSET as i32;
+    let row_text_w = item_w.saturating_sub(TEXT_INSET * 2);
+
+    if state.ranked.is_empty() {
         font.draw_text_at(
             pixels,
             width,
             height,
-            8,
-            y + ROW_PADDING as i32,
-            width.saturating_sub(16),
+            row_text_x,
+            input_h as i32 + text_dy,
+            row_text_w,
+            0,
+            "No matching entries",
+            dim,
+        );
+    }
+    for (row, &idx) in state
+        .ranked
+        .iter()
+        .skip(state.scroll)
+        .take(visible_rows)
+        .enumerate()
+    {
+        let y = input_h as i32 + row as i32 * row_h as i32;
+        let selected = state.scroll + row == state.selected;
+        let fg = if selected {
+            colors.sel_fg
+        } else {
+            colors.norm_fg
+        };
+        if selected {
+            FontSet::fill_rect(pixels, width, height, pad, y, item_w, item_h, accent);
+            round_corners(pixels, width, height, pad, y, item_w, item_h, bg);
+        }
+        font.draw_text_at(
+            pixels,
+            width,
+            height,
+            row_text_x,
+            y + text_dy,
+            row_text_w,
             0,
             &apps[idx].name,
             fg,
+        );
+    }
+
+    // Slim scrollbar when the list is longer than the window.
+    let total = state.ranked.len();
+    if visible_rows > 0 && total > visible_rows {
+        let track_h = (visible_rows as u32 * row_h).saturating_sub(ROW_GAP);
+        let thumb_h =
+            (track_h * visible_rows as u32 / total as u32).clamp(20.min(track_h), track_h);
+        let travel = track_h - thumb_h;
+        let max_scroll = (total - visible_rows).max(1) as u32;
+        let thumb_y = input_h as i32 + (travel * state.scroll as u32 / max_scroll) as i32;
+        FontSet::fill_rect(
+            pixels,
+            width,
+            height,
+            width as i32 - 6,
+            thumb_y,
+            3,
+            thumb_h,
+            mix(bg, colors.norm_fg, 0.35),
         );
     }
 
@@ -1074,7 +1191,10 @@ fn menu_loop(
                         if y >= input_h as i32 {
                             let offset = (y - input_h as i32) as u32;
                             let row = state.scroll + offset as usize / row_h as usize;
-                            let inside_row = offset % row_h < row_h.saturating_sub(ROW_GAP);
+                            let in_columns = i32::from(e.event_x) >= OUTER_PAD as i32
+                                && i32::from(e.event_x) < width as i32 - OUTER_PAD as i32;
+                            let inside_row =
+                                in_columns && offset % row_h < row_h.saturating_sub(ROW_GAP);
                             if inside_row && row < state.ranked.len() {
                                 state.selected = row;
                                 apps[state.ranked[row]].launch();
@@ -1149,7 +1269,7 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
 
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(15.0))?;
     let row_h = font.height + ROW_PADDING * 2 + ROW_GAP;
-    let input_h = row_h + 12;
+    let input_h = OUTER_PAD * 2 + field_height(&font);
     let initial_height = desired_height(apps.len(), input_h, row_h, max_height);
 
     let previous_focus = conn.get_input_focus()?.reply()?;
@@ -1336,6 +1456,25 @@ Terminal=false
         ];
         let ranked = ranked_indices(&apps, "");
         assert_eq!(ranked, vec![1, 0]);
+    }
+
+    #[test]
+    fn mix_blends_channels() {
+        assert_eq!(mix(0x00_0000, 0xff_ffff, 0.0), 0x00_0000);
+        assert_eq!(mix(0x00_0000, 0xff_ffff, 1.0), 0xff_ffff);
+        assert_eq!(mix(0x10_2030, 0x10_2030, 0.5), 0x10_2030);
+        assert_eq!(mix(0x00_0000, 0x64_c8_fa, 0.5), 0x32_64_7d);
+    }
+
+    #[test]
+    fn rounded_corners_only_touch_the_corners() {
+        let mut px = vec![1u32; 10 * 10];
+        round_corners(&mut px, 10, 10, 0, 0, 10, 10, 9);
+        assert_eq!(px[0], 9);
+        assert_eq!(px[9], 9);
+        assert_eq!(px[90], 9);
+        assert_eq!(px[99], 9);
+        assert_eq!(px[5 * 10 + 5], 1);
     }
 
     #[test]
