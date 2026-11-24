@@ -1,32 +1,20 @@
-use super::{Layout, LayoutContext};
+//! Monocle: every client occupies the full screen area.
+
 use crate::util::Rect;
 
-pub struct MonocleLayout;
+pub fn monocle_rect(area: Rect) -> Rect {
+    area
+}
 
-impl Layout for MonocleLayout {
-    fn symbol(&self) -> &'static str {
-        "[M]"
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    fn arrange(&self, ctx: &LayoutContext) -> Vec<(usize, Rect)> {
-        let bw = ctx.border_px as u32 * 2;
-        let area = Rect::new(
-            ctx.monitor.geometry.x,
-            ctx.monitor.geometry.y + ctx.bar_height as i32,
-            ctx.monitor.geometry.w.saturating_sub(bw),
-            ctx.monitor.geometry.h.saturating_sub(ctx.bar_height + bw),
+    #[test]
+    fn monocle_is_full_area() {
+        assert_eq!(
+            monocle_rect(Rect::new(0, 20, 1920, 1060)),
+            Rect::new(0, 20, 1920, 1060)
         );
-
-        ctx.monitor
-            .clients
-            .iter()
-            .copied()
-            .filter(|&k| {
-                ctx.clients.get(k).map_or(false, |c| {
-                    !c.is_floating && !c.is_fullscreen && c.is_visible_on(ctx.monitor.selected_tags)
-                })
-            })
-            .map(|k| (k, area))
-            .collect()
     }
 }

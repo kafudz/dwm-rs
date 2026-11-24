@@ -1,47 +1,229 @@
+//! Atom interning and typed property access on top of `x11rb`.
+
 use anyhow::Result;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::Atom;
+use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, PropMode, Window};
 use x11rb::rust_connection::RustConnection;
 
+#[derive(Debug, Clone)]
 pub struct Atoms {
+    pub wm_name: Atom,
+    pub wm_class: Atom,
+    pub wm_hints: Atom,
+    pub wm_normal_hints: Atom,
+    pub wm_transient_for: Atom,
     pub wm_protocols: Atom,
-    pub wm_delete: Atom,
-    pub utf8_string: Atom,
+    pub wm_delete_window: Atom,
+    pub wm_state: Atom,
+    pub wm_change_state: Atom,
+    pub net_supported: Atom,
+    pub net_client_list: Atom,
+    pub net_client_list_stacking: Atom,
+    pub net_active_window: Atom,
+    pub net_current_desktop: Atom,
+    pub net_number_of_desktops: Atom,
+    pub net_desktop_names: Atom,
+    pub net_workarea: Atom,
     pub net_wm_name: Atom,
+    pub net_wm_state: Atom,
+    pub net_wm_state_fullscreen: Atom,
+    pub net_wm_state_hidden: Atom,
+    pub net_wm_state_demands_attention: Atom,
     pub net_wm_window_type: Atom,
+    pub net_wm_window_type_dock: Atom,
+    pub net_wm_desktop: Atom,
+    pub net_supporting_wm_check: Atom,
     pub net_system_tray_s0: Atom,
     pub net_system_tray_opcode: Atom,
     pub net_system_tray_orientation: Atom,
     pub manager: Atom,
     pub xembed: Atom,
     pub xembed_info: Atom,
+    pub utf8_string: Atom,
+    pub cardinal: Atom,
+    pub window: Atom,
+    pub atom: Atom,
+    pub string: Atom,
 }
 
 impl Atoms {
     pub fn new(conn: &RustConnection) -> Result<Self> {
         Ok(Self {
+            wm_name: intern(conn, b"WM_NAME")?,
+            wm_class: intern(conn, b"WM_CLASS")?,
+            wm_hints: intern(conn, b"WM_HINTS")?,
+            wm_normal_hints: intern(conn, b"WM_NORMAL_HINTS")?,
+            wm_transient_for: intern(conn, b"WM_TRANSIENT_FOR")?,
             wm_protocols: intern(conn, b"WM_PROTOCOLS")?,
-            wm_delete: intern(conn, b"WM_DELETE_WINDOW")?,
-            utf8_string: intern(conn, b"UTF8_STRING")?,
+            wm_delete_window: intern(conn, b"WM_DELETE_WINDOW")?,
+            wm_state: intern(conn, b"WM_STATE")?,
+            wm_change_state: intern(conn, b"WM_CHANGE_STATE")?,
+            net_supported: intern(conn, b"_NET_SUPPORTED")?,
+            net_client_list: intern(conn, b"_NET_CLIENT_LIST")?,
+            net_client_list_stacking: intern(conn, b"_NET_CLIENT_LIST_STACKING")?,
+            net_active_window: intern(conn, b"_NET_ACTIVE_WINDOW")?,
+            net_current_desktop: intern(conn, b"_NET_CURRENT_DESKTOP")?,
+            net_number_of_desktops: intern(conn, b"_NET_NUMBER_OF_DESKTOPS")?,
+            net_desktop_names: intern(conn, b"_NET_DESKTOP_NAMES")?,
+            net_workarea: intern(conn, b"_NET_WORKAREA")?,
             net_wm_name: intern(conn, b"_NET_WM_NAME")?,
+            net_wm_state: intern(conn, b"_NET_WM_STATE")?,
+            net_wm_state_fullscreen: intern(conn, b"_NET_WM_STATE_FULLSCREEN")?,
+            net_wm_state_hidden: intern(conn, b"_NET_WM_STATE_HIDDEN")?,
+            net_wm_state_demands_attention: intern(conn, b"_NET_WM_STATE_DEMANDS_ATTENTION")?,
             net_wm_window_type: intern(conn, b"_NET_WM_WINDOW_TYPE")?,
+            net_wm_window_type_dock: intern(conn, b"_NET_WM_WINDOW_TYPE_DOCK")?,
+            net_wm_desktop: intern(conn, b"_NET_WM_DESKTOP")?,
+            net_supporting_wm_check: intern(conn, b"_NET_SUPPORTING_WM_CHECK")?,
             net_system_tray_s0: intern(conn, b"_NET_SYSTEM_TRAY_S0")?,
             net_system_tray_opcode: intern(conn, b"_NET_SYSTEM_TRAY_OPCODE")?,
             net_system_tray_orientation: intern(conn, b"_NET_SYSTEM_TRAY_ORIENTATION")?,
             manager: intern(conn, b"MANAGER")?,
             xembed: intern(conn, b"_XEMBED")?,
             xembed_info: intern(conn, b"_XEMBED_INFO")?,
+            utf8_string: intern(conn, b"UTF8_STRING")?,
+            cardinal: AtomEnum::CARDINAL.into(),
+            window: AtomEnum::WINDOW.into(),
+            atom: AtomEnum::ATOM.into(),
+            string: AtomEnum::STRING.into(),
         })
     }
-}
 
-fn intern(conn: &RustConnection, name: &[u8]) -> Result<Atom> {
-    Ok(conn.intern_atom(false, name)?.reply()?.atom)
-}    net_system_tray_orientation: intern(conn, b"_NET_SYSTEM_TRAY_ORIENTATION")?,
-            manager: intern(conn, b"MANAGER")?,
-            xembed: intern(conn, b"_XEMBED")?,
-            xembed_info: intern(conn, b"_XEMBED_INFO")?,
-        })
+    /// Write a 32-bit property. `x11rb` takes raw bytes for format-32
+    /// properties, so values are serialised little-endian explicitly.
+    pub fn set_u32<C: Connection>(
+        &self,
+        conn: &C,
+        window: Window,
+        property: Atom,
+        values: &[u32],
+    ) -> Result<()> {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            bytes.extend_from_slice(&v.to_ne_bytes());
+        }
+        conn.change_property(
+            PropMode::REPLACE,
+            window,
+            property,
+            self.cardinal,
+            32,
+            values.len() as u32,
+            &bytes,
+        )?;
+        Ok(())
+    }
+
+    pub fn set_atom<C: Connection>(
+        &self,
+        conn: &C,
+        window: Window,
+        property: Atom,
+        values: &[Atom],
+    ) -> Result<()> {
+        self.set_u32(conn, window, property, values)
+    }
+
+    /// Write an 8-bit string property with an explicit type atom.
+    pub fn set_text<C: Connection>(
+        &self,
+        conn: &C,
+        window: Window,
+        property: Atom,
+        type_: Atom,
+        value: &[u8],
+    ) -> Result<()> {
+        conn.change_property(
+            PropMode::REPLACE,
+            window,
+            property,
+            type_,
+            8,
+            value.len() as u32,
+            value,
+        )?;
+        Ok(())
+    }
+
+    pub fn set_utf8<C: Connection>(
+        &self,
+        conn: &C,
+        window: Window,
+        property: Atom,
+        value: &str,
+    ) -> Result<()> {
+        self.set_text(conn, window, property, self.utf8_string, value.as_bytes())
+    }
+
+    pub fn delete<C: Connection>(&self, conn: &C, window: Window, property: Atom) -> Result<()> {
+        conn.delete_property(window, property)?;
+        Ok(())
+    }
+
+    /// Read a text property, preferring UTF8_STRING over legacy STRING.
+    pub fn get_text<C: Connection>(&self, conn: &C, window: Window, property: Atom) -> String {
+        for type_ in [self.utf8_string, self.string] {
+            let reply = conn
+                .get_property(false, window, property, type_, 0, 1024)
+                .ok()
+                .and_then(|c| c.reply().ok());
+            if let Some(reply) = reply {
+                if !reply.value.is_empty() {
+                    let end = reply
+                        .value
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(reply.value.len());
+                    return String::from_utf8_lossy(&reply.value[..end])
+                        .trim()
+                        .to_string();
+                }
+            }
+        }
+        String::new()
+    }
+
+    /// Read a 32-bit property regardless of its declared atom type. X11
+    /// properties such as `_NET_WM_STATE` use ATOM, `WM_NORMAL_HINTS` uses
+    /// WM_SIZE_HINTS and `_NET_WM_DESKTOP` uses CARDINAL; requesting a fixed
+    /// type would make all but one of those reads fail with BadMatch.
+    pub fn get_u32<C: Connection>(&self, conn: &C, window: Window, property: Atom) -> Vec<u32> {
+        conn.get_property(false, window, property, AtomEnum::ANY, 0, 1024)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|v| v.collect()))
+            .unwrap_or_default()
+    }
+
+    pub fn get_first_u32<C: Connection>(
+        &self,
+        conn: &C,
+        window: Window,
+        property: Atom,
+    ) -> Option<u32> {
+        self.get_u32(conn, window, property).into_iter().next()
+    }
+
+    /// `WM_CLASS` is a pair of NUL-separated strings: instance, class.
+    pub fn get_wm_class<C: Connection>(&self, conn: &C, window: Window) -> (String, String) {
+        let raw = self.get_text(conn, window, self.wm_class);
+        // get_text trims at the first NUL; read the raw bytes to get both.
+        let bytes = conn
+            .get_property(false, window, AtomEnum::WM_CLASS, self.string, 0, 1024)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.value)
+            .unwrap_or_default();
+        let mut parts = bytes.split(|&b| b == 0).filter(|p| !p.is_empty());
+        let instance = parts
+            .next()
+            .map(|p| String::from_utf8_lossy(p).to_string())
+            .unwrap_or(raw);
+        let class = parts
+            .next()
+            .map(|p| String::from_utf8_lossy(p).to_string())
+            .unwrap_or_default();
+        (instance, class)
     }
 }
 

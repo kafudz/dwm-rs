@@ -1,28 +1,115 @@
-# dwm
+# dwm-rs
 
-A pure-Rust port of [dwm](https://dwm.suckless.org/), targeting the
-`kafudz/dwm` patch set. Zero C dependencies on the hot path. One audited
-`unsafe` module for the systray's XImage bridge.
+A safe, pure-Rust port of the [`kafudz/dwm`](https://github.com/kafudz/dwm)
+patch set for X11. The window-manager logic is Rust; the X11 protocol layer is
+[`x11rb`](https://github.com/rust-x11rb/x11rb). There is **no C code and no
+`unsafe`** in this crate (`#![deny(unsafe_code)]`).
 
-## Status: v0.1
+## Status
 
-**Working**
-- Substructure redirect / WM handshake
-- Window management (map, configure, unmap, destroy)
-- Tile / Monocle / Floating layouts
-- 9-tag model with focus stack per monitor
-- Keybindings (Mod4 = Super)
-- Focus-follows-mouse
-- Colored-block bar with clickable tags
-- Kill-client, toggle-floating, toggle-fullscreen
-- Systray selection ownership (XEmbed TBD)
-- Audited `xcb_bridge` for pixel reads (used in v0.2)
+This is a **complete, compiling port of the window-manager core** of the
+upstream C fork. It is not a pixel-for-pixel clone of every patch: the known
+gaps are listed below, honestly.
 
-**TBD**
-- Xft-free text rendering in bar (fontdue)
-- Full XEmbed protocol
-- Multi-monitor (RandR)
-- Runtime config (`config.toml`)
-- Status text via root-window name
+### Implemented
+
+- WM selection handshake (refuses to start if another WM owns
+  `SUBSTRUCTURE_REDIRECT`), EWMH root properties, `_NET_SUPPORTING_WM_CHECK`
+- Window manage/unmanage, size hints, transients, fixed-size and dock windows
+- Nine tags with per-monitor selection, focus stack, and all four tag
+  operations (view, toggle-view, tag, toggle-tag)
+- Tile / floating / monocle layouts with `nmaster`, `mfact`, and zoom
+- Focus-follows-mouse, keyboard focus navigation, urgency hints
+- Fullscreen with EWMH state and geometry restore, floating toggle, kill client
+- Bar: clickable tag blocks with occupancy/urgency indicators, layout symbol,
+  root-window status text, top/bottom toggle, systray area reservation
+- Systray/XEmbed: `_NET_SYSTEM_TRAY_S0` ownership, `MANAGER` announcement,
+  XEmbed dock requests, icon reparenting/layout, pinning/spacing/icon-size
+  options
+- Multi-monitor via RandR (CRTC discovery, monitor add/remove, per-monitor tags)
+- Mouse move/resize with snap and the upstream `refreshrate` throttle
+- `dwmstatus`: panel geometry reservation, root status text, popup floating with
+  self-placed geometry, and re-raise after restart
+- Media keys (brightness/volume), dmenu, terminal, refresh, restart, quit
+- Config mirrors upstream `config.h`: rules, key/button tables, colours, fonts
+
+### Cargo features
+
+All features are enabled by default. Each one maps to a concrete behaviour;
+`--no-default-features` still compiles as a reduced WM.
+
+| Feature | Alias | What it enables |
+| --- | --- | --- |
+| `systray` | `xembed` | System-tray selection owner and XEmbed icons |
+| `text` | — | Bar text drawing and status-text measurement |
+| `multi-monitor` | — | RandR output discovery and per-monitor state |
+| `mouse` | — | Mouse move/resize and focus-follows-mouse |
+| `rules` | — | `WM_CLASS`/title window rules |
+| `dwmstatus` | `dwmstatus-panel` | Panel reservation, popups, root status text |
+| `refresh-rate` | `refresh_rate` | Throttled interactive move/resize |
+
+### Known gaps (deliberate, not accidental)
+
+- **Xft/Nerd Font text.** The bar uses the X core font protocol (`fixed` by
+  default), so Nerd Font glyphs in upstream's `config.h` are not available. A
+  `fontdue`-based raster path is the natural follow-up; it needs a font file and
+  an image-based draw path.
+- **Runtime `config.toml`.** Configuration is compile-time Rust, matching
+  upstream's `config.h` model. Edit `src/config.rs` and rebuild.
+- **Screenshot scripts / `sysmenu`** are left to `.xinitrc`/keyboard shortcuts;
+  they are shell utilities in the C fork, not WM behaviour.
 
 ## Build
+
+```sh
+cargo build --release
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo check --no-default-features
+```
+
+The release profile uses LTO, one codegen unit, panic=abort and stripping.
+
+## Run
+
+```sh
+DISPLAY=:0 ./target/release/dwm-rs
+```
+
+Start it from `.xinitrc` (alongside `dwmstatus`, if you use it):
+
+```sh
+dwmstatus &
+exec dwm-rs
+```
+
+Default modifier is **Mod1 / Alt**, matching upstream `config.h`.
+`Mod+Shift+Q` quits, `Mod+Shift+R` re-execs, `Mod+R` refreshes geometry.
+
+## Architecture
+
+```
+src/
+  atom.rs      atom interning + typed X11 property access
+  bar.rs       bar geometry and drawing (core-font text)
+  client.rs    client state, size-hint application
+  config.rs    compile-time configuration (mirrors config.h)
+  event.rs     event routing
+  keys.rs      key/button bindings, keysym map, actions
+  layout/      pure tiling algorithms + unit tests
+  monitor.rs   per-monitor state, focus stack
+  rules.rs     window rules (WM_CLASS / title matching)
+  status_panel.rs  dwmstatus panel/popup geometry helpers
+  systray.rs   systray ownership and XEmbed docking
+  util.rs      geometry and tag helpers
+  wm.rs        lifecycle, EWMH, RandR, mouse operations, commands
+```
+
+Window-manager policy is deliberately separated from protocol calls so the
+layout, tag, hint and configuration logic can be unit tested without an X
+server. There are 23 such tests.
+
+## Licence
+
+MIT — see [LICENSE](LICENSE).

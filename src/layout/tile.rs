@@ -1,85 +1,86 @@
-use super::{Layout, LayoutContext};
-use crate::util::Rect;
+//! The classic dwm tile layout: a master column and a stack column.
 
-pub struct TileLayout;
+use crate::util::{clamp_u32, split_evenly, Rect};
 
-impl Layout for TileLayout {
-    fn symbol(&self) -> &'static str {
-        "[]="
+/// Split `area` into an optional master column and a stack column.
+///
+/// `nmaster` is clamped to `n`; `mfact` is clamped to the documented
+/// `[0.05, 0.95]` range. The returned rectangles tile `area` exactly once.
+pub fn tile_rects(area: Rect, n: usize, nmaster: usize, mfact: f32) -> Vec<Rect> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![area];
     }
 
-    fn arrange(&self, ctx: &LayoutContext) -> Vec<(usize, Rect)> {
-        let visible: Vec<usize> = ctx
-            .monitor
-            .clients
-            .iter()
-            .copied()
-            .filter(|&k| {
-                ctx.clients.get(k).map_or(false, |c| {
-                    !c.is_floating
-                        && !c.is_fullscreen
-                        && c.is_visible_on(ctx.monitor.selected_tags)
-                })
-            })
-            .collect();
+    let m = nmaster.clamp(1, n);
+    let factor = mfact.clamp(0.05, 0.95);
+    let master_w = if m == n {
+        area.w
+    } else {
+        clamp_u32((area.w as f32 * factor) as u32, 1, area.w.saturating_sub(1))
+    };
+    let stack_w = area.w - master_w;
 
-        let n = visible.len();
-        if n == 0 {
-            return Vec::new();
-        }
+    let mut out = Vec::with_capacity(n);
+    let mut y = area.y;
 
-        let bw = ctx.border_px as u32 * 2;
-        let area = Rect::new(
-            ctx.monitor.geometry.x + ctx.gaps.outer_h as i32,
-            ctx.monitor.geometry.y + ctx.bar_height as i32 + ctx.gaps.outer_v as i32,
-            ctx.monitor.geometry.w.saturating_sub(ctx.gaps.outer_h * 2),
-            ctx.monitor
-                .geometry
-                .h
-                .saturating_sub(ctx.bar_height + ctx.gaps.outer_v * 2),
+    for h in split_evenly(area.h, m) {
+        out.push(Rect::new(area.x, y, master_w, h));
+        y += h as i32;
+    }
+
+    y = area.y;
+    for h in split_evenly(area.h, n - m) {
+        out.push(Rect::new(area.x + master_w as i32, y, stack_w, h));
+        y += h as i32;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_client_fills_area() {
+        assert_eq!(
+            tile_rects(Rect::new(0, 20, 1000, 700), 1, 1, 0.55),
+            vec![Rect::new(0, 20, 1000, 700)]
         );
+    }
 
-        if n == 1 {
-            return vec![(
-                visible[0],
-                Rect::new(area.x, area.y, area.w.saturating_sub(bw), area.h.saturating_sub(bw)),
-            )];
+    #[test]
+    fn master_and_stack_cover_area_without_gaps() {
+        let area = Rect::new(0, 20, 1000, 700);
+        for n in 2..12 {
+            for nmaster in 1..=n {
+                let rects = tile_rects(area, n, nmaster, 0.55);
+                assert_eq!(rects.len(), n);
+                let master_w = rects[0].w;
+                assert!(rects[..nmaster]
+                    .iter()
+                    .all(|r| r.x == area.x && r.w == master_w));
+                assert!(rects[nmaster..]
+                    .iter()
+                    .all(|r| r.x == area.x + master_w as i32));
+                assert_eq!(rects[..nmaster].iter().map(|r| r.h).sum::<u32>(), area.h);
+                if nmaster < n {
+                    assert_eq!(rects[nmaster..].iter().map(|r| r.h).sum::<u32>(), area.h);
+                }
+            }
         }
+    }
 
-        let m = ctx.monitor.master_count.min(n);
-        let mfact = ctx.monitor.master_factor.clamp(0.05, 0.95);
-        let master_w = (area.w as f32 * mfact) as u32;
-        let stack_w = area.w - master_w;
-
-        let mut out = Vec::with_capacity(n);
-
-        for (i, &k) in visible[..m].iter().enumerate() {
-            let h = area.h / m as u32;
-            out.push((
-                k,
-                Rect::new(
-                    area.x,
-                    area.y + (i as u32 * h) as i32,
-                    master_w.saturating_sub(bw),
-                    h.saturating_sub(bw),
-                ),
-            ));
-        }
-
-        let s = n - m;
-        for (i, &k) in visible[m..].iter().enumerate() {
-            let h = area.h / s as u32;
-            out.push((
-                k,
-                Rect::new(
-                    area.x + master_w as i32,
-                    area.y + (i as u32 * h) as i32,
-                    stack_w.saturating_sub(bw),
-                    h.saturating_sub(bw),
-                ),
-            ));
-        }
-
-        out
+    #[test]
+    fn mfact_is_clamped_and_nmaster_capped() {
+        let area = Rect::new(0, 0, 1000, 600);
+        let wide = tile_rects(area, 2, 1, 10.0);
+        assert!(wide[0].w < area.w);
+        let narrow = tile_rects(area, 2, 1, -10.0);
+        assert!(narrow[0].w >= 50);
+        // More masters than clients degrades to "all master".
+        assert!(tile_rects(area, 2, 99, 0.55).iter().all(|r| r.w == area.w));
     }
 }

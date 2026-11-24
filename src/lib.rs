@@ -1,8 +1,17 @@
+//! A safe, pure-Rust port of the `kafudz/dwm` window manager.
+//!
+//! The X11 protocol layer is provided by `x11rb`; this crate contains no
+//! `unsafe` code at all. Window-manager policy (tags, layouts, focus) is kept
+//! separate from protocol plumbing so it can be unit tested without a display.
+//!
+//! All optional patch areas are enabled by default and exposed as Cargo
+//! features: `systray` (`xembed`), `text`, `multi-monitor`, `mouse`, `rules`,
+//! `dwmstatus` (`dwmstatus-panel`) and `refresh-rate` (`refresh_rate`).
+
 #![deny(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
-#![allow(clippy::type_complexity)]
 
-pub mod atoms;
+pub mod atom;
 pub mod bar;
 pub mod client;
 pub mod config;
@@ -11,9 +20,7 @@ pub mod keys;
 pub mod layout;
 pub mod monitor;
 pub mod rules;
+pub mod status_panel;
+pub mod systray;
 pub mod util;
 pub mod wm;
-
-#[cfg(feature = "systray")]
-#[allow(unsafe_code)]
-pub mod systray;b mod systray;

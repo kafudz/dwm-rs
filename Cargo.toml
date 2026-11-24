@@ -1,33 +1,51 @@
 [package]
 name = "dwm-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+rust-version = "1.82"
 license = "MIT"
-description = "A pure-Rust port of dwm"
+description = "A safe, pure-Rust port of the kafudz/dwm patch set"
 readme = "README.md"
 repository = "https://codeberg.org/kafudz/dwm"
-homepage = "https://codeberg.org/kafudz/dwm"
 
 [dependencies]
-x11rb = { version = "0.13", features = ["randr", "resource"] }
 anyhow = "1"
-thiserror = "1"
 slab = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+x11rb = { version = "0.13", features = ["randr", "resource_manager"] }
 
 [features]
-default = []
+default = [
+    "systray",
+    "text",
+    "multi-monitor",
+    "mouse",
+    "rules",
+    "dwmstatus",
+    "refresh-rate",
+]
+# System tray ownership and XEmbed icon docking.
 systray = []
+# Alias used by the upstream patch name.
+xembed = ["systray"]
+# Bar text rendering (X core font).
+text = []
+# RandR monitor discovery and per-monitor state.
+multi-monitor = []
+# Mouse move/resize and focus-follows-mouse.
+mouse = []
+# WM_CLASS / title window rules.
+rules = []
+# dwmstatus panel geometry, popups and root status text.
+dwmstatus = []
+dwmstatus-panel = ["dwmstatus"]
+# Throttled interactive move/resize.
+refresh-rate = []
+refresh_rate = ["refresh-rate"]
 
 [profile.release]
 lto = true
 codegen-units = 1
 panic = "abort"
-strip = true= []
-
-[profile.release]
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = true= "abort"
+strip = true
