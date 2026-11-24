@@ -43,6 +43,9 @@ pub struct Wm {
     pub systray: Option<Systray>,
     pub wm_check: Window,
     pub running: bool,
+    /// Whether RandR is usable for monitor discovery. Cached at startup so a
+    /// transient protocol error cannot make monitors disappear on refresh.
+    randr: bool,
     /// Child processes spawned by key bindings; reaped by the event loop.
     children: Vec<Child>,
     /// Events that arrived while a pointer grab was active. The nested grab
@@ -152,6 +155,15 @@ impl Wm {
             keymap.keysyms.clone(),
         );
 
+        // Probe once at startup. RandR is optional: a missing or broken
+        // extension must never keep the WM from starting.
+        let randr = cfg!(feature = "multi-monitor")
+            && conn
+                .query_extension(b"RANDR")
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|reply| reply.present);
+
         let bar_win = conn.generate_id()?;
         let mut monitor = Monitor::new(0, screen_rect, bar_win);
         monitor.master_count = config.master_count;
@@ -172,13 +184,14 @@ impl Wm {
             systray: None,
             wm_check,
             running: true,
+            randr,
             children: Vec::new(),
             deferred_events: VecDeque::new(),
         };
 
         wm.create_bar_windows()?;
         wm.grab_keys()?;
-        if cfg!(feature = "multi-monitor") && wm.conn.query_extension(b"RANDR")?.reply()?.present {
+        if wm.randr {
             let _ = wm.conn.randr_select_input(
                 root,
                 RandrNotifyMask::SCREEN_CHANGE | RandrNotifyMask::CRTC_CHANGE,
@@ -1678,39 +1691,85 @@ impl Wm {
 
     // --------------------------------------------------------- randr / bars
 
-    /// Detect active RandR outputs and rebuild monitors when the geometry
-    /// changes. Falls back to a single monitor when RandR is unavailable.
-    pub fn update_geometry(&mut self) -> Result<()> {
+    /// Return the geometry of every active RandR monitor.
+    ///
+    /// RandR 1.5's `GetMonitors` is preferred: it already collapses cloned
+    /// outputs into one logical monitor. Servers without that request are
+    /// handled by walking connected outputs and resolving their CRTC, which
+    /// avoids treating disabled CRTCs and disconnected outputs as screens.
+    /// An empty result tells the caller to fall back to the root window.
+    fn randr_monitor_rects(&self) -> Vec<Rect> {
+        if !self.randr {
+            return Vec::new();
+        }
+
         let mut rects = Vec::new();
-        if cfg!(feature = "multi-monitor") && self.conn.query_extension(b"RANDR")?.reply()?.present
-        {
-            if let Ok(resources) = self
-                .conn
-                .randr_get_screen_resources_current(self.root)?
-                .reply()
-            {
-                for crtc in resources.crtcs {
-                    if let Ok(info) = self
-                        .conn
-                        .randr_get_crtc_info(crtc, x11rb::CURRENT_TIME)?
-                        .reply()
-                    {
-                        if info.width > 0 && info.height > 0 {
+        if let Ok(cookie) = self.conn.randr_get_monitors(self.root, true) {
+            if let Ok(reply) = cookie.reply() {
+                for mon in reply.monitors {
+                    if mon.width > 0 && mon.height > 0 {
+                        rects.push(Rect::new(
+                            mon.x as i32,
+                            mon.y as i32,
+                            mon.width as u32,
+                            mon.height as u32,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if rects.is_empty() {
+            if let Ok(cookie) = self.conn.randr_get_screen_resources_current(self.root) {
+                if let Ok(resources) = cookie.reply() {
+                    let mut seen_crtcs = Vec::new();
+                    for output in resources.outputs {
+                        let Ok(cookie) =
+                            self.conn.randr_get_output_info(output, x11rb::CURRENT_TIME)
+                        else {
+                            continue;
+                        };
+                        let Ok(info) = cookie.reply() else {
+                            continue;
+                        };
+                        if info.connection != x11rb::protocol::randr::Connection::CONNECTED
+                            || info.crtc == 0
+                            || seen_crtcs.contains(&info.crtc)
+                        {
+                            continue;
+                        }
+                        seen_crtcs.push(info.crtc);
+                        let Ok(cookie) = self
+                            .conn
+                            .randr_get_crtc_info(info.crtc, x11rb::CURRENT_TIME)
+                        else {
+                            continue;
+                        };
+                        let Ok(crtc) = cookie.reply() else {
+                            continue;
+                        };
+                        if crtc.width > 0 && crtc.height > 0 {
                             rects.push(Rect::new(
-                                info.x as i32,
-                                info.y as i32,
-                                info.width as u32,
-                                info.height as u32,
+                                crtc.x as i32,
+                                crtc.y as i32,
+                                crtc.width as u32,
+                                crtc.height as u32,
                             ));
                         }
                     }
                 }
             }
         }
+        normalize_rects(rects)
+    }
+
+    /// Detect active RandR monitors and rebuild our monitors when the geometry
+    /// changes. Falls back to a single monitor when RandR is unavailable.
+    pub fn update_geometry(&mut self) -> Result<()> {
+        let mut rects = self.randr_monitor_rects();
         if rects.is_empty() {
             rects.push(self.screen_rect);
         }
-        rects.sort_by_key(|r| (r.y, r.x));
 
         if rects.len() == self.monitors.len()
             && rects
@@ -2110,4 +2169,52 @@ pub(crate) fn read_size_hints(atoms: &Atoms, conn: &RustConnection, window: Wind
         hints.max_aspect = (get(13), get(14));
     }
     hints
+}
+
+/// Put RandR rectangles into a stable top-to-bottom, left-to-right order and
+/// drop duplicates. Cloned outputs can otherwise produce two bars/tag sets on
+/// the same screen, and an unordered reply would shuffle per-monitor state on
+/// every hotplug event.
+fn normalize_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
+    rects.retain(|r| r.w > 0 && r.h > 0);
+    rects.sort_by_key(|r| (r.y, r.x));
+    rects.dedup();
+    rects
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_rects;
+    use crate::util::Rect;
+
+    #[test]
+    fn randr_rects_are_sorted_and_deduplicated() {
+        let rects = normalize_rects(vec![
+            Rect::new(1920, 0, 1080, 1920),
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(1920, 0, 1080, 1920),
+            Rect::new(0, 0, 1920, 1080),
+        ]);
+        assert_eq!(
+            rects,
+            vec![Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 1080, 1920),]
+        );
+    }
+
+    #[test]
+    fn randr_rects_keep_negative_offsets_and_drop_empty() {
+        let rects = normalize_rects(vec![
+            Rect::new(0, 200, 1920, 1080),
+            Rect::new(-1920, 0, 1920, 1080),
+            Rect::new(0, 0, 0, 1080),
+            Rect::new(0, 0, 1920, 0),
+        ]);
+        assert_eq!(
+            rects,
+            vec![
+                Rect::new(-1920, 0, 1920, 1080),
+                Rect::new(0, 200, 1920, 1080),
+            ]
+        );
+    }
 }

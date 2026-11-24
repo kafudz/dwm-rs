@@ -1,7 +1,8 @@
 # dwm-rs
 
 A safe, pure-Rust port of the [`kafudz/dwm`](https://github.com/kafudz/dwm)
-patch set for X11. The window-manager logic is Rust; the X11 protocol layer is
+patch set for X11, developed at [Codeberg](https://codeberg.org/kafudz/dwm).
+The window-manager logic is Rust; the X11 protocol layer is
 [`x11rb`](https://github.com/rust-x11rb/x11rb). There is **no C code and no
 `unsafe`** in this crate (`#![deny(unsafe_code)]`).
 
@@ -27,7 +28,8 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
 - Systray/XEmbed: `_NET_SYSTEM_TRAY_S0` ownership, `MANAGER` announcement,
   XEmbed dock requests, icon reparenting/layout, pinning/spacing/icon-size
   options
-- Multi-monitor via RandR (CRTC discovery, monitor add/remove, per-monitor tags)
+- Multi-monitor via RandR (active-monitor discovery with connected-output/CRTC
+  fallback, cloned-output de-duplication, hotplug, per-monitor tags)
 - Mouse move/resize with snap and the upstream `refreshrate` throttle
 - `dwmstatus`: panel geometry reservation, root status text, popup floating with
   self-placed geometry, and re-raise after restart
@@ -120,8 +122,8 @@ src/
 ```
 
 Window-manager policy is deliberately separated from protocol calls so the
-layout, tag, hint and configuration logic can be unit tested without an X
-server. There are 34 such tests.
+layout, tag, hint, RandR geometry and configuration logic can be unit tested
+without an X server. There are 36 such tests.
 
 ## Licence
 
