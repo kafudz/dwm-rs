@@ -20,7 +20,7 @@ pub fn parse_pattern(pattern: &str) -> (String, f32) {
     for field in pattern.split(':') {
         if let Some(value) = field.strip_prefix("size=") {
             if let Ok(parsed) = value.parse::<f32>() {
-                if parsed > 0.0 {
+                if parsed.is_finite() && parsed > 0.0 {
                     size = parsed;
                 }
             }
@@ -52,7 +52,12 @@ impl FontSet {
     /// Load `pattern` from the system font database. Falls back to a generic
     /// sans-serif face so the WM never dies just because a font is missing.
     pub fn load(pattern: &str) -> Result<Self> {
-        let (family, px) = parse_pattern(pattern);
+        let (family, raw_px) = parse_pattern(pattern);
+        let px = if raw_px.is_finite() && raw_px > 0.0 {
+            raw_px
+        } else {
+            12.0
+        };
         let mut db = Database::new();
         db.load_system_fonts();
 
@@ -117,22 +122,27 @@ impl FontSet {
         // Derive the same three numbers Xft exposes: ascent, descent and the
         // line height used by `drw->fonts->h` in upstream's bar code.
         let sample = "Hxg123";
-        let mut ascent = 0i32;
-        let mut descent = 0i32;
+        let mut ascent = 0i64;
+        let mut descent = 0i64;
         for c in sample.chars() {
             let m = fonts[0].metrics(c, px);
             if m.width == 0 {
                 continue;
             }
-            ascent = ascent.max(m.ymin + m.height as i32);
-            descent = descent.max(-m.ymin);
+            let top_offset = m.ymin as i64 + m.height as i64;
+            let bottom_offset = -(m.ymin as i64);
+            ascent = ascent.max(top_offset);
+            descent = descent.max(bottom_offset);
         }
-        let height = (ascent + descent + 1).max(px.ceil() as i32).max(1) as u32;
+        let line_h = (ascent + descent + 1)
+            .max(px.ceil() as i64)
+            .clamp(1, u32::MAX as i64) as u32;
+        let ascent_i32 = ascent.max(1).clamp(1, i32::MAX as i64) as i32;
         Ok(Self {
             fonts,
             px,
-            height,
-            ascent: ascent.max(1),
+            height: line_h,
+            ascent: ascent_i32,
             cache: RefCell::new(HashMap::new()),
         })
     }
@@ -155,14 +165,21 @@ impl FontSet {
     /// Rounded advance width of a single codepoint.
     pub fn advance(&self, c: char) -> u32 {
         match self.glyph(c) {
-            Some(g) => g.metrics.advance_width.round().max(0.0) as u32,
+            Some(g) => {
+                if g.metrics.advance_width.is_finite() {
+                    g.metrics.advance_width.round().max(0.0) as u32
+                } else {
+                    0
+                }
+            }
             None => (self.px * 0.6).round().max(1.0) as u32,
         }
     }
 
     /// Width of `text` in pixels, matching Xft's rounded `xOff` extents.
     pub fn text_width(&self, text: &str) -> u32 {
-        text.chars().map(|c| self.advance(c)).sum()
+        text.chars()
+            .fold(0u32, |acc, c| acc.saturating_add(self.advance(c)))
     }
 
     /// Fill a rectangle in a 24-bit ZPixmap buffer.
@@ -176,17 +193,22 @@ impl FontSet {
         h: u32,
         color: u32,
     ) {
-        for dy in 0..h as i32 {
-            let py = y + dy;
-            if py < 0 || py >= img_h as i32 {
-                continue;
-            }
-            for dx in 0..w as i32 {
-                let px = x + dx;
-                if px < 0 || px >= img_w as i32 {
-                    continue;
+        let iw = img_w as i64;
+        let ih = img_h as i64;
+        let x0 = x as i64;
+        let y0 = y as i64;
+        let x1 = x0 + w as i64;
+        let y1 = y0 + h as i64;
+        let pixel = color & 0x00ff_ffff;
+
+        for py in y0.max(0)..y1.min(ih) {
+            for px in x0.max(0)..x1.min(iw) {
+                let idx = (py as usize)
+                    .saturating_mul(img_w as usize)
+                    .saturating_add(px as usize);
+                if let Some(slot) = buf.get_mut(idx) {
+                    *slot = pixel;
                 }
-                buf[py as usize * img_w as usize + px as usize] = color & 0x00ff_ffff;
             }
         }
     }
@@ -205,17 +227,20 @@ impl FontSet {
         text: &str,
         fg: u32,
     ) -> i32 {
-        let right = x + width as i32;
-        let mut cx = x + lpad as i32;
-        let baseline = y + (img_h as i32 - self.height as i32) / 2 + self.ascent;
+        let x64 = x as i64;
+        let right = x64 + width as i64;
+        let mut cx = x64 + lpad as i64;
+        let baseline = y as i64
+            + ((img_h as i64 - self.height as i64) / 2)
+            + self.ascent as i64;
         let fg = fg & 0x00ff_ffff;
 
         for c in text.chars() {
-            let advance = self.advance(c) as i32;
+            let advance = self.advance(c) as i64;
             if cx + advance > right {
                 // Upstream replaces the overflowing tail with an ellipsis.
                 for e in "...".chars() {
-                    let ea = self.advance(e) as i32;
+                    let ea = self.advance(e) as i64;
                     if cx + ea > right {
                         break;
                     }
@@ -227,7 +252,7 @@ impl FontSet {
             self.blit(buf, img_w, img_h, cx, baseline, c, fg);
             cx += advance;
         }
-        right
+        right.clamp(i32::MIN as i64, i32::MAX as i64) as i32
     }
 
     fn blit(
@@ -235,40 +260,51 @@ impl FontSet {
         buf: &mut [u32],
         img_w: u32,
         img_h: u32,
-        x: i32,
-        baseline: i32,
+        x: i64,
+        baseline: i64,
         c: char,
         fg: u32,
     ) {
         let Some(glyph) = self.glyph(c) else { return };
         let m = &glyph.metrics;
-        let left = x + m.xmin;
-        let top = baseline + m.ymin - m.height as i32;
+        let left = x + m.xmin as i64;
+        let top = baseline + m.ymin as i64 - m.height as i64;
+        let iw = img_w as i64;
+        let ih = img_h as i64;
+
         for row in 0..m.height {
-            let py = top + row as i32;
-            if py < 0 || py >= img_h as i32 {
+            let py = top + row as i64;
+            if py < 0 || py >= ih {
                 continue;
             }
             for col in 0..m.width {
-                let px = left + col as i32;
-                if px < 0 || px >= img_w as i32 {
+                let px = left + col as i64;
+                if px < 0 || px >= iw {
                     continue;
                 }
-                let alpha = glyph.pixels[row * m.width + col] as u32;
+                let Some(&alpha_u8) = glyph.pixels.get(row * m.width + col) else {
+                    continue;
+                };
+                let alpha = alpha_u8 as u32;
                 if alpha == 0 {
                     continue;
                 }
-                let idx = py as usize * img_w as usize + px as usize;
+                let idx = (py as usize)
+                    .saturating_mul(img_w as usize)
+                    .saturating_add(px as usize);
+                let Some(slot) = buf.get_mut(idx) else {
+                    continue;
+                };
                 if alpha == 255 {
-                    buf[idx] = fg;
+                    *slot = fg;
                     continue;
                 }
-                let dst = buf[idx];
+                let dst = *slot;
                 let inv = 255 - alpha;
                 let mix = |shift: u32| {
                     (((fg >> shift) & 0xff) * alpha + ((dst >> shift) & 0xff) * inv) / 255
                 };
-                buf[idx] = (mix(16) << 16) | (mix(8) << 8) | mix(0);
+                *slot = (mix(16) << 16) | (mix(8) << 8) | mix(0);
             }
         }
     }
@@ -298,3 +334,4 @@ mod tests {
         }
     }
 }
+

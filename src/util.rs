@@ -27,7 +27,11 @@ impl Rect {
     }
 
     pub const fn contains(self, x: i32, y: i32) -> bool {
-        x >= self.x && y >= self.y && x < self.x + self.w as i32 && y < self.y + self.h as i32
+        let x64 = x as i64;
+        let y64 = y as i64;
+        let rx = self.x as i64;
+        let ry = self.y as i64;
+        x64 >= rx && y64 >= ry && x64 < rx + self.w as i64 && y64 < ry + self.h as i64
     }
 }
 
@@ -65,8 +69,9 @@ pub fn split_evenly(total: u32, n: usize) -> Vec<u32> {
     if n == 0 {
         return Vec::new();
     }
-    let base = total / n as u32;
-    let rem = total % n as u32;
+    let n_u32 = n.min(u32::MAX as usize) as u32;
+    let base = total / n_u32;
+    let rem = total % n_u32;
     (0..n).map(|i| base + u32::from((i as u32) < rem)).collect()
 }
 
@@ -111,3 +116,4 @@ mod tests {
         assert!(!r.contains(4, 6));
     }
 }
+

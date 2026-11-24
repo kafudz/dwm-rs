@@ -66,6 +66,7 @@ impl Monitor {
     /// Upstream `setlayout()`: choose a slot, switching slots when the
     /// requested layout is not already selected.
     pub fn set_layout_kind(&mut self, kind: LayoutKind) {
+        self.selected_layout = self.selected_layout.min(1);
         if self.layout() != kind {
             self.selected_layout ^= 1;
         }
@@ -74,22 +75,28 @@ impl Monitor {
 
     /// Upstream `setlayout(NULL)`: switch to the other remembered layout.
     pub fn toggle_layout_slot(&mut self) {
-        self.selected_layout ^= 1;
+        self.selected_layout = (self.selected_layout.min(1)) ^ 1;
     }
 
     /// Recompute the work area from the full output geometry. This is
     /// idempotent, unlike incrementally adding/removing the bar height.
     pub fn sync_geometry(&mut self, bar_height: u32, top_bar: bool) {
         self.bar_width = self.full_geometry.w;
-        self.bar_y = if top_bar {
-            self.full_geometry.y
+        let full_y = self.full_geometry.y as i64;
+        let full_h = self.full_geometry.h as i64;
+        let bh = bar_height as i64;
+        let bar_y = if top_bar {
+            full_y
         } else {
-            self.full_geometry.y + self.full_geometry.h as i32 - bar_height as i32
+            full_y + full_h - bh
         };
+        self.bar_y = bar_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+
         self.geometry = self.full_geometry;
         if self.showbar {
             if top_bar {
-                self.geometry.y += bar_height as i32;
+                let next_y = full_y + bh;
+                self.geometry.y = next_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
             }
             self.geometry.h = self.geometry.h.saturating_sub(bar_height);
         }
@@ -153,3 +160,4 @@ mod tests {
         assert_eq!(m.geometry, Rect::new(0, 0, 800, 600));
     }
 }
+

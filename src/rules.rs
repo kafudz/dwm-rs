@@ -4,6 +4,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::Window;
 
 use crate::atom::Atoms;
+use crate::util::TAGMASK;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rule {
@@ -24,6 +25,13 @@ pub struct RuleResult {
     pub monitor: Option<usize>,
 }
 
+pub fn rule_matches(rule: &Rule, class: &str, instance: &str, title: &str) -> bool {
+    // Upstream uses strstr(), not equality.
+    rule.class.is_none_or(|c| class.contains(c))
+        && rule.instance.is_none_or(|i| instance.contains(i))
+        && rule.title.is_none_or(|t| title.contains(t))
+}
+
 pub fn apply<C: Connection>(rules: &[Rule], atoms: &Atoms, conn: &C, window: Window) -> RuleResult {
     let (instance, class) = atoms.get_wm_class(conn, window);
     let title = atoms.get_text(conn, window, atoms.net_wm_name);
@@ -36,21 +44,27 @@ pub fn apply<C: Connection>(rules: &[Rule], atoms: &Atoms, conn: &C, window: Win
     let instance = if instance.is_empty() {
         "broken"
     } else {
-        &instance
+        instance.as_str()
     };
-    let class = if class.is_empty() { "broken" } else { &class };
-    let title = if title.is_empty() { "broken" } else { &title };
+    let class = if class.is_empty() {
+        "broken"
+    } else {
+        class.as_str()
+    };
+    let title = if title.is_empty() {
+        "broken"
+    } else {
+        title.as_str()
+    };
 
     let mut result = RuleResult::default();
     for rule in rules {
-        // Upstream uses strstr(), not equality.
-        let class_match = rule.class.is_none_or(|c| class.contains(c));
-        let instance_match = rule.instance.is_none_or(|i| instance.contains(i));
-        let title_match = rule.title.is_none_or(|t| title.contains(t));
-        if class_match && instance_match && title_match {
-            result.tags |= rule.tags;
+        if rule_matches(rule, class, instance, title) {
+            result.tags |= rule.tags & TAGMASK;
             result.floating |= rule.floating;
-            result.monitor = rule.monitor;
+            if let Some(mon) = rule.monitor {
+                result.monitor = Some(mon);
+            }
         }
     }
     result
@@ -59,12 +73,6 @@ pub fn apply<C: Connection>(rules: &[Rule], atoms: &Atoms, conn: &C, window: Win
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn matches(rule: &Rule, class: &str, instance: &str, title: &str) -> bool {
-        rule.class.is_none_or(|c| c == class)
-            && rule.instance.is_none_or(|i| i == instance)
-            && rule.title.is_none_or(|t| t == title)
-    }
 
     #[test]
     fn rule_matching() {
@@ -76,17 +84,24 @@ mod tests {
             floating: true,
             monitor: None,
         };
-        assert!(matches(&gimp, "Gimp", "gimp-2.10", "Image"));
-        assert!(!matches(&gimp, "Firefox", "firefox", "x"));
-        let exact = Rule {
+        assert!(rule_matches(&gimp, "Gimp", "gimp-2.10", "Image"));
+        assert!(!rule_matches(&gimp, "Firefox", "firefox", "x"));
+
+        let substring = Rule {
             class: Some("Firefox"),
             instance: Some("Navigator"),
             title: Some("Home"),
             tags: 2,
             floating: false,
-            monitor: None,
+            monitor: Some(1),
         };
-        assert!(matches(&exact, "Firefox", "Navigator", "Home"));
-        assert!(!matches(&exact, "Firefox", "Navigator", "Other"));
+        assert!(rule_matches(
+            &substring,
+            "Mozilla Firefox",
+            "Navigator",
+            "My Home Page"
+        ));
+        assert!(!rule_matches(&substring, "Firefox", "Navigator", "Other"));
     }
 }
+

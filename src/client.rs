@@ -44,16 +44,24 @@ impl SizeHints {
 
         let (min_x, min_y) = self.min_aspect;
         let (max_x, max_y) = self.max_aspect;
-        if min_x > 0 && min_y > 0 && max_x > 0 && max_y > 0 {
-            let min_a = min_y as f64 / min_x as f64;
-            let max_a = max_x as f64 / max_y as f64;
-            if max_a < w as f64 / h as f64 {
-                w = ((h as f64 * max_a) + 0.5) as i64;
-            } else if min_a < h as f64 / w as f64 {
-                h = ((w as f64 / min_a) + 0.5) as i64;
+        if min_x > 0 && min_y > 0 && max_x > 0 && max_y > 0 && h > 0 && w > 0 {
+            let min_ratio = min_x as f64 / min_y as f64;
+            let max_ratio = max_x as f64 / max_y as f64;
+            let cur_ratio = w as f64 / h as f64;
+            if max_ratio.is_finite()
+                && min_ratio.is_finite()
+                && cur_ratio.is_finite()
+                && max_ratio > 0.0
+                && min_ratio > 0.0
+            {
+                if cur_ratio > max_ratio {
+                    w = ((h as f64 * max_ratio) + 0.5).round() as i64;
+                } else if cur_ratio < min_ratio {
+                    h = ((w as f64 / min_ratio) + 0.5).round() as i64;
+                }
+                w = w.clamp(1, i32::MAX as i64 / 2);
+                h = h.clamp(1, i32::MAX as i64 / 2);
             }
-            w = w.clamp(1, i32::MAX as i64 / 2);
-            h = h.clamp(1, i32::MAX as i64 / 2);
         }
 
         if base_is_min {
@@ -206,3 +214,4 @@ mod tests {
         assert!(r.w <= r.h + 1);
     }
 }
+

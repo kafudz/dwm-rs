@@ -31,19 +31,26 @@ pub fn is_popup_class(class: &str) -> bool {
 /// (for example one per monitor), and the one extending furthest to the right
 /// determines how much of the bar is covered.
 pub fn panel_width(bar_y: i32, bar_height: u32, panels: &[PanelWindow]) -> u32 {
-    let bar_bottom = bar_y + bar_height as i32;
-    let mut width = 0;
-    let mut right = -1i32;
+    if bar_height == 0 {
+        return 0;
+    }
+    let bar_top = bar_y as i64;
+    let bar_bottom = bar_top + bar_height as i64;
+    let mut width = 0u32;
+    let mut best_right: Option<i64> = None;
+
     for panel in panels {
-        if !panel.viewable || !panel.override_redirect {
+        if !panel.viewable || !panel.override_redirect || panel.width == 0 || panel.height == 0 {
             continue;
         }
-        if panel.y >= bar_bottom || panel.y + panel.height as i32 <= bar_y {
+        let panel_top = panel.y as i64;
+        let panel_bottom = panel_top + panel.height as i64;
+        if panel_top >= bar_bottom || panel_bottom <= bar_top {
             continue;
         }
-        let panel_right = panel.x + panel.width as i32;
-        if panel_right > right {
-            right = panel_right;
+        let panel_right = panel.x as i64 + panel.width as i64;
+        if best_right.is_none_or(|r| panel_right > r) {
+            best_right = Some(panel_right);
             width = panel.width;
         }
     }
@@ -143,3 +150,4 @@ mod tests {
         assert_eq!(resolve_status_text(None, None, "dwm-rs"), "dwm-rs");
     }
 }
+

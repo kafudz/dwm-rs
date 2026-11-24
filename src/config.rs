@@ -3,13 +3,12 @@
 use crate::keys::{
     Action, ButtonBinding, Click, KeyBinding, CONTROL, MODKEY, SHIFT, XF86_AUDIO_LOWER_VOLUME,
     XF86_AUDIO_MUTE, XF86_AUDIO_RAISE_VOLUME, XF86_MON_BRIGHTNESS_DOWN, XF86_MON_BRIGHTNESS_UP,
-    XK_0, XK_1, XK_2, XK_3, XK_4, XK_5, XK_6, XK_7, XK_8, XK_9, XK_B, XK_COMMA, XK_D, XK_F, XK_H,
-    XK_I, XK_J, XK_K, XK_L, XK_M, XK_O, XK_P, XK_PERIOD, XK_PRINT, XK_Q, XK_R, XK_RETURN, XK_SPACE,
-    XK_T, XK_TAB, XK_V, XK_Z,
+    XK_0, XK_1, XK_B, XK_COMMA, XK_D, XK_F, XK_H, XK_I, XK_J, XK_K, XK_L, XK_M, XK_O, XK_P,
+    XK_PERIOD, XK_PRINT, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T, XK_TAB, XK_V, XK_Z,
 };
 use crate::layout::LayoutKind;
 use crate::rules::Rule;
-use crate::util::NUM_TAGS;
+use crate::util::{ALL_TAGS, NUM_TAGS};
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) << 16 | (g as u32) << 8 | b as u32
@@ -124,9 +123,188 @@ pub struct Config {
     pub buttons: &'static [ButtonBinding],
 }
 
+const BASE_KEYS: &[KeyBinding] = &[
+    // Media keys.
+    KeyBinding {
+        mods: 0,
+        key: XF86_MON_BRIGHTNESS_DOWN,
+        action: Action::Spawn(DIMMER),
+    },
+    KeyBinding {
+        mods: 0,
+        key: XF86_MON_BRIGHTNESS_UP,
+        action: Action::Spawn(BRIGHTER),
+    },
+    KeyBinding {
+        mods: 0,
+        key: XF86_AUDIO_RAISE_VOLUME,
+        action: Action::Spawn(VOL_UP),
+    },
+    KeyBinding {
+        mods: 0,
+        key: XF86_AUDIO_LOWER_VOLUME,
+        action: Action::Spawn(VOL_DOWN),
+    },
+    KeyBinding {
+        mods: 0,
+        key: XF86_AUDIO_MUTE,
+        action: Action::Spawn(VOL_MUTE),
+    },
+    // Programs and window commands, in upstream `config.h` order.
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_P,
+        action: Action::Spawn(DMENU_DESKTOP),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_V,
+        action: Action::Spawn(SYSMENU),
+    },
+    KeyBinding {
+        mods: 0,
+        key: XK_PRINT,
+        action: Action::Spawn(SCREENSHOT),
+    },
+    KeyBinding {
+        mods: SHIFT,
+        key: XK_PRINT,
+        action: Action::Spawn(SCREENSHOT_SEL),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_O,
+        action: Action::Spawn(DMENU),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_RETURN,
+        action: Action::Spawn(TERM),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_B,
+        action: Action::ToggleBar,
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_J,
+        action: Action::FocusStack(1),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_K,
+        action: Action::FocusStack(-1),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_I,
+        action: Action::IncNmMaster(1),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_D,
+        action: Action::IncNmMaster(-1),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_H,
+        action: Action::SetMFact(-0.05),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_L,
+        action: Action::SetMFact(0.05),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_Z,
+        action: Action::Zoom,
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_TAB,
+        action: Action::ViewTag(0),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_Q,
+        action: Action::KillClient,
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_T,
+        action: Action::SetLayout(0),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_F,
+        action: Action::SetLayout(1),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_M,
+        action: Action::SetLayout(2),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_SPACE,
+        action: Action::NextLayout,
+    },
+    KeyBinding {
+        mods: MODKEY | SHIFT,
+        key: XK_SPACE,
+        action: Action::ToggleFloating,
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_0,
+        action: Action::ViewTag(ALL_TAGS),
+    },
+    KeyBinding {
+        mods: MODKEY | SHIFT,
+        key: XK_0,
+        action: Action::Tag(ALL_TAGS),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_COMMA,
+        action: Action::FocusMon(-1),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_PERIOD,
+        action: Action::FocusMon(1),
+    },
+    KeyBinding {
+        mods: MODKEY | SHIFT,
+        key: XK_COMMA,
+        action: Action::TagMon(-1),
+    },
+    KeyBinding {
+        mods: MODKEY | SHIFT,
+        key: XK_PERIOD,
+        action: Action::TagMon(1),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_R,
+        action: Action::Refresh,
+    },
+    KeyBinding {
+        mods: MODKEY | SHIFT,
+        key: XK_R,
+        action: Action::Restart,
+    },
+    KeyBinding {
+        mods: MODKEY | SHIFT,
+        key: XK_Q,
+        action: Action::Quit,
+    },
+];
+
 /// Tag keys follow upstream's `TAGKEYS` macro exactly.
-#[cfg(test)]
-const fn tag_keys(tag: usize) -> [KeyBinding; 4] {
+pub const fn tag_keys(tag: usize) -> [KeyBinding; 4] {
     let bit = 1u32 << tag;
     let key = XK_1 + tag as u32;
     [
@@ -152,6 +330,33 @@ const fn tag_keys(tag: usize) -> [KeyBinding; 4] {
         },
     ]
 }
+
+const fn build_all_keys() -> [KeyBinding; BASE_KEYS.len() + NUM_TAGS * 4] {
+    let mut out = [KeyBinding {
+        mods: 0,
+        key: 0,
+        action: Action::Quit,
+    }; BASE_KEYS.len() + NUM_TAGS * 4];
+    let mut i = 0;
+    while i < BASE_KEYS.len() {
+        out[i] = BASE_KEYS[i];
+        i += 1;
+    }
+    let mut tag = 0;
+    while tag < NUM_TAGS {
+        let tk = tag_keys(tag);
+        let mut j = 0;
+        while j < 4 {
+            out[i] = tk[j];
+            i += 1;
+            j += 1;
+        }
+        tag += 1;
+    }
+    out
+}
+
+const ALL_KEYS: [KeyBinding; BASE_KEYS.len() + NUM_TAGS * 4] = build_all_keys();
 
 pub const DEFAULT_CONFIG: Config = Config {
     border_px: 1,
@@ -210,366 +415,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     systray_spacing: 8,
     systray_icon_size: 16,
     systray_pinning_fail_first: true,
-    keys: &[
-        // Media keys.
-        KeyBinding {
-            mods: 0,
-            key: XF86_MON_BRIGHTNESS_DOWN,
-            action: Action::Spawn(DIMMER),
-        },
-        KeyBinding {
-            mods: 0,
-            key: XF86_MON_BRIGHTNESS_UP,
-            action: Action::Spawn(BRIGHTER),
-        },
-        KeyBinding {
-            mods: 0,
-            key: XF86_AUDIO_RAISE_VOLUME,
-            action: Action::Spawn(VOL_UP),
-        },
-        KeyBinding {
-            mods: 0,
-            key: XF86_AUDIO_LOWER_VOLUME,
-            action: Action::Spawn(VOL_DOWN),
-        },
-        KeyBinding {
-            mods: 0,
-            key: XF86_AUDIO_MUTE,
-            action: Action::Spawn(VOL_MUTE),
-        },
-        // Programs and window commands, in upstream `config.h` order.
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_P,
-            action: Action::Spawn(DMENU_DESKTOP),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_V,
-            action: Action::Spawn(SYSMENU),
-        },
-        KeyBinding {
-            mods: 0,
-            key: XK_PRINT,
-            action: Action::Spawn(SCREENSHOT),
-        },
-        KeyBinding {
-            mods: SHIFT,
-            key: XK_PRINT,
-            action: Action::Spawn(SCREENSHOT_SEL),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_O,
-            action: Action::Spawn(DMENU),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_RETURN,
-            action: Action::Spawn(TERM),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_B,
-            action: Action::ToggleBar,
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_J,
-            action: Action::FocusStack(1),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_K,
-            action: Action::FocusStack(-1),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_I,
-            action: Action::IncNmMaster(1),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_D,
-            action: Action::IncNmMaster(-1),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_H,
-            action: Action::SetMFact(-0.05),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_L,
-            action: Action::SetMFact(0.05),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_Z,
-            action: Action::Zoom,
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_TAB,
-            action: Action::ViewTag(0),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_Q,
-            action: Action::KillClient,
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_T,
-            action: Action::SetLayout(0),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_F,
-            action: Action::SetLayout(1),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_M,
-            action: Action::SetLayout(2),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_SPACE,
-            action: Action::NextLayout,
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_SPACE,
-            action: Action::ToggleFloating,
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_0,
-            action: Action::ViewTag(!0),
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_0,
-            action: Action::Tag(!0),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_COMMA,
-            action: Action::FocusMon(-1),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_PERIOD,
-            action: Action::FocusMon(1),
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_COMMA,
-            action: Action::TagMon(-1),
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_PERIOD,
-            action: Action::TagMon(1),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_R,
-            action: Action::Refresh,
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_R,
-            action: Action::Restart,
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_Q,
-            action: Action::Quit,
-        },
-        // TAGKEYS for tags 1..9 (four bindings each).
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_1,
-            action: Action::ViewTag(1 << 0),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL,
-            key: XK_1,
-            action: Action::ToggleViewTag(1 << 0),
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_1,
-            action: Action::Tag(1 << 0),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL | SHIFT,
-            key: XK_1,
-            action: Action::ToggleTag(1 << 0),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_2,
-            action: Action::ViewTag(1 << 1),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL,
-            key: XK_2,
-            action: Action::ToggleViewTag(1 << 1),
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_2,
-            action: Action::Tag(1 << 1),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL | SHIFT,
-            key: XK_2,
-            action: Action::ToggleTag(1 << 1),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_3,
-            action: Action::ViewTag(1 << 2),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL,
-            key: XK_3,
-            action: Action::ToggleViewTag(1 << 2),
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_3,
-            action: Action::Tag(1 << 2),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL | SHIFT,
-            key: XK_3,
-            action: Action::ToggleTag(1 << 2),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_4,
-            action: Action::ViewTag(1 << 3),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL,
-            key: XK_4,
-            action: Action::ToggleViewTag(1 << 3),
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_4,
-            action: Action::Tag(1 << 3),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL | SHIFT,
-            key: XK_4,
-            action: Action::ToggleTag(1 << 3),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_5,
-            action: Action::ViewTag(1 << 4),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL,
-            key: XK_5,
-            action: Action::ToggleViewTag(1 << 4),
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_5,
-            action: Action::Tag(1 << 4),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL | SHIFT,
-            key: XK_5,
-            action: Action::ToggleTag(1 << 4),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_6,
-            action: Action::ViewTag(1 << 5),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL,
-            key: XK_6,
-            action: Action::ToggleViewTag(1 << 5),
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_6,
-            action: Action::Tag(1 << 5),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL | SHIFT,
-            key: XK_6,
-            action: Action::ToggleTag(1 << 5),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_7,
-            action: Action::ViewTag(1 << 6),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL,
-            key: XK_7,
-            action: Action::ToggleViewTag(1 << 6),
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_7,
-            action: Action::Tag(1 << 6),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL | SHIFT,
-            key: XK_7,
-            action: Action::ToggleTag(1 << 6),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_8,
-            action: Action::ViewTag(1 << 7),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL,
-            key: XK_8,
-            action: Action::ToggleViewTag(1 << 7),
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_8,
-            action: Action::Tag(1 << 7),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL | SHIFT,
-            key: XK_8,
-            action: Action::ToggleTag(1 << 7),
-        },
-        KeyBinding {
-            mods: MODKEY,
-            key: XK_9,
-            action: Action::ViewTag(1 << 8),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL,
-            key: XK_9,
-            action: Action::ToggleViewTag(1 << 8),
-        },
-        KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_9,
-            action: Action::Tag(1 << 8),
-        },
-        KeyBinding {
-            mods: MODKEY | CONTROL | SHIFT,
-            key: XK_9,
-            action: Action::ToggleTag(1 << 8),
-        },
-    ],
+    keys: &ALL_KEYS,
     buttons: &[
         ButtonBinding {
             click: Click::LayoutSymbol,
@@ -668,3 +514,4 @@ mod tests {
         }
     }
 }
+

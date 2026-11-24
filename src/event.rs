@@ -55,31 +55,32 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                     wm.clients[key].border_width = e.border_width;
                     wm.send_configure_notify(key);
                 } else if wm.clients[key].is_floating || layout == LayoutKind::Floating {
-                    let origin = wm.monitors[mon_idx].full_geometry;
+                    let area = wm.monitors[mon_idx].geometry;
                     let selected = wm.monitors[mon_idx].selected_tags;
                     let visible = wm.clients[key].is_visible_on(selected);
                     let client = &mut wm.clients[key];
                     if mask & CW_X != 0 {
-                        client.geom.x = origin.x + e.x as i32;
+                        client.geom.x = area.x + e.x as i32;
                     }
                     if mask & CW_Y != 0 {
-                        client.geom.y = origin.y + e.y as i32;
+                        client.geom.y = area.y + e.y as i32;
                     }
                     if mask & CW_WIDTH != 0 {
-                        client.geom.w = e.width as u32;
+                        client.geom.w = (e.width as u32).max(1);
                     }
                     if mask & CW_HEIGHT != 0 {
-                        client.geom.h = e.height as u32;
+                        client.geom.h = (e.height as u32).max(1);
                     }
-                    if client.is_floating
-                        && client.geom.x + client.geom.w as i32 > origin.x + origin.w as i32
-                    {
-                        client.geom.x = origin.x + (origin.w as i32 - client.geom.w as i32) / 2;
+                    let bw = client.border_width as i32 * 2;
+                    let max_x = area.x + area.w as i32;
+                    let max_y = area.y + area.h as i32;
+                    if client.is_floating && client.geom.x + client.geom.w as i32 + bw > max_x {
+                        client.geom.x =
+                            area.x + (area.w as i32 - (client.geom.w as i32 + bw)) / 2;
                     }
-                    if client.is_floating
-                        && client.geom.y + client.geom.h as i32 > origin.y + origin.h as i32
-                    {
-                        client.geom.y = origin.y + (origin.h as i32 - client.geom.h as i32) / 2;
+                    if client.is_floating && client.geom.y + client.geom.h as i32 + bw > max_y {
+                        client.geom.y =
+                            area.y + (area.h as i32 - (client.geom.h as i32 + bw)) / 2;
                     }
                     if mask & (CW_X | CW_Y) != 0 && mask & (CW_WIDTH | CW_HEIGHT) == 0 {
                         wm.send_configure_notify(key);
@@ -104,25 +105,25 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
             }
             let mask = u16::from(e.value_mask);
             let mut aux = ConfigureWindowAux::new();
-            if mask & 1 << 0 != 0 {
+            if mask & (1 << 0) != 0 {
                 aux = aux.x(e.x as i32);
             }
-            if mask & 1 << 1 != 0 {
+            if mask & (1 << 1) != 0 {
                 aux = aux.y(e.y as i32);
             }
-            if mask & 1 << 2 != 0 {
+            if mask & (1 << 2) != 0 {
                 aux = aux.width(e.width as u32);
             }
-            if mask & 1 << 3 != 0 {
+            if mask & (1 << 3) != 0 {
                 aux = aux.height(e.height as u32);
             }
-            if mask & 1 << 4 != 0 {
+            if mask & (1 << 4) != 0 {
                 aux = aux.border_width(e.border_width as u32);
             }
-            if mask & 1 << 5 != 0 {
+            if mask & (1 << 5) != 0 {
                 aux = aux.sibling(e.sibling);
             }
-            if mask & 1 << 6 != 0 {
+            if mask & (1 << 6) != 0 {
                 aux = aux.stack_mode(e.stack_mode);
             }
             wm.conn.configure_window(e.window, &aux).ok();
@@ -386,3 +387,4 @@ fn handle_property(wm: &mut Wm, window: Window, atom: Atom, state: Property) {
         wm.update_window_type(key);
     }
 }
+

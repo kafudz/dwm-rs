@@ -135,21 +135,29 @@ impl KeyMap {
             return None;
         }
         let per = self.keysyms_per_code as usize;
-        let idx = (keycode - self.min_keycode) as usize * per + level as usize;
+        let offset = (keycode - self.min_keycode) as usize;
+        let idx = offset.checked_mul(per)?.checked_add(level as usize)?;
         self.keysyms.get(idx).copied().filter(|&s| s != 0)
     }
 
     /// All keycodes producing `keysym` at any level. dwm grabs one keycode per
     /// binding and then matches against the keysym selected by the event state.
     pub fn codes_for(&self, keysym: u32) -> Vec<u8> {
-        if self.keysyms_per_code == 0 {
+        if keysym == 0 || self.keysyms_per_code == 0 {
             return Vec::new();
         }
         let per = self.keysyms_per_code as usize;
         let mut out = Vec::new();
         for (i, &sym) in self.keysyms.iter().enumerate() {
-            if sym == keysym && i % per == 0 {
-                out.push(self.min_keycode + (i / per) as u8);
+            if sym == keysym {
+                let code_offset = i / per;
+                if let Ok(offset_u8) = u8::try_from(code_offset) {
+                    if let Some(code) = self.min_keycode.checked_add(offset_u8) {
+                        if !out.contains(&code) {
+                            out.push(code);
+                        }
+                    }
+                }
             }
         }
         out
@@ -168,6 +176,7 @@ mod tests {
         assert_eq!(map.lookup(7, 0), None);
         assert_eq!(map.lookup(8, 2), None);
         assert_eq!(map.codes_for(XK_2), vec![9]);
+        assert_eq!(map.codes_for(0x40), vec![9]);
     }
 
     #[test]
@@ -177,3 +186,4 @@ mod tests {
         assert_eq!((MODKEY | SHIFT | LOCK) & CLEANMASK, MODKEY | SHIFT);
     }
 }
+

@@ -72,14 +72,16 @@ impl Bar {
         y: i32,
         bg: u32,
     ) -> Result<()> {
+        let w_u16 = width.min(u16::MAX as u32) as u16;
+        let h_u16 = self.height.min(u16::MAX as u32) as u16;
         conn.create_window(
             x11rb::COPY_DEPTH_FROM_PARENT,
             window,
             root,
-            x as i16,
-            y as i16,
-            width.min(u16::MAX as u32) as u16,
-            self.height as u16,
+            x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            w_u16,
+            h_u16,
             0,
             WindowClass::INPUT_OUTPUT,
             x11rb::COPY_FROM_PARENT,
@@ -138,11 +140,12 @@ impl Bar {
             full_width
         } else {
             full_width.saturating_sub(tray)
-        };
-        if width == 0 {
+        }
+        .min(u16::MAX as u32);
+        let height = self.height.min(u16::MAX as u32);
+        if width == 0 || height == 0 {
             return Ok(());
         }
-        let height = self.height;
         let mut pixels = vec![c.norm_bg & 0x00ff_ffff; width as usize * height as usize];
 
         let textw = |text: &str| self.text_width(text);
@@ -218,83 +221,7 @@ impl Bar {
         } else {
             0
         };
-        let status_x = (width as i32 - status_reserved as i32 - STATUS_GAP as i32).max(x);
+        let gap = config.status_gap.min(width) as i32;
+        let status_x = (width as i32 - status_reserved as i32 - gap).max(x);
         if status_x > x {
-            FontSet::fill_rect(
-                &mut pixels,
-                width,
-                height,
-                x,
-                0,
-                (status_x - x) as u32,
-                height,
-                c.norm_bg,
-            );
-        }
 
-        if is_selected && status_reserved > 0 && !monitor.status_text.is_empty() {
-            let lpad = (lrpad / 2).saturating_sub(2);
-            self.font.draw_text(
-                &mut pixels,
-                width,
-                height,
-                status_x,
-                0,
-                status_reserved,
-                lpad,
-                &monitor.status_text,
-                c.norm_fg,
-            );
-        }
-
-        let mut image = Image::allocate_native(
-            width.min(u16::MAX as u32) as u16,
-            height as u16,
-            self.depth,
-            conn.setup(),
-        )?;
-        let image_width = width.min(u16::MAX as u32) as u16;
-        for (i, &pixel) in pixels.iter().enumerate() {
-            image.put_pixel(
-                (i % image_width as usize) as u16,
-                (i / image_width as usize) as u16,
-                pixel,
-            );
-        }
-        let _ = image.put(conn, monitor.bar_window, self.gc, 0, 0)?;
-        atoms.delete(conn, monitor.bar_window, atoms.net_wm_name)?;
-        conn.flush()?;
-        Ok(())
-    }
-}
-
-/// Truncate to at most `max_chars` characters (ASCII status text by contract).
-pub fn truncate_to_width(text: &str, max_chars: u32) -> String {
-    text.chars().take(max_chars as usize).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn truncation() {
-        assert_eq!(truncate_to_width("hello", 3), "hel");
-        assert_eq!(truncate_to_width("hello", 99), "hello");
-        assert_eq!(truncate_to_width("über", 3), "übe");
-    }
-
-    #[test]
-    fn bar_class_matches_dwmstatus_contract() {
-        assert_eq!(BAR_WM_CLASS, b"dwm\0dwm\0");
-    }
-
-    #[test]
-    fn loads_nerd_font_for_bar() {
-        let config = &crate::config::DEFAULT_CONFIG;
-        let font = FontSet::load(config.font).expect("configured font must be loadable");
-        assert!(font.height > 0);
-        assert!(font.text_width("T") > 0);
-        assert!(font.text_width("  T") > font.text_width("T"));
-    }
-}

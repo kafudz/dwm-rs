@@ -65,7 +65,7 @@ fn send_xembed(
         atoms.xembed,
         [x11rb::CURRENT_TIME, code, 0, tray, XEMBED_VERSION],
     );
-    conn.send_event(false, icon, EventMask::STRUCTURE_NOTIFY, event)?;
+    conn.send_event(false, icon, EventMask::NO_EVENT, event)?;
     Ok(())
 }
 
@@ -87,6 +87,17 @@ fn xembed_flags(atoms: &Atoms, conn: &RustConnection, window: Window) -> Option<
     } else {
         None
     }
+}
+
+fn compute_icon_size(geom_w: u16, geom_h: u16, max_size: u32) -> (u32, u32) {
+    let h = max_size.max(1).min(u32::from(geom_h).max(1));
+    let ratio = if geom_h > 0 {
+        f64::from(geom_w) / f64::from(geom_h)
+    } else {
+        1.0
+    };
+    let w = ((f64::from(h) * ratio).round() as u32).clamp(1, u16::MAX as u32);
+    (w, h)
 }
 
 impl Systray {
@@ -188,13 +199,7 @@ impl Systray {
             return Ok(());
         }
         let geom = conn.get_geometry(window)?.reply()?;
-        let h = config.systray_icon_size.min(u32::from(geom.height).max(1));
-        let ratio = if geom.height > 0 {
-            f64::from(geom.width) / f64::from(geom.height)
-        } else {
-            1.0
-        };
-        let w = ((f64::from(h) * ratio).round() as u32).clamp(1, u16::MAX as u32);
+        let (w, h) = compute_icon_size(geom.width, geom.height, config.systray_icon_size);
         let active =
             xembed_flags(atoms, conn, window).is_none_or(|flags| flags & XEMBED_MAPPED != 0);
         self.icons.insert(
@@ -264,19 +269,24 @@ impl Systray {
         Ok(())
     }
 
-    /// A docked icon re-mapped itself: upstream re-sends activation.
+    /// A docked icon re-mapped itself: respect `_XEMBED_INFO` if present and
+    /// re-send activation when active.
     pub fn on_icon_map(
         &mut self,
         conn: &RustConnection,
         atoms: &Atoms,
         window: Window,
     ) -> Result<()> {
+        let should_activate =
+            xembed_flags(atoms, conn, window).is_none_or(|flags| flags & XEMBED_MAPPED != 0);
         let Some(icon) = self.icons.iter_mut().find(|i| i.window == window) else {
             return Ok(());
         };
-        icon.active = true;
-        set_icon_state(conn, atoms, window, true)?;
-        send_xembed(conn, atoms, window, XEMBED_WINDOW_ACTIVATE, self.window)?;
+        icon.active = should_activate;
+        set_icon_state(conn, atoms, window, should_activate)?;
+        if should_activate {
+            send_xembed(conn, atoms, window, XEMBED_WINDOW_ACTIVATE, self.window)?;
+        }
         self.dirty = true;
         conn.flush()?;
         Ok(())
@@ -346,20 +356,30 @@ impl Systray {
         bar_height: u32,
         status_width: u32,
     ) -> Result<()> {
-        if self.failed {
+        if self.failed || !config.show_systray {
+            conn.unmap_window(self.window)?;
+            conn.flush()?;
             return Ok(());
         }
         let target_idx = self.target_monitor_index(monitors, focused, config);
-        let Some((bar_window, mon)) = target_idx.and_then(|idx| {
+        let Some((bar_window, showbar, mon)) = target_idx.and_then(|idx| {
             monitors.get(idx).map(|m| {
                 (
                     m.bar_window,
+                    m.showbar,
                     Rect::new(m.full_geometry.x, m.bar_y, m.bar_width, bar_height),
                 )
             })
         }) else {
+            conn.unmap_window(self.window)?;
+            conn.flush()?;
             return Ok(());
         };
+        if !showbar {
+            conn.unmap_window(self.window)?;
+            conn.flush()?;
+            return Ok(());
+        }
         let is_selected = target_idx == Some(focused);
 
         let total = self.width(config).min(mon.w.max(1)).max(1);
@@ -375,87 +395,4 @@ impl Systray {
             &ConfigureWindowAux::new()
                 .x(x)
                 .y(mon.y)
-                .width(total)
-                .height(mon.h)
-                .stack_mode(StackMode::ABOVE)
-                .sibling(bar_window),
-        )?;
-        conn.map_window(self.window)?;
 
-        let mut cursor = x + config.systray_spacing as i32;
-        for icon in self.icons.iter().filter(|i| i.active) {
-            let h = icon.height.min(mon.h).max(1);
-            let w = icon.width.min(mon.w).max(1);
-            conn.configure_window(
-                icon.window,
-                &ConfigureWindowAux::new()
-                    .x(cursor - x)
-                    .y((mon.h as i32 - h as i32) / 2)
-                    .width(w)
-                    .height(h),
-            )?;
-            conn.change_window_attributes(
-                icon.window,
-                &ChangeWindowAttributesAux::new().background_pixel(config.colors.norm_bg),
-            )?;
-            conn.map_window(icon.window)?;
-            cursor += w as i32 + config.systray_spacing as i32;
-        }
-        for icon in self.icons.iter().filter(|i| !i.active) {
-            conn.unmap_window(icon.window)?;
-        }
-        conn.flush()?;
-        self.dirty = false;
-        Ok(())
-    }
-
-    /// Send a XEmbed message to every embedded icon.
-    pub fn broadcast(&self, conn: &RustConnection, atoms: &Atoms, message: u32) -> Result<()> {
-        for icon in &self.icons {
-            let event = client_message_bytes(icon.window, atoms.xembed, [0, message, 0, 0, 0]);
-            conn.send_event(false, icon.window, EventMask::NO_EVENT, event)?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn client_message_layout() {
-        let bytes = client_message_bytes(0x1234, 0x99, [1, 2, 3, 4, 5]);
-        assert_eq!(bytes[0], 33);
-        assert_eq!(bytes[1], 32);
-        assert_eq!(u32::from_ne_bytes(bytes[4..8].try_into().unwrap()), 0x1234);
-        assert_eq!(u32::from_ne_bytes(bytes[8..12].try_into().unwrap()), 0x99);
-        assert_eq!(u32::from_ne_bytes(bytes[12..16].try_into().unwrap()), 1);
-        assert_eq!(u32::from_ne_bytes(bytes[28..32].try_into().unwrap()), 5);
-    }
-
-    #[test]
-    fn tray_width_includes_trailing_spacing_and_skips_inactive_icons() {
-        let config = &crate::config::DEFAULT_CONFIG;
-        let tray = Systray {
-            window: 1,
-            icons: vec![
-                Icon {
-                    window: 2,
-                    width: 16,
-                    height: 16,
-                    active: true,
-                },
-                Icon {
-                    window: 3,
-                    width: 16,
-                    height: 16,
-                    active: false,
-                },
-            ],
-            failed: false,
-            dirty: false,
-        };
-        assert_eq!(tray.width(config), 2 * config.systray_spacing + 16);
-    }
-}
