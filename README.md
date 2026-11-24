@@ -1,6 +1,6 @@
 # dwm-rs
 
-[![CI](https://codeberg.org/kafudz/dwm-rs/actions/workflows/ci.yml/badge.svg)](https://codeberg.org/kafudz/dwm-rs/actions)
+[![CI](https://codeberg.org/kafudz/dwm/actions/workflows/ci.yml/badge.svg)](https://codeberg.org/kafudz/dwm/actions)
 
 A pure-Rust port of [dwm](https://dwm.suckless.org/), targeting the
 `kafudz/dwm` patch set. Zero C dependencies on the hot path. One audited
