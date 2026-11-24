@@ -52,6 +52,9 @@ pub struct Wm {
     /// loop consumes motion/release events and defers everything else so the
     /// main dispatch loop still sees it.
     deferred_events: VecDeque<Event>,
+    /// Last observed geometry of the dwmstatus panels, used to ignore
+    /// Map/ConfigureNotify events that changed nothing.
+    panel_snapshot: Vec<PanelWindow>,
 }
 
 impl Wm {
@@ -189,6 +192,7 @@ impl Wm {
             randr,
             children: Vec::new(),
             deferred_events: VecDeque::new(),
+            panel_snapshot: Vec::new(),
         };
 
         wm.create_bar_windows()?;
@@ -1665,6 +1669,14 @@ impl Wm {
         if !self.is_dwmstatus_window(window) {
             return;
         }
+        // Only react when a panel really appeared, moved or resized. Re-raising
+        // panels on every event made their own restacking generate new events,
+        // which pegged the CPU.
+        let snapshot = self.status_panel_windows();
+        if snapshot == self.panel_snapshot {
+            return;
+        }
+        self.panel_snapshot = snapshot;
         self.update_status();
         self.raise_status_panels();
     }
