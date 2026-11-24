@@ -101,6 +101,9 @@ pub struct Config {
     pub status_gap: u32,
     /// Fontconfig pattern, parsed like upstream's Xft font string.
     pub font: &'static str,
+    /// Pixel size for the workspace/tag labels. `None` inherits the main font
+    /// size, so the workspaces match the clock/status text by default.
+    pub workspace_font_size: Option<f32>,
     pub colors: Colors,
     pub tags: [&'static str; NUM_TAGS],
     pub rules: &'static [Rule],
@@ -366,6 +369,8 @@ pub const DEFAULT_CONFIG: Config = Config {
     bar_height: 29,
     status_gap: 12,
     font: "JetBrainsMono Nerd Font:size=12",
+    // `None` keeps workspace labels at the clock/status font size.
+    workspace_font_size: None,
     colors: Colors {
         norm_fg: GRAY3,
         norm_bg: GRAY1,
@@ -491,6 +496,7 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.border_px, 1);
         assert_eq!(DEFAULT_CONFIG.master_factor, 0.50);
         assert_eq!(DEFAULT_CONFIG.refresh_rate, 60);
+        assert_eq!(DEFAULT_CONFIG.workspace_font_size, None);
         assert_eq!(DEFAULT_CONFIG.rules.len(), 3);
         assert!(DEFAULT_CONFIG
             .rules

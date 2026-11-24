@@ -58,9 +58,18 @@ impl FontSet {
     /// Load `pattern` from the system font database. Falls back to a generic
     /// sans-serif face so the WM never dies just because a font is missing.
     pub fn load(pattern: &str) -> Result<Self> {
+        Self::load_sized(pattern, None)
+    }
+
+    /// Load `pattern`, overriding the size parsed from it when `size` is given.
+    ///
+    /// Used for the workspace/tag font: it inherits the main (clock/status)
+    /// pattern and size unless the configuration asks for a different size.
+    pub fn load_sized(pattern: &str, size: Option<f32>) -> Result<Self> {
         let (family, raw_px) = parse_pattern(pattern);
-        let px = if raw_px.is_finite() && raw_px > 0.0 {
-            raw_px
+        let requested = size.unwrap_or(raw_px);
+        let px = if requested.is_finite() && requested > 0.0 {
+            requested
         } else {
             12.0
         };
@@ -151,6 +160,11 @@ impl FontSet {
             ascent: ascent_i32,
             cache: RefCell::new(HashMap::new()),
         })
+    }
+
+    /// Pixel size this font set was rasterised at.
+    pub fn size(&self) -> f32 {
+        self.px
     }
 
     fn glyph(&self, c: char) -> Option<Rc<Glyph>> {
@@ -345,6 +359,14 @@ mod tests {
             let glyph = font.text_width("");
             assert!(plain > 0 && glyph > 0);
             assert!(font.text_width("TT") > plain);
+        }
+    }
+
+    #[test]
+    fn sized_load_overrides_pattern_size() {
+        if let Ok(font) = FontSet::load_sized("JetBrainsMono Nerd Font:size=12", Some(16.0)) {
+            assert!((font.size() - 16.0).abs() < f32::EPSILON);
+            assert!(font.height >= 16);
         }
     }
 

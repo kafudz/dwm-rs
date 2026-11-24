@@ -30,7 +30,11 @@ pub const STATUS_GAP: u32 = 12;
 
 pub struct Bar {
     pub gc: Gcontext,
+    /// Main font, used for the clock/status text and the bar height.
     pub font: FontSet,
+    /// Optional separate font for workspace/tag labels. `None` means the labels
+    /// share `font`, so their size matches the clock/status text by default.
+    workspace_font: Option<FontSet>,
     pub height: u32,
     /// Advance width of `M`, kept for callers that need a single-cell width.
     pub char_width: u32,
@@ -45,6 +49,15 @@ pub struct Bar {
 impl Bar {
     pub fn create(conn: &RustConnection, screen_num: usize, config: &Config) -> Result<Self> {
         let font = FontSet::load(config.font)?;
+        // Only rasterise a second face when the workspace size really differs.
+        // The default `None` inherits the main size, which is what the clock and
+        // status text use.
+        let workspace_font = match config.workspace_font_size {
+            Some(size) if (size - font.size()).abs() > 0.01 => {
+                Some(FontSet::load_sized(config.font, Some(size))?)
+            }
+            _ => None,
+        };
         // Upstream uses the configured height verbatim; zero requests the
         // font-derived height (`lrpad + 2`).
         let height = if config.bar_height > 0 {
@@ -63,6 +76,7 @@ impl Bar {
         Ok(Self {
             gc,
             font,
+            workspace_font,
             height,
             char_width,
             depth,
@@ -71,9 +85,34 @@ impl Bar {
         })
     }
 
+    /// Font used for the workspace/tag labels and the layout symbol.
+    fn workspace_font(&self) -> &FontSet {
+        self.workspace_font.as_ref().unwrap_or(&self.font)
+    }
+
     /// Upstream `lrpad`: the font height used for text padding and `TEXTW()`.
     pub fn lrpad(&self) -> u32 {
         self.font.height
+    }
+
+    /// Padding for workspace/tag labels, which may use their own size.
+    pub fn workspace_lrpad(&self) -> u32 {
+        self.workspace_font().height
+    }
+
+    pub fn text_width(&self, text: &str) -> u32 {
+        if !cfg!(feature = "text") {
+            return 0;
+        }
+        self.font.text_width(text)
+    }
+
+    /// Width of workspace/tag text, honouring the workspace font size.
+    pub fn workspace_text_width(&self, text: &str) -> u32 {
+        if !cfg!(feature = "text") {
+            return 0;
+        }
+        self.workspace_font().text_width(text)
     }
 
     pub fn create_window(
@@ -120,13 +159,6 @@ impl Bar {
         Ok(())
     }
 
-    pub fn text_width(&self, text: &str) -> u32 {
-        if !cfg!(feature = "text") {
-            return 0;
-        }
-        self.font.text_width(text)
-    }
-
     /// Draw a complete bar frame. `focused_tags` is the selected client's tag
     /// mask, used for the filled occupancy squares.
     #[allow(clippy::too_many_arguments)]
@@ -166,20 +198,23 @@ impl Bar {
         pixels.clear();
         pixels.resize(width as usize * height as usize, c.norm_bg & 0x00ff_ffff);
 
-        let textw = |text: &str| self.text_width(text);
+        let textw = |text: &str| self.workspace_text_width(text);
+        // Workspace labels and the layout symbol may use a different size from
+        // the clock/status text; the bar height still follows the main font.
+        let wfont = self.workspace_font();
+        let wlrpad = wfont.height;
         let text_box =
             |pixels: &mut Vec<u32>, x: i32, w: u32, text: &str, fg: u32, bg: u32, invert: bool| {
                 let (box_bg, box_fg) = if invert { (fg, bg) } else { (bg, fg) };
                 FontSet::fill_rect(pixels, width, height, x, 0, w, height, box_bg);
                 if cfg!(feature = "text") {
-                    self.font
-                        .draw_text(pixels, width, height, x, 0, w, lrpad / 2, text, box_fg);
+                    wfont.draw_text(pixels, width, height, x, 0, w, wlrpad / 2, text, box_fg);
                 }
             };
 
         let mut x = 0i32;
         for (i, &label) in config.tags.iter().enumerate() {
-            let w = textw(label) + lrpad;
+            let w = textw(label) + wlrpad;
             let mask = 1u32 << i;
             let selected = monitor.selected_tags & mask != 0;
             let (fg, bg) = if selected {
@@ -191,8 +226,8 @@ impl Bar {
             text_box(&mut pixels, x, w, label, fg, bg, invert);
 
             if occupied & mask != 0 {
-                let boxs = (lrpad / 9).max(1) as i32;
-                let boxw = (lrpad / 6 + 2).max(2);
+                let boxs = (wlrpad / 9).max(1) as i32;
+                let boxw = (wlrpad / 6 + 2).max(2);
                 let color = if invert { bg } else { fg };
                 let sx = x + boxs;
                 let sy = boxs;
@@ -228,7 +263,7 @@ impl Bar {
         }
 
         let symbol = monitor.layout().symbol();
-        let sw = textw(symbol) + lrpad;
+        let sw = textw(symbol) + wlrpad;
         text_box(&mut pixels, x, sw, symbol, c.norm_fg, c.norm_bg, false);
         x += sw as i32;
 

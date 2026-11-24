@@ -283,13 +283,13 @@ fn handle_button(wm: &mut Wm, window: Window, button: u8, state: u16, x: i32) {
 
     if let Some(idx) = bar_idx {
         wm.focused_monitor = idx;
-        let lrpad = wm.bar.lrpad();
+        let lrpad = wm.bar.workspace_lrpad();
         let mut cursor = 0i32;
         let mut tag_mask = 0u32;
         let mut region = Click::WinTitle;
         for (i, label) in wm.config.tags.iter().enumerate() {
             // Upstream uses TEXTW(), which is the Xft text extent plus lrpad.
-            let w = wm.bar.text_width(label) + lrpad;
+            let w = wm.bar.workspace_text_width(label) + lrpad;
             if x >= cursor && x < cursor + w as i32 {
                 region = Click::TagBar;
                 tag_mask = 1 << i;
@@ -299,7 +299,7 @@ fn handle_button(wm: &mut Wm, window: Window, button: u8, state: u16, x: i32) {
         }
         if region == Click::WinTitle {
             let symbol = wm.monitors[idx].layout().symbol();
-            let sw = wm.bar.text_width(symbol) + lrpad;
+            let sw = wm.bar.workspace_text_width(symbol) + lrpad;
             if x < cursor + sw as i32 {
                 region = Click::LayoutSymbol;
             } else {
