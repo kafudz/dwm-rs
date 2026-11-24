@@ -5,7 +5,8 @@ edition = "2021"
 license = "MIT"
 description = "A pure-Rust port of dwm"
 readme = "README.md"
-repository = "https://github.com/kafudz/dwm-rs"
+repository = "https://codeberg.org/kafudz/dwm"
+homepage = "https://codeberg.org/kafudz/dwm"
 
 [dependencies]
 x11rb = { version = "0.13", features = ["randr", "resource"] }
