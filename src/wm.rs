@@ -29,6 +29,13 @@ use crate::status_panel::{self, PanelWindow};
 use crate::systray::Systray;
 use crate::util::{Rect, TAGMASK};
 
+/// X11 borders on 32-bit ARGB clients use the high byte as alpha. Configured
+/// colours are plain RGB with alpha 0, which makes Chromium's border invisible
+/// under a compositor. Force full opacity without changing the visible colour.
+const fn opaque_border(color: u32) -> u32 {
+    color | 0xff00_0000
+}
+
 /// `/proc/self/exe` appends `" (deleted)"` after an in-place upgrade. Strip it
 /// so restart execs the currently installed binary.
 fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
@@ -291,7 +298,7 @@ impl Wm {
 
     fn grab_keys(&mut self) -> Result<()> {
         // Clear previous grabs so MappingNotify can safely re-grab.
-        self.conn.ungrab_key(0u8, self.root, ModMask::from(0u16))?;
+        self.conn.ungrab_key(0u8, self.root, ModMask::ANY)?;
         let locks = [0u16, LOCK, MOD2, LOCK | MOD2];
         for binding in self.config.keys {
             for keycode in self.keymap.codes_for(binding.key) {
@@ -317,7 +324,7 @@ impl Wm {
         };
         let locks = [0u16, LOCK, MOD2, LOCK | MOD2];
         self.conn
-            .ungrab_button(0u8.into(), client.window, ModMask::from(0u16))?;
+            .ungrab_button(ButtonIndex::ANY, client.window, ModMask::ANY)?;
         if !focused {
             // Click-to-focus, as upstream `grabbuttons()`: freeze the pointer
             // on any click in an unfocused client; the button handler focuses
@@ -649,7 +656,8 @@ impl Wm {
         }
         if let Err(err) = self.conn.change_window_attributes(
             window,
-            &ChangeWindowAttributesAux::new().border_pixel(self.config.colors.norm_border),
+            &ChangeWindowAttributesAux::new()
+                .border_pixel(opaque_border(self.config.colors.norm_border)),
         ) {
             tracing::warn!("failed to set border colour on {window:#x}: {err}");
         }
@@ -874,7 +882,8 @@ impl Wm {
             self.conn
                 .change_window_attributes(
                     old_win,
-                    &ChangeWindowAttributesAux::new().border_pixel(self.config.colors.norm_border),
+                    &ChangeWindowAttributesAux::new()
+                        .border_pixel(opaque_border(self.config.colors.norm_border)),
                 )
                 .ok();
         }
@@ -894,7 +903,8 @@ impl Wm {
         self.conn
             .change_window_attributes(
                 window,
-                &ChangeWindowAttributesAux::new().border_pixel(self.config.colors.sel_border),
+                &ChangeWindowAttributesAux::new()
+                    .border_pixel(opaque_border(self.config.colors.sel_border)),
             )
             .ok();
         self.conn
@@ -2414,9 +2424,15 @@ fn normalize_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_rects, strip_deleted_suffix};
+    use super::{normalize_rects, opaque_border, strip_deleted_suffix};
     use crate::util::Rect;
     use std::path::PathBuf;
+
+    #[test]
+    fn border_colours_are_opaque_argb() {
+        assert_eq!(opaque_border(0x00_5577), 0xff_005577);
+        assert_eq!(opaque_border(0xff_abcdef), 0xff_abcdef);
+    }
 
     #[test]
     fn restart_path_ignores_deleted_suffix() {
