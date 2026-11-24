@@ -1,6 +1,7 @@
 //! Window-manager lifecycle and commands.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,16 @@ use crate::rules;
 use crate::status_panel::{self, PanelWindow};
 use crate::systray::Systray;
 use crate::util::{Rect, TAGMASK};
+
+/// `/proc/self/exe` appends `" (deleted)"` after an in-place upgrade. Strip it
+/// so restart execs the currently installed binary.
+fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
+    let display = path.to_string_lossy();
+    display
+        .strip_suffix(" (deleted)")
+        .map(PathBuf::from)
+        .unwrap_or(path)
+}
 
 pub struct Wm {
     pub conn: RustConnection,
@@ -1528,6 +1539,10 @@ impl Wm {
 
     pub fn restart(&mut self) -> Result<()> {
         let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
+        // After a package upgrade the running process still points at the old,
+        // replaced file: /proc/self/exe ends in " (deleted)". Exec the installed
+        // path instead so Alt+Shift+R works without a full session restart.
+        let exe = strip_deleted_suffix(exe);
         let err = std::os::unix::process::CommandExt::exec(&mut Command::new(exe));
         Err(anyhow!("failed to restart dwm-rs: {err}"))
     }
@@ -2399,8 +2414,21 @@ fn normalize_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_rects;
+    use super::{normalize_rects, strip_deleted_suffix};
     use crate::util::Rect;
+    use std::path::PathBuf;
+
+    #[test]
+    fn restart_path_ignores_deleted_suffix() {
+        assert_eq!(
+            strip_deleted_suffix(PathBuf::from("/usr/bin/dwm-rs (deleted)")),
+            PathBuf::from("/usr/bin/dwm-rs")
+        );
+        assert_eq!(
+            strip_deleted_suffix(PathBuf::from("/usr/bin/dwm-rs")),
+            PathBuf::from("/usr/bin/dwm-rs")
+        );
+    }
 
     #[test]
     fn randr_rects_are_sorted_and_deduplicated() {
