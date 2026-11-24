@@ -374,7 +374,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     bar_height: 29,
     status_gap: 12,
     font: "JetBrainsMono Nerd Font:size=12",
-    workspace_font: "Cairo:size=18",
+    workspace_font: "Cairo:size=17",
     workspace_font_size: None,
     layout_font: "Cairo:size=17",
     colors: Colors {
@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.border_px, 1);
         assert_eq!(DEFAULT_CONFIG.master_factor, 0.50);
         assert_eq!(DEFAULT_CONFIG.refresh_rate, 60);
-        assert_eq!(DEFAULT_CONFIG.workspace_font, "Cairo:size=18");
+        assert_eq!(DEFAULT_CONFIG.workspace_font, "Cairo:size=17");
         assert_eq!(DEFAULT_CONFIG.workspace_font_size, None);
         assert_eq!(DEFAULT_CONFIG.layout_font, "Cairo:size=17");
         assert_eq!(DEFAULT_CONFIG.rules.len(), 3);
