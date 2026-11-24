@@ -83,6 +83,10 @@ impl Wm {
         .map_err(|_| anyhow!("another window manager is already running"))?;
 
         let atoms = Atoms::new(&conn)?;
+        // Upstream `setup()` gives the root window a left_ptr cursor; without
+        // one the pointer can be invisible. The core "cursor" font needs no
+        // extra crate features or theme files.
+        set_root_cursor(&conn, root);
         let wm_check = conn.generate_id()?;
         conn.create_window(
             x11rb::COPY_DEPTH_FROM_PARENT,
@@ -2231,6 +2235,37 @@ impl Wm {
         );
         self.grab_keys()
     }
+}
+
+/// Define the root window's pointer as the classic `left_ptr` glyph.
+/// Failure is non-fatal: the WM works without a custom cursor.
+fn set_root_cursor(conn: &RustConnection, root: Window) {
+    const XC_LEFT_PTR: u16 = 68;
+    let Ok(font) = conn.generate_id() else { return };
+    let Ok(cursor) = conn.generate_id() else {
+        return;
+    };
+    if conn.open_font(font, b"cursor").is_err() {
+        return;
+    }
+    let created = conn.create_glyph_cursor(
+        cursor,
+        font,
+        font,
+        XC_LEFT_PTR,
+        XC_LEFT_PTR + 1,
+        0,
+        0,
+        0,
+        0xffff,
+        0xffff,
+        0xffff,
+    );
+    if created.is_ok() {
+        conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().cursor(cursor))
+            .ok();
+    }
+    conn.close_font(font).ok();
 }
 
 /// Read the fields of `WM_NORMAL_HINTS` we honour.
