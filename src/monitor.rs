@@ -3,7 +3,19 @@
 use x11rb::protocol::xproto::Window;
 
 use crate::layout::LayoutKind;
-use crate::util::Rect;
+use crate::util::{Rect, NUM_TAGS, TAGMASK};
+
+/// Settings every workspace (tag) keeps for itself, as in dwm's `pertag` patch.
+/// The matching fields on [`Monitor`] always hold the *active* workspace's
+/// values; they are saved here when leaving it and restored when entering one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TagSettings {
+    pub master_count: usize,
+    pub master_factor: f32,
+    pub layout_slots: [LayoutKind; 2],
+    pub selected_layout: usize,
+    pub showbar: bool,
+}
 
 pub struct Monitor {
     pub num: usize,
@@ -31,6 +43,11 @@ pub struct Monitor {
     pub selected_layout: usize,
     pub master_count: usize,
     pub master_factor: f32,
+    /// Saved settings per workspace. Slot `0` is the "all tags" view and slot
+    /// `n` is tag `n` (see [`Monitor::tag_slot`]).
+    pub pertag: [TagSettings; NUM_TAGS + 1],
+    /// Slot whose settings are currently live in the fields above.
+    pub current_tag: usize,
     pub status_text: String,
 }
 
@@ -54,8 +71,65 @@ impl Monitor {
             selected_layout: 0,
             master_count: 1,
             master_factor: 0.50,
+            pertag: [TagSettings {
+                master_count: 1,
+                master_factor: 0.50,
+                layout_slots: [LayoutKind::Tile, LayoutKind::Monocle],
+                selected_layout: 0,
+                showbar: true,
+            }; NUM_TAGS + 1],
+            current_tag: 1,
             status_text: String::new(),
         }
+    }
+
+    /// The live per-workspace settings.
+    fn settings(&self) -> TagSettings {
+        TagSettings {
+            master_count: self.master_count,
+            master_factor: self.master_factor,
+            layout_slots: self.layout_slots,
+            selected_layout: self.selected_layout,
+            showbar: self.showbar,
+        }
+    }
+
+    /// Start every workspace from the monitor's current settings. Call once
+    /// after the configured defaults have been applied.
+    pub fn init_per_tag(&mut self) {
+        self.pertag = [self.settings(); NUM_TAGS + 1];
+        self.current_tag = Self::tag_slot(self.selected_tags);
+    }
+
+    /// Which saved slot a tag selection belongs to: `0` for all tags, otherwise
+    /// the lowest selected tag (1-based), like upstream `pertag->curtag`.
+    pub fn tag_slot(mask: u32) -> usize {
+        let mask = mask & TAGMASK;
+        if mask == 0 || mask == TAGMASK {
+            0
+        } else {
+            mask.trailing_zeros() as usize + 1
+        }
+    }
+
+    /// Call after `selected_tags` changed. Saves the settings of the workspace
+    /// being left and loads those of the one being entered. Returns `true` when
+    /// the bar visibility differs, so the caller must re-place the bar.
+    pub fn switch_tag_settings(&mut self) -> bool {
+        let next = Self::tag_slot(self.selected_tags);
+        if next == self.current_tag {
+            return false;
+        }
+        self.pertag[self.current_tag] = self.settings();
+        let was_visible = self.showbar;
+        self.current_tag = next;
+        let saved = self.pertag[next];
+        self.master_count = saved.master_count;
+        self.master_factor = saved.master_factor;
+        self.layout_slots = saved.layout_slots;
+        self.selected_layout = saved.selected_layout;
+        self.showbar = saved.showbar;
+        was_visible != self.showbar
     }
 
     /// The layout currently in use on this monitor.
@@ -146,6 +220,55 @@ mod tests {
         m.detach(3);
         assert_eq!(m.stack, vec![1, 2]);
         assert_eq!(m.clients, vec![1, 2]);
+    }
+
+    #[test]
+    fn tag_slots_follow_the_lowest_selected_tag() {
+        assert_eq!(Monitor::tag_slot(0b1), 1);
+        assert_eq!(Monitor::tag_slot(0b100), 3);
+        assert_eq!(Monitor::tag_slot(0b110), 2);
+        assert_eq!(Monitor::tag_slot(TAGMASK), 0);
+    }
+
+    #[test]
+    fn every_workspace_keeps_its_own_settings() {
+        let mut m = Monitor::new(0, Rect::new(0, 0, 800, 600), 1);
+        m.init_per_tag();
+
+        // Tag 1: three masters, monocle.
+        m.master_count = 3;
+        m.set_layout_kind(LayoutKind::Monocle);
+
+        // Tag 2 starts from the defaults, untouched by tag 1.
+        m.selected_tags = 1 << 1;
+        m.switch_tag_settings();
+        assert_eq!(m.master_count, 1);
+        assert_eq!(m.layout(), LayoutKind::Tile);
+        m.master_factor = 0.7;
+        m.showbar = false;
+
+        // Back on tag 1 everything is as it was left, including the bar.
+        m.selected_tags = 1;
+        assert!(m.switch_tag_settings());
+        assert_eq!(m.master_count, 3);
+        assert_eq!(m.layout(), LayoutKind::Monocle);
+        assert!((m.master_factor - 0.5).abs() < 1e-6);
+        assert!(m.showbar);
+
+        m.selected_tags = 1 << 1;
+        assert!(m.switch_tag_settings());
+        assert!((m.master_factor - 0.7).abs() < 1e-6);
+        assert!(!m.showbar);
+    }
+
+    #[test]
+    fn adding_a_tag_to_the_view_keeps_the_same_settings() {
+        let mut m = Monitor::new(0, Rect::new(0, 0, 800, 600), 1);
+        m.init_per_tag();
+        m.master_count = 2;
+        m.selected_tags = 0b11;
+        assert!(!m.switch_tag_settings());
+        assert_eq!(m.master_count, 2);
     }
 
     #[test]

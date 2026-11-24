@@ -35,6 +35,8 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
   self-placed geometry, and re-raise after restart
 - Media keys (brightness/volume), native dynamic application menu (dmenu
   replacement), terminal, screenshot scripts, `sysmenu`, refresh, restart, quit
+- Per-workspace settings (dwm `pertag`): every tag remembers its own layout,
+  master count, master size and bar visibility
 - Config mirrors upstream `config.h`: rules, key/button tables, colours, fonts
 - Xft-style Nerd Font text rendered in pure Rust (`fontdb` + `fontdue`), with
   `TEXTW()`-equivalent hit testing and bar layout

@@ -201,6 +201,7 @@ impl Wm {
         monitor.master_count = config.master_count;
         monitor.master_factor = config.master_factor;
         monitor.showbar = config.show_bar;
+        monitor.init_per_tag();
         let mut wm = Self {
             conn,
             root,
@@ -1072,9 +1073,23 @@ impl Wm {
             mon.selected_tags = mask;
             mon.previous_tags = old;
         }
+        self.apply_tag_settings(idx);
         self.focus_visible();
         self.arrange(idx);
         self.draw_all_bars();
+    }
+
+    /// Load the layout, master count/size and bar visibility of the workspace
+    /// that just became active, so every workspace behaves individually.
+    fn apply_tag_settings(&mut self, idx: usize) {
+        if !self.monitors[idx].switch_tag_settings() {
+            return;
+        }
+        // This workspace shows or hides the bar differently from the last one.
+        let bar_height = self.bar.height;
+        self.monitors[idx].sync_geometry(bar_height, self.config.top_bar);
+        self.place_bar_windows().ok();
+        self.refresh_systray().ok();
     }
 
     /// Upstream `toggleview()`: mutate only the active slot; a zero result is
@@ -1091,6 +1106,7 @@ impl Wm {
             return;
         }
         mon.selected_tags = new;
+        self.apply_tag_settings(idx);
         self.focus_visible();
         self.arrange(idx);
         self.draw_all_bars();
@@ -2086,6 +2102,8 @@ impl Wm {
                 mon.selected_tags = old.selected_tags;
                 mon.previous_tags = old.previous_tags;
                 mon.selected_tagset = old.selected_tagset;
+                mon.pertag = old.pertag;
+                mon.current_tag = old.current_tag;
                 mon.status_text = old.status_text.clone();
                 mon.showbar = old.showbar;
             }
