@@ -1715,7 +1715,7 @@ impl Wm {
             .spawn()
         {
             Ok(child) => self.children.push(child),
-            Err(e) => tracing::warn!("spawn {}: {e}", argv[0]),
+            Err(e) => tracing::error!("failed to spawn {:?}: {e}", argv[0]),
         }
     }
 

@@ -172,6 +172,13 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                     b.mods == mods && (b.key == base || (alternate != 0 && b.key == alternate))
                 })
                 .map(|b| b.action);
+            tracing::debug!(
+                keycode = e.detail,
+                state = format_args!("{state:#x}"),
+                keysym = format_args!("{base:#x}"),
+                matched = action.is_some(),
+                "key press"
+            );
             if let Some(action) = action {
                 wm.execute(action);
             }
