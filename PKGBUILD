@@ -11,7 +11,6 @@ depends=('glibc' 'gcc-libs')
 makedepends=('cargo' 'rust' 'git')
 optdepends=(
   'dwmstatus: status panel that shares the bar with this WM'
-  'dmenu: application launcher bound to Mod+P'
   'st: default terminal bound to Mod+Return'
 )
 provides=("$_pkgname")

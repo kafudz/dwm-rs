@@ -70,8 +70,8 @@ The WM and `dwmstatus` share three X11 contracts:
 
 ### Application menu
 
-`Alt+P` opens the built-in application menu instead of `dmenu_apps`, and
-`Alt+O` opens the PATH-command menu instead of `dmenu_run`. The menu is a
+`Alt+P` opens the built-in application menu and `Alt+O` the PATH-command menu.
+Neither needs `dmenu` to be installed. The menu is a
 short-lived child of the WM, so the WM keeps servicing X events while the menu
 owns the keyboard.
 

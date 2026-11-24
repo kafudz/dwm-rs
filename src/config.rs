@@ -115,7 +115,7 @@ const BASE_KEYS: &[KeyBinding] = &[
         action: Action::Spawn(VOL_MUTE),
     },
     // Programs and window commands, in upstream `config.h` order. The two
-    // dmenu keys now open the built-in Rust menu without changing shortcuts.
+    // Mod+P and Mod+O open the built-in Rust menu; no dmenu binary is needed.
     KeyBinding {
         mods: MODKEY,
         key: XK_P,
