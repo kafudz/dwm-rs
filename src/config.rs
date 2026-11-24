@@ -3,9 +3,9 @@
 use crate::keys::{
     Action, ButtonBinding, Click, KeyBinding, CONTROL, MODKEY, SHIFT, XF86_AUDIO_LOWER_VOLUME,
     XF86_AUDIO_MUTE, XF86_AUDIO_RAISE_VOLUME, XF86_MON_BRIGHTNESS_DOWN, XF86_MON_BRIGHTNESS_UP,
-    XK_0, XK_1, XK_2, XK_3, XK_4, XK_5, XK_6, XK_7, XK_8, XK_9, XK_B, XK_C, XK_COMMA, XK_D, XK_F,
-    XK_H, XK_I, XK_J, XK_K, XK_L, XK_M, XK_P, XK_PERIOD, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T,
-    XK_TAB,
+    XK_0, XK_1, XK_2, XK_3, XK_4, XK_5, XK_6, XK_7, XK_8, XK_9, XK_B, XK_COMMA, XK_D, XK_F, XK_H,
+    XK_I, XK_J, XK_K, XK_L, XK_M, XK_O, XK_P, XK_PERIOD, XK_PRINT, XK_Q, XK_R, XK_RETURN, XK_SPACE,
+    XK_T, XK_TAB, XK_V, XK_Z,
 };
 use crate::layout::LayoutKind;
 use crate::rules::Rule;
@@ -28,6 +28,59 @@ const BRIGHTER: &[&str] = &["brightnessctl", "set", "10%+"];
 const DIMMER: &[&str] = &["brightnessctl", "set", "10%-"];
 const TERM: &[&str] = &["st"];
 
+// Upstream `config.h` commands, kept byte-for-byte so key bindings behave the
+// same as the C fork. `dmenumon` is written by `spawn()` for `DMENU`; the
+// current config does not pass it to dmenu, but the command shape is preserved.
+pub const DMENU: &[&str] = &[
+    "dmenu_run",
+    "-C",
+    "-i",
+    "-L",
+    "-R",
+    "-l",
+    "10",
+    "-pp",
+    "30",
+    "-ip",
+    "30",
+    "-z",
+    "400",
+    "-y",
+    "30",
+    "-x",
+    "760",
+    "-bw",
+    "1",
+    "-nb",
+    "#101113",
+];
+pub const DMENU_DESKTOP: &[&str] = &[
+    "dmenu_apps",
+    "-C",
+    "-i",
+    "-L",
+    "-R",
+    "-l",
+    "10",
+    "-pp",
+    "30",
+    "-ip",
+    "30",
+    "-z",
+    "400",
+    "-y",
+    "30",
+    "-x",
+    "760",
+    "-bw",
+    "1",
+    "-nb",
+    "#101113",
+];
+const SYSMENU: &[&str] = &["sysmenu"];
+const SCREENSHOT: &[&str] = &["/bin/sh", "-c", "$HOME/bin/screenshot.sh"];
+const SCREENSHOT_SEL: &[&str] = &["/bin/sh", "-c", "$HOME/bin/screenshotsel.sh"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Colors {
     pub norm_fg: u32,
@@ -47,7 +100,7 @@ pub struct Config {
     pub bar_height: u32,
     /// Gap between the status area and the tag/layout area.
     pub status_gap: u32,
-    /// X core font name. Upstream uses Xft; see README for the deliberate gap.
+    /// Fontconfig pattern, parsed like upstream's Xft font string.
     pub font: &'static str,
     pub colors: Colors,
     pub tags: [&'static str; NUM_TAGS],
@@ -107,7 +160,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     top_bar: true,
     bar_height: 29,
     status_gap: 12,
-    font: "fixed",
+    font: "JetBrainsMono Nerd Font:size=12",
     colors: Colors {
         norm_fg: GRAY3,
         norm_bg: GRAY1,
@@ -184,14 +237,34 @@ pub const DEFAULT_CONFIG: Config = Config {
             key: XF86_AUDIO_MUTE,
             action: Action::Spawn(VOL_MUTE),
         },
-        // Programs and window commands.
+        // Programs and window commands, in upstream `config.h` order.
         KeyBinding {
             mods: MODKEY,
             key: XK_P,
-            action: Action::SpawnDmenu,
+            action: Action::Spawn(DMENU_DESKTOP),
         },
         KeyBinding {
-            mods: MODKEY | SHIFT,
+            mods: MODKEY,
+            key: XK_V,
+            action: Action::Spawn(SYSMENU),
+        },
+        KeyBinding {
+            mods: 0,
+            key: XK_PRINT,
+            action: Action::Spawn(SCREENSHOT),
+        },
+        KeyBinding {
+            mods: SHIFT,
+            key: XK_PRINT,
+            action: Action::Spawn(SCREENSHOT_SEL),
+        },
+        KeyBinding {
+            mods: MODKEY,
+            key: XK_O,
+            action: Action::Spawn(DMENU),
+        },
+        KeyBinding {
+            mods: MODKEY,
             key: XK_RETURN,
             action: Action::Spawn(TERM),
         },
@@ -232,7 +305,7 @@ pub const DEFAULT_CONFIG: Config = Config {
         },
         KeyBinding {
             mods: MODKEY,
-            key: XK_RETURN,
+            key: XK_Z,
             action: Action::Zoom,
         },
         KeyBinding {
@@ -241,8 +314,8 @@ pub const DEFAULT_CONFIG: Config = Config {
             action: Action::ViewTag(0),
         },
         KeyBinding {
-            mods: MODKEY | SHIFT,
-            key: XK_C,
+            mods: MODKEY,
+            key: XK_Q,
             action: Action::KillClient,
         },
         KeyBinding {
@@ -273,12 +346,12 @@ pub const DEFAULT_CONFIG: Config = Config {
         KeyBinding {
             mods: MODKEY,
             key: XK_0,
-            action: Action::ViewTag(0),
+            action: Action::ViewTag(!0),
         },
         KeyBinding {
             mods: MODKEY | SHIFT,
             key: XK_0,
-            action: Action::Tag(0),
+            action: Action::Tag(!0),
         },
         KeyBinding {
             mods: MODKEY,

@@ -10,10 +10,12 @@ repository = "https://codeberg.org/kafudz/dwm"
 
 [dependencies]
 anyhow = "1"
+fontdb = "0.24"
+fontdue = "0.9"
 slab = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-x11rb = { version = "0.13", features = ["randr", "resource_manager"] }
+x11rb = { version = "0.13", features = ["image", "randr", "resource_manager"] }
 
 [features]
 default = [
@@ -29,7 +31,7 @@ default = [
 systray = []
 # Alias used by the upstream patch name.
 xembed = ["systray"]
-# Bar text rendering (X core font).
+# Bar text rendering (Xft-equivalent TrueType/Nerd Font rendering).
 text = []
 # RandR monitor discovery and per-monitor state.
 multi-monitor = []

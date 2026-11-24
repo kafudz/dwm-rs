@@ -1,16 +1,18 @@
 //! Window-manager lifecycle and commands.
 
+use std::collections::VecDeque;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use slab::Slab;
 use x11rb::connection::Connection;
-use x11rb::protocol::randr::ConnectionExt as RandrConnectionExt;
+use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, NotifyMask as RandrNotifyMask};
 use x11rb::protocol::xproto::{
-    ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, EventMask, GrabMode, InputFocus,
-    MapState, ModMask, StackMode, Window,
+    ChangeWindowAttributesAux, ConfigureNotifyEvent, ConfigureWindowAux, ConnectionExt, EventMask,
+    GrabMode, InputFocus, MapState, ModMask, StackMode, Window,
 };
+use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
@@ -24,7 +26,7 @@ use crate::monitor::Monitor;
 use crate::rules;
 use crate::status_panel::{self, PanelWindow};
 use crate::systray::Systray;
-use crate::util::{normalise_tags, Rect};
+use crate::util::{Rect, TAGMASK};
 
 pub struct Wm {
     pub conn: RustConnection,
@@ -43,6 +45,10 @@ pub struct Wm {
     pub running: bool,
     /// Child processes spawned by key bindings; reaped by the event loop.
     children: Vec<Child>,
+    /// Events that arrived while a pointer grab was active. The nested grab
+    /// loop consumes motion/release events and defers everything else so the
+    /// main dispatch loop still sees it.
+    deferred_events: VecDeque<Event>,
 }
 
 impl Wm {
@@ -61,8 +67,16 @@ impl Wm {
         // another WM already owns it.
         conn.change_window_attributes(
             root,
-            &ChangeWindowAttributesAux::new()
-                .event_mask(EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY),
+            &ChangeWindowAttributesAux::new().event_mask(
+                EventMask::SUBSTRUCTURE_REDIRECT
+                    | EventMask::SUBSTRUCTURE_NOTIFY
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::POINTER_MOTION
+                    | EventMask::ENTER_WINDOW
+                    | EventMask::LEAVE_WINDOW
+                    | EventMask::STRUCTURE_NOTIFY
+                    | EventMask::PROPERTY_CHANGE,
+            ),
         )?
         .check()
         .map_err(|_| anyhow!("another window manager is already running"))?;
@@ -85,34 +99,47 @@ impl Wm {
                 .event_mask(EventMask::STRUCTURE_NOTIFY),
         )?;
 
+        // Same order and membership as upstream's `netatom[NetLast]` array.
         let supported = [
             atoms.net_supported,
-            atoms.net_client_list,
-            atoms.net_client_list_stacking,
-            atoms.net_active_window,
-            atoms.net_current_desktop,
-            atoms.net_number_of_desktops,
-            atoms.net_desktop_names,
-            atoms.net_workarea,
             atoms.net_wm_name,
             atoms.net_wm_state,
-            atoms.net_wm_state_fullscreen,
-            atoms.net_wm_state_hidden,
-            atoms.net_wm_state_demands_attention,
-            atoms.net_wm_window_type,
-            atoms.net_wm_desktop,
             atoms.net_supporting_wm_check,
+            atoms.net_system_tray_s0,
+            atoms.net_system_tray_opcode,
+            atoms.net_system_tray_orientation,
+            atoms.net_wm_state_fullscreen,
+            atoms.net_active_window,
+            atoms.net_wm_window_type,
+            atoms.net_wm_window_type_dialog,
+            atoms.net_client_list,
         ];
-        atoms.set_u32(&conn, root, atoms.net_supported, &supported)?;
-        atoms.set_u32(&conn, root, atoms.net_number_of_desktops, &[1])?;
+        atoms.set_atom(&conn, root, atoms.net_supported, &supported)?;
+        atoms.set_u32(
+            &conn,
+            root,
+            atoms.net_number_of_desktops,
+            &[config.tags.len() as u32],
+        )?;
         atoms.set_u32(&conn, root, atoms.net_current_desktop, &[0])?;
-        atoms.set_utf8(&conn, root, atoms.net_desktop_names, config.tags[0])?;
-        for win in [root, wm_check] {
-            atoms.set_u32(&conn, win, atoms.net_supporting_wm_check, &[wm_check])?;
+        let mut names = Vec::new();
+        for tag in config.tags {
+            names.extend_from_slice(tag.as_bytes());
+            names.push(0);
         }
-        atoms.set_utf8(&conn, wm_check, atoms.net_wm_name, "dwm-rs")?;
+        atoms.set_text(
+            &conn,
+            root,
+            atoms.net_desktop_names,
+            atoms.utf8_string,
+            &names,
+        )?;
+        for win in [root, wm_check] {
+            atoms.set_window(&conn, win, atoms.net_supporting_wm_check, &[wm_check])?;
+        }
+        atoms.set_utf8(&conn, wm_check, atoms.net_wm_name, "dwm")?;
 
-        let bar = Bar::create(&conn, config)?;
+        let bar = Bar::create(&conn, screen_num, config)?;
         let keymap = conn
             .get_keyboard_mapping(
                 conn.setup().min_keycode,
@@ -146,10 +173,17 @@ impl Wm {
             wm_check,
             running: true,
             children: Vec::new(),
+            deferred_events: VecDeque::new(),
         };
 
         wm.create_bar_windows()?;
         wm.grab_keys()?;
+        if cfg!(feature = "multi-monitor") && wm.conn.query_extension(b"RANDR")?.reply()?.present {
+            let _ = wm.conn.randr_select_input(
+                root,
+                RandrNotifyMask::SCREEN_CHANGE | RandrNotifyMask::CRTC_CHANGE,
+            );
+        }
         wm.update_geometry()?;
         wm.systray = if cfg!(feature = "systray") {
             Systray::start(&wm.conn, &wm.atoms, wm.root, config)?
@@ -172,19 +206,25 @@ impl Wm {
         let bar_height = self.bar.height;
         for mon in &mut self.monitors {
             mon.showbar = showbar;
-            let y = if self.config.top_bar {
-                mon.geometry.y
-            } else {
-                mon.geometry.y + mon.geometry.h as i32 - bar_height as i32
-            };
-            mon.bar_y = y;
+            mon.sync_geometry(bar_height, self.config.top_bar);
+        }
+        self.place_bar_windows()
+    }
+
+    /// Create/configure and map/unmap bar windows from each monitor's current
+    /// `showbar` state. Geometry is derived from `full_geometry`, so repeated
+    /// calls are idempotent.
+    fn place_bar_windows(&mut self) -> Result<()> {
+        let bar_height = self.bar.height;
+        for mon in &mut self.monitors {
+            let (x, y, width) = (mon.full_geometry.x, mon.bar_y, mon.bar_width);
             if !mon.bar_created {
                 self.bar.create_window(
                     &self.conn,
                     mon.bar_window,
                     self.root,
-                    mon.geometry.w,
-                    mon.geometry.x,
+                    width,
+                    x,
                     y,
                     self.config.colors.norm_bg,
                 )?;
@@ -193,19 +233,17 @@ impl Wm {
                 self.conn.configure_window(
                     mon.bar_window,
                     &ConfigureWindowAux::new()
-                        .x(mon.geometry.x)
+                        .x(x)
                         .y(y)
-                        .width(mon.geometry.w)
+                        .width(width)
                         .height(bar_height),
                 )?;
             }
-            if showbar {
+            if mon.showbar {
                 self.conn.map_window(mon.bar_window)?;
+            } else {
+                self.conn.unmap_window(mon.bar_window)?;
             }
-            if self.config.top_bar {
-                mon.geometry.y += bar_height as i32;
-            }
-            mon.geometry.h = mon.geometry.h.saturating_sub(bar_height);
         }
         Ok(())
     }
@@ -280,7 +318,10 @@ impl Wm {
 
     pub fn run(&mut self) -> Result<()> {
         while self.running {
-            let evt = self.conn.wait_for_event()?;
+            let evt = match self.deferred_events.pop_front() {
+                Some(evt) => evt,
+                None => self.conn.wait_for_event()?,
+            };
             event::dispatch(self, evt);
             self.reap_children();
             let _ = self.conn.flush();
@@ -309,13 +350,18 @@ impl Wm {
             }
         }
         self.atoms
-            .set_u32(&self.conn, self.root, self.atoms.net_client_list, &windows)?;
-        self.atoms.set_u32(
+            .set_window(&self.conn, self.root, self.atoms.net_client_list, &windows)?;
+        self.atoms.set_window(
             &self.conn,
             self.root,
             self.atoms.net_client_list_stacking,
             &stacking,
         )?;
+        for &window in &windows {
+            self.atoms
+                .set_u32(&self.conn, window, self.atoms.net_wm_desktop, &[0])
+                .ok();
+        }
         Ok(())
     }
 
@@ -325,7 +371,7 @@ impl Wm {
             .and_then(|k| self.clients.get(k))
             .map(|c| c.window)
             .unwrap_or(0);
-        self.atoms.set_u32(
+        self.atoms.set_window(
             &self.conn,
             self.root,
             self.atoms.net_active_window,
@@ -360,11 +406,29 @@ impl Wm {
     }
 
     pub fn focused_client(&self) -> Option<usize> {
-        self.monitors
-            .get(self.focused_monitor)?
-            .stack
-            .first()
-            .copied()
+        let mon = self.monitors.get(self.focused_monitor)?;
+        mon.stack.first().copied().filter(|&k| {
+            self.clients
+                .get(k)
+                .is_some_and(|c| c.is_visible_on(mon.selected_tags))
+        })
+    }
+
+    /// Upstream's `attachaside()`: insert a client next to the first tiled
+    /// client sharing one of its tags, or at the head when there is none.
+    pub(crate) fn attach_client(&mut self, key: usize, mon_idx: usize, tags: u32) {
+        let clients = &self.clients;
+        let Some(mon) = self.monitors.get_mut(mon_idx) else {
+            return;
+        };
+        mon.detach(key);
+        let pos = mon.clients.iter().position(|&k| {
+            clients
+                .get(k)
+                .is_some_and(|c| !c.is_floating && c.tags & tags != 0)
+        });
+        mon.clients.insert(pos.map_or(0, |p| p + 1), key);
+        mon.stack.insert(0, key);
     }
 
     pub fn manage(&mut self, window: Window) -> Result<usize> {
@@ -405,16 +469,21 @@ impl Wm {
             let parent = &self.clients[parent];
             (parent.monitor, parent.tags)
         } else {
-            (
-                result.monitor.unwrap_or(self.focused_monitor),
-                normalise_tags(result.tags),
-            )
+            let mon_idx = result.monitor.unwrap_or(self.focused_monitor);
+            let tags = result.tags & TAGMASK;
+            let tags = if tags == 0 {
+                self.monitors.get(mon_idx).map_or(1, |m| m.selected_tags)
+            } else {
+                tags
+            };
+            (mon_idx, tags)
         };
 
-        let is_dock = self
+        let window_types = self
             .atoms
-            .get_u32(&self.conn, window, self.atoms.net_wm_window_type)
-            .contains(&self.atoms.net_wm_window_type_dock);
+            .get_u32(&self.conn, window, self.atoms.net_wm_window_type);
+        let is_dock = window_types.contains(&self.atoms.net_wm_window_type_dock);
+        let is_dialog = window_types.contains(&self.atoms.net_wm_window_type_dialog);
 
         if mon_idx < self.monitors.len() {
             let mon = &self.monitors[mon_idx];
@@ -431,25 +500,17 @@ impl Wm {
             .clients
             .insert(Client::new(window, mon_idx, tags, rect));
         let client = &mut self.clients[key];
-        client.is_floating = result.floating || trans.is_some() || is_dock;
+        client.is_floating = result.floating || trans.is_some() || is_dock || is_dialog;
         client.is_status_panel = false;
         client.is_status_popup = is_status_popup;
         client.never_focus = is_dock;
         client.hints = read_size_hints(&self.atoms, &self.conn, window);
-        client.is_fixed =
-            client.hints.min_w == client.hints.max_w && client.hints.min_h == client.hints.max_h;
+        client.is_fixed = client.hints.is_fixed();
         client.title = self
             .atoms
             .get_text(&self.conn, window, self.atoms.net_wm_name);
         if client.title.is_empty() {
             client.title = self.atoms.get_text(&self.conn, window, self.atoms.wm_name);
-        }
-        client.is_fullscreen = self
-            .atoms
-            .get_u32(&self.conn, window, self.atoms.net_wm_state)
-            .contains(&self.atoms.net_wm_state_fullscreen);
-        if client.is_fullscreen {
-            client.restore_geom = Some(rect);
         }
         let is_fixed = client.is_fixed;
         client.is_floating |= is_fixed;
@@ -463,6 +524,7 @@ impl Wm {
                     | EventMask::STRUCTURE_NOTIFY,
             ),
         )?;
+        self.clients[key].border_width = self.config.border_px;
         self.conn.configure_window(
             window,
             &ConfigureWindowAux::new().border_width(self.config.border_px as u32),
@@ -473,10 +535,35 @@ impl Wm {
         )?;
         self.grab_buttons(key, false)?;
         if mon_idx < self.monitors.len() {
-            self.monitors[mon_idx].attach(key);
+            self.attach_client(key, mon_idx, tags);
+        }
+        self.update_window_type(key);
+        self.update_wm_hints(key);
+        if mon_idx < self.monitors.len() {
+            let area = self.monitors[mon_idx].geometry;
+            let client = &mut self.clients[key];
+            if client.is_floating && !client.is_fullscreen && !is_status_popup {
+                client.geom.x = (area.x + (area.w as i32 - client.geom.w as i32) / 2).max(area.x);
+                client.geom.y = (area.y + (area.h as i32 - client.geom.h as i32) / 2).max(area.y);
+                self.conn
+                    .configure_window(
+                        window,
+                        &ConfigureWindowAux::new().x(client.geom.x).y(client.geom.y),
+                    )
+                    .ok();
+            }
         }
         self.conn.map_window(window)?;
         self.clients[key].is_mapped = true;
+        self.atoms
+            .set_u32_as(
+                &self.conn,
+                window,
+                self.atoms.wm_state,
+                self.atoms.wm_state,
+                &[1, 0],
+            )
+            .ok();
         self.arrange(mon_idx);
         self.focus(key);
         self.update_client_list()?;
@@ -501,6 +588,91 @@ impl Wm {
         let _ = self.update_focus();
     }
 
+    /// Replace a client's `_NET_WM_STATE` with the given ATOM list, using the
+    /// correct property type. Upstream keeps this list to one state at a time
+    /// (`_NET_WM_STATE_FULLSCREEN` or `_NET_WM_STATE_DEMANDS_ATTENTION`).
+    fn write_net_wm_state(&self, window: Window, states: &[u32]) {
+        if states.is_empty() {
+            self.atoms
+                .delete(&self.conn, window, self.atoms.net_wm_state)
+                .ok();
+        } else {
+            self.atoms
+                .set_atom(&self.conn, window, self.atoms.net_wm_state, states)
+                .ok();
+        }
+    }
+
+    /// Port of upstream `updatewindowtype()`: fullscreen and dialog hints are
+    /// applied when a client is managed or changes `_NET_WM_WINDOW_TYPE`.
+    pub(crate) fn update_window_type(&mut self, key: usize) {
+        let Some(client) = self.clients.get(key) else {
+            return;
+        };
+        let (window, fullscreen) = (client.window, client.is_fullscreen);
+        let is_fullscreen_hint = self
+            .atoms
+            .get_u32(&self.conn, window, self.atoms.net_wm_state)
+            .contains(&self.atoms.net_wm_state_fullscreen);
+        if is_fullscreen_hint && !fullscreen {
+            self.set_fullscreen(key, true);
+        }
+        let is_dialog = self
+            .atoms
+            .get_u32(&self.conn, window, self.atoms.net_wm_window_type)
+            .contains(&self.atoms.net_wm_window_type_dialog);
+        if is_dialog {
+            if let Some(client) = self.clients.get_mut(key) {
+                client.is_floating = true;
+            }
+        }
+    }
+
+    /// Port of upstream `updatewmhints()`: urgency and keyboard-input hints.
+    pub(crate) fn update_wm_hints(&mut self, key: usize) {
+        let Some(client) = self.clients.get(key) else {
+            return;
+        };
+        let window = client.window;
+        let is_focused = self.focused_client() == Some(key);
+        let mut values = self.atoms.get_u32(&self.conn, window, self.atoms.wm_hints);
+        if values.is_empty() {
+            return;
+        }
+        const INPUT_HINT: u32 = 1 << 0;
+        const URGENCY_HINT: u32 = 1 << 8;
+        let flags = values[0];
+        let urgent = flags & URGENCY_HINT != 0;
+        let mut clear_focused_urgency = false;
+        if is_focused && urgent {
+            // Upstream clears the hint in the property but leaves the
+            // in-memory urgency bit alone for the selected client.
+            values[0] &= !URGENCY_HINT;
+            clear_focused_urgency = true;
+        }
+        let never_focus = flags & INPUT_HINT != 0 && values.get(1).copied().unwrap_or(0) == 0;
+        if let Some(client) = self.clients.get_mut(key) {
+            client.never_focus = never_focus;
+            if !is_focused {
+                client.is_urgent = urgent;
+            }
+        }
+        if clear_focused_urgency {
+            self.atoms
+                .set_u32_as(
+                    &self.conn,
+                    window,
+                    self.atoms.wm_hints,
+                    self.atoms.wm_hints,
+                    &values,
+                )
+                .ok();
+        }
+    }
+
+    /// Port of upstream `seturgent()`: urgency lives in `WM_HINTS`, not in
+    /// `_NET_WM_STATE`. The latter is reserved for the fullscreen property this
+    /// fork replaces wholesale.
     pub fn set_urgent(&mut self, key: usize, urgent: bool) {
         let Some(client) = self.clients.get_mut(key) else {
             return;
@@ -509,46 +681,68 @@ impl Wm {
             return;
         }
         client.is_urgent = urgent;
-        let (window, mon, fullscreen) = (client.window, client.monitor, client.is_fullscreen);
-        let mut states = Vec::new();
-        if fullscreen {
-            states.push(self.atoms.net_wm_state_fullscreen);
+        let (window, mon) = (client.window, client.monitor);
+        const URGENCY_HINT: u32 = 1 << 8;
+        let mut values = self.atoms.get_u32(&self.conn, window, self.atoms.wm_hints);
+        if values.is_empty() {
+            values.resize(9, 0);
         }
         if urgent {
-            states.push(self.atoms.net_wm_state_demands_attention);
-        }
-        if states.is_empty() {
-            self.atoms
-                .delete(&self.conn, window, self.atoms.net_wm_state)
-                .ok();
+            values[0] |= URGENCY_HINT;
         } else {
-            self.atoms
-                .set_u32(&self.conn, window, self.atoms.net_wm_state, &states)
-                .ok();
+            values[0] &= !URGENCY_HINT;
         }
+        self.atoms
+            .set_u32_as(
+                &self.conn,
+                window,
+                self.atoms.wm_hints,
+                self.atoms.wm_hints,
+                &values,
+            )
+            .ok();
         self.draw_bar(mon);
     }
 
     // --------------------------------------------------------------- focus
 
+    /// Port of upstream `focus()`. A hidden client falls back to the first
+    /// visible one on its monitor; `never_focus` clients are still selected,
+    /// raised and recorded in `_NET_ACTIVE_WINDOW`, but never take X input.
     pub fn focus(&mut self, key: usize) {
-        if self.clients.get(key).is_none_or(|c| c.never_focus) {
+        let mut key = key;
+        let Some(mon_idx) = self.clients.get(key).map(|c| c.monitor) else {
             return;
-        }
-        let (window, mon_idx) = match self.clients.get(key) {
-            Some(c) => (c.window, c.monitor),
-            None => return,
         };
+        let selected = self.monitors.get(mon_idx).map_or(0, |m| m.selected_tags);
+        if !self
+            .clients
+            .get(key)
+            .is_some_and(|c| c.is_visible_on(selected))
+        {
+            let Some(visible) = self.monitors.get(mon_idx).and_then(|m| {
+                m.stack.iter().copied().find(|&k| {
+                    self.clients
+                        .get(k)
+                        .is_some_and(|c| c.is_visible_on(selected))
+                })
+            }) else {
+                return;
+            };
+            key = visible;
+        }
+
         // Capture the previously focused client *before* changing the stack:
         // raising `key` makes it the new head of the focus stack.
         let previous = self
             .focused_client()
             .filter(|&k| k != key)
             .and_then(|k| self.clients.get(k).map(|c| c.window));
-        if mon_idx < self.monitors.len() {
-            self.focused_monitor = mon_idx;
-            self.monitors[mon_idx].raise(key);
-        }
+        let (window, never_focus, was_urgent) = match self.clients.get(key) {
+            Some(c) => (c.window, c.never_focus, c.is_urgent),
+            None => return,
+        };
+
         if let Some(old_win) = previous {
             self.conn
                 .change_window_attributes(
@@ -557,14 +751,15 @@ impl Wm {
                 )
                 .ok();
         }
-        if let Some(client) = self.clients.get_mut(key) {
-            if client.is_urgent {
-                client.is_urgent = false;
-            }
+        self.focused_monitor = mon_idx;
+        if let Some(mon) = self.monitors.get_mut(mon_idx) {
+            mon.raise(key);
         }
-        self.conn
-            .set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)
-            .ok();
+        if !never_focus {
+            self.conn
+                .set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)
+                .ok();
+        }
         self.conn
             .change_window_attributes(
                 window,
@@ -578,34 +773,74 @@ impl Wm {
             )
             .ok();
         self.grab_buttons(key, true).ok();
+        // Upstream's `setfocus()` always sends WM_TAKE_FOCUS, even to clients
+        // that declined keyboard input.
+        let event = crate::systray::client_message_bytes(
+            window,
+            self.atoms.wm_protocols,
+            [self.atoms.wm_take_focus, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
+        self.conn
+            .send_event(false, window, EventMask::NO_EVENT, event)
+            .ok();
+        if was_urgent {
+            self.set_urgent(key, false);
+        }
         let _ = self.update_focus();
         let _ = self.update_client_list();
-        self.draw_bar(mon_idx);
+        self.draw_all_bars();
     }
 
+    /// Upstream `focusstack()`: walk `m->clients` (tiling order), not the
+    /// focus stack, and skip hidden clients.
     pub fn focus_stack(&mut self, dir: i32) {
         let idx = self.focused_monitor;
         let selected = self.monitors[idx].selected_tags;
-        let stack = self.monitors[idx].stack.clone();
-        if stack.is_empty() {
+        if self
+            .focused_client()
+            .is_some_and(|k| self.clients.get(k).is_some_and(|c| c.is_fullscreen))
+            && self.config.lock_fullscreen
+        {
             return;
         }
-        let current = self.focused_client();
-        let pos = current
-            .and_then(|k| stack.iter().position(|&s| s == k))
+        let order = self.monitors[idx].clients.clone();
+        if order.is_empty() {
+            return;
+        }
+        let pos = self
+            .focused_client()
+            .and_then(|k| order.iter().position(|&s| s == k))
             .unwrap_or(0);
-        let n = stack.len() as i32;
-        for step in 1..=n {
-            let i = (pos as i32 + dir * step).rem_euclid(n) as usize;
-            let key = stack[i];
-            if self
-                .clients
-                .get(key)
-                .is_some_and(|c| c.is_visible_on(selected) && !c.is_status_panel)
-            {
-                self.focus(key);
-                return;
+        let visible = |k: usize| {
+            self.clients
+                .get(k)
+                .is_some_and(|c| c.is_visible_on(selected))
+        };
+
+        let mut target = None;
+        if dir > 0 {
+            target = order.iter().skip(pos + 1).copied().find(|&k| visible(k));
+            if target.is_none() {
+                target = order.iter().copied().find(|&k| visible(k));
             }
+        } else {
+            // Last visible client before the selection; if none, the last
+            // visible client at or after it (upstream wraps this way).
+            for &k in order.iter().take(pos) {
+                if visible(k) {
+                    target = Some(k);
+                }
+            }
+            if target.is_none() {
+                for &k in order.iter().skip(pos) {
+                    if visible(k) {
+                        target = Some(k);
+                    }
+                }
+            }
+        }
+        if let Some(k) = target {
+            self.focus(k);
         }
     }
 
@@ -616,16 +851,18 @@ impl Wm {
             self.clients
                 .get(k)
                 .is_some_and(|c| c.is_visible_on(selected))
-                && !self.clients.get(k).is_some_and(|c| c.never_focus)
         });
         if let Some(k) = next {
             self.focus(k);
         } else {
+            // Upstream `focus(NULL)` deletes the active-window property.
             self.conn
                 .set_input_focus(InputFocus::POINTER_ROOT, self.root, x11rb::CURRENT_TIME)
                 .ok();
-            let _ = self.update_focus();
-            self.draw_bar(idx);
+            self.atoms
+                .delete(&self.conn, self.root, self.atoms.net_active_window)
+                .ok();
+            self.draw_all_bars();
         }
     }
 
@@ -651,8 +888,11 @@ impl Wm {
         let old = self.clients[key].monitor;
         let new = (old as i32 + dir).rem_euclid(n) as usize;
         self.monitors[old].detach(key);
-        self.monitors[new].attach(key);
         self.clients[key].monitor = new;
+        // Upstream `sendmon()` adopts the destination monitor's active tags.
+        self.clients[key].tags = self.monitors[new].selected_tags;
+        let tags = self.clients[key].tags;
+        self.attach_client(key, new, tags);
         self.focused_monitor = new;
         self.arrange(old);
         self.arrange(new);
@@ -661,25 +901,41 @@ impl Wm {
 
     // ---------------------------------------------------------------- tags
 
+    /// Upstream `view()`: switch the active tag slot, writing a new tag set
+    /// only when the requested mask is non-zero.
     pub fn view(&mut self, mask: u32) {
         let idx = self.focused_monitor;
+        let mask = mask & TAGMASK;
+        let old = self.monitors[idx].selected_tags;
+        if mask == old {
+            return;
+        }
         let mon = &mut self.monitors[idx];
-        if mask == 0 {
-            std::mem::swap(&mut mon.selected_tags, &mut mon.previous_tags);
-        } else {
-            mon.previous_tags = mon.selected_tags;
-            mon.selected_tags = normalise_tags(mask);
+        mon.selected_tagset ^= 1;
+        std::mem::swap(&mut mon.selected_tags, &mut mon.previous_tags);
+        if mask != 0 {
+            mon.selected_tags = mask;
+            mon.previous_tags = old;
         }
         self.focus_visible();
         self.arrange(idx);
         self.draw_all_bars();
     }
 
+    /// Upstream `toggleview()`: mutate only the active slot; a zero result is
+    /// ignored so the user can never land on an empty tag set.
     pub fn toggle_view(&mut self, mask: u32) {
         let idx = self.focused_monitor;
+        let mask = mask & TAGMASK;
+        if mask == 0 {
+            return;
+        }
         let mon = &mut self.monitors[idx];
-        mon.previous_tags = mon.selected_tags;
-        mon.selected_tags ^= normalise_tags(mask);
+        let new = mon.selected_tags ^ mask;
+        if new == 0 {
+            return;
+        }
+        mon.selected_tags = new;
         self.focus_visible();
         self.arrange(idx);
         self.draw_all_bars();
@@ -689,7 +945,7 @@ impl Wm {
         let Some(key) = self.focused_client() else {
             return;
         };
-        self.clients[key].tags = normalise_tags(mask);
+        self.clients[key].tags = mask & TAGMASK;
         let mon = self.clients[key].monitor;
         self.focus_visible();
         self.arrange(mon);
@@ -699,7 +955,7 @@ impl Wm {
         let Some(key) = self.focused_client() else {
             return;
         };
-        self.clients[key].tags ^= normalise_tags(mask);
+        self.clients[key].tags ^= mask & TAGMASK;
         let mon = self.clients[key].monitor;
         self.arrange(mon);
     }
@@ -711,27 +967,20 @@ impl Wm {
             return;
         };
         let idx = self.focused_monitor;
-        self.monitors[idx].layout = kind;
+        self.monitors[idx].set_layout_kind(kind);
         self.arrange(idx);
     }
 
     pub fn next_layout(&mut self) {
         let idx = self.focused_monitor;
-        let current = self.monitors[idx].layout;
-        let pos = self
-            .config
-            .layouts
-            .iter()
-            .position(|&l| l == current)
-            .unwrap_or(0);
-        let next = (pos + 1) % self.config.layouts.len().max(1);
-        self.set_layout(next);
+        self.monitors[idx].toggle_layout_slot();
+        self.arrange(idx);
     }
 
     pub fn inc_nmaster(&mut self, delta: i32) {
         let idx = self.focused_monitor;
         let count = self.monitors[idx].master_count as i32 + delta;
-        self.monitors[idx].master_count = count.clamp(1, 100) as usize;
+        self.monitors[idx].master_count = count.clamp(0, 100) as usize;
         self.arrange(idx);
     }
 
@@ -747,17 +996,29 @@ impl Wm {
             return;
         };
         let idx = self.focused_monitor;
-        let first = self.monitors[idx].stack.iter().copied().find(|&k| {
-            k != key
-                && self.clients.get(k).is_some_and(|c| {
-                    !c.is_floating && c.is_visible_on(self.monitors[idx].selected_tags)
-                })
-        });
-        let Some(other) = first else { return };
+        let selected = self.monitors[idx].selected_tags;
+        let layout = self.monitors[idx].layout();
+        if self.clients[key].is_floating || layout == LayoutKind::Floating {
+            return;
+        }
+        let tiled: Vec<usize> = self.monitors[idx]
+            .clients
+            .iter()
+            .copied()
+            .filter(|&k| {
+                self.clients
+                    .get(k)
+                    .is_some_and(|c| !c.is_floating && c.is_visible_on(selected))
+            })
+            .collect();
+        if tiled.first() == Some(&key) && tiled.len() == 1 {
+            return;
+        }
+        // Upstream `pop()`: move the focused client to the head of the
+        // tiling order, making it the master window.
         let mon = &mut self.monitors[idx];
-        let a = mon.stack.iter().position(|&k| k == key).unwrap();
-        let b = mon.stack.iter().position(|&k| k == other).unwrap();
-        mon.stack.swap(a, b);
+        mon.clients.retain(|&k| k != key);
+        mon.clients.insert(0, key);
         self.arrange(idx);
     }
 
@@ -765,15 +1026,24 @@ impl Wm {
         let Some(key) = self.focused_client() else {
             return;
         };
-        let client = &mut self.clients[key];
-        client.is_floating = !client.is_floating;
-        if client.is_floating && client.restore_geom.is_none() {
-            client.restore_geom = Some(client.geom);
+        if self.clients[key].is_fullscreen {
+            return;
         }
-        let mon = client.monitor;
-        self.arrange(mon);
+        let mon_idx = self.clients[key].monitor;
+        let is_fixed = self.clients[key].is_fixed;
+        let client = &mut self.clients[key];
+        client.is_floating = !client.is_floating || is_fixed;
+        if client.is_floating {
+            let area = self.monitors[mon_idx].geometry;
+            client.geom.x = (area.x + (area.w as i32 - client.geom.w as i32) / 2).max(area.x);
+            client.geom.y = (area.y + (area.h as i32 - client.geom.h as i32) / 2).max(area.y);
+        }
+        self.arrange(mon_idx);
     }
 
+    /// Port of upstream `setfullscreen()`. Entering fullscreen saves the
+    /// floating/border state and resizes and raises the client; leaving it
+    /// restores that state and rearranges the monitor.
     pub fn set_fullscreen(&mut self, key: usize, enabled: bool) {
         let Some(client) = self.clients.get(key) else {
             return;
@@ -781,19 +1051,19 @@ impl Wm {
         if client.is_fullscreen == enabled {
             return;
         }
-        let window = client.window;
-        let mon_idx = client.monitor;
+        let (window, mon_idx) = (client.window, client.monitor);
         let area = self.monitors[mon_idx].geometry;
+        let old = (client.geom, client.is_floating, client.restore_border);
+
         if enabled {
-            self.clients[key].restore_geom = Some(client.geom);
-            self.atoms
-                .set_u32(
-                    &self.conn,
-                    window,
-                    self.atoms.net_wm_state,
-                    &[self.atoms.net_wm_state_fullscreen],
-                )
-                .ok();
+            self.write_net_wm_state(window, &[self.atoms.net_wm_state_fullscreen]);
+            let client = &mut self.clients[key];
+            client.is_fullscreen = true;
+            client.restore_geom = Some(old.0);
+            client.restore_floating = old.1;
+            client.restore_border = self.config.border_px;
+            client.is_floating = true;
+            client.border_width = 0;
             self.conn
                 .configure_window(
                     window,
@@ -802,34 +1072,35 @@ impl Wm {
                         .y(area.y)
                         .width(area.w)
                         .height(area.h)
-                        .border_width(0),
+                        .border_width(0)
+                        .stack_mode(StackMode::ABOVE),
                 )
                 .ok();
-            self.clients[key].geom = area;
-            self.conn.map_window(window).ok();
-            self.clients[key].is_mapped = true;
-            if self.config.lock_fullscreen {
-                self.focus(key);
-            }
-        } else {
-            self.atoms
-                .delete(&self.conn, window, self.atoms.net_wm_state)
-                .ok();
-            let restore = self.clients[key].restore_geom.take().unwrap_or(area);
-            let bw = self.config.border_px as u32;
-            self.conn
-                .configure_window(
-                    window,
-                    &ConfigureWindowAux::new()
-                        .x(restore.x)
-                        .y(restore.y)
-                        .width(restore.w)
-                        .height(restore.h)
-                        .border_width(bw),
-                )
-                .ok();
-            self.clients[key].geom = restore;
+            client.geom = area;
+            return;
         }
+
+        self.write_net_wm_state(window, &[]);
+        let restore = self.clients[key].restore_geom.take().unwrap_or(old.0);
+        let floating = self.clients[key].restore_floating;
+        let border = self.clients[key].restore_border;
+        let client = &mut self.clients[key];
+        client.is_fullscreen = false;
+        client.is_floating = floating;
+        client.border_width = border;
+        client.restore_border = border;
+        self.conn
+            .configure_window(
+                window,
+                &ConfigureWindowAux::new()
+                    .x(restore.x)
+                    .y(restore.y)
+                    .width(restore.w)
+                    .height(restore.h)
+                    .border_width(border as u32),
+            )
+            .ok();
+        client.geom = restore;
         self.arrange(mon_idx);
     }
 
@@ -850,11 +1121,6 @@ impl Wm {
         let ctx = layout::LayoutContext {
             monitor: &self.monitors[mon_idx],
             clients: &self.clients,
-            bar_height: if self.monitors[mon_idx].showbar {
-                self.bar.height
-            } else {
-                0
-            },
             border_px: self.config.border_px,
         };
         let rects = layout::arrange(&ctx);
@@ -872,6 +1138,7 @@ impl Wm {
                     )
                     .ok();
                 client.geom = rect;
+                client.border_width = self.config.border_px;
             }
         }
         // Fullscreen clients override any layout geometry.
@@ -900,38 +1167,127 @@ impl Wm {
                     )
                     .ok();
                 c.geom = area;
+                c.border_width = 0;
             }
         }
         self.show_hide(mon_idx);
+        self.restack(mon_idx);
         self.draw_bar(mon_idx);
     }
 
-    fn show_hide(&mut self, mon_idx: usize) {
-        let selected = self.monitors[mon_idx].selected_tags;
-        let keys: Vec<usize> = self.clients.iter().map(|(k, _)| k).collect();
-        for key in keys {
-            if self.clients.get(key).is_some_and(|c| c.monitor != mon_idx) {
+    /// Port of upstream `restack()`: keep tiled clients below the bar in focus
+    /// order, and raise a floating selection above everything else.
+    pub(crate) fn restack(&self, mon_idx: usize) {
+        let Some(mon) = self.monitors.get(mon_idx) else {
+            return;
+        };
+        let layout = mon.layout();
+        if let Some(key) = self.focused_client() {
+            let selected = self.clients.get(key).is_some_and(|c| c.is_floating);
+            if selected || !layout.has_arrange() {
+                self.conn
+                    .configure_window(
+                        self.clients[key].window,
+                        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                    )
+                    .ok();
+            }
+        }
+        if !layout.has_arrange() {
+            return;
+        }
+        let mut sibling = mon.bar_window;
+        for &key in &mon.stack {
+            let Some(client) = self.clients.get(key) else {
+                continue;
+            };
+            if client.is_floating || !client.is_visible_on(mon.selected_tags) {
                 continue;
             }
-            let visible = self
-                .clients
-                .get(key)
-                .is_some_and(|c| c.is_visible_on(selected));
-            let mapped = self.clients.get(key).is_some_and(|c| c.is_mapped);
-            if visible && !mapped {
-                let win = self.clients[key].window;
-                self.conn.map_window(win).ok();
-                self.clients[key].is_mapped = true;
-            } else if !visible && mapped {
-                let win = self.clients[key].window;
-                self.conn.unmap_window(win).ok();
-                self.clients[key].is_mapped = false;
+            self.conn
+                .configure_window(
+                    client.window,
+                    &ConfigureWindowAux::new()
+                        .sibling(sibling)
+                        .stack_mode(StackMode::BELOW),
+                )
+                .ok();
+            sibling = client.window;
+        }
+    }
+
+    /// Send the synthetic `ConfigureNotify` upstream uses to tell a tiled or
+    /// border-changed client about the geometry dwm assigned it.
+    pub(crate) fn send_configure_notify(&self, key: usize) {
+        let Some(client) = self.clients.get(key) else {
+            return;
+        };
+        let event = ConfigureNotifyEvent {
+            response_type: 22,
+            sequence: 0,
+            event: client.window,
+            window: client.window,
+            above_sibling: 0,
+            x: client.geom.x as i16,
+            y: client.geom.y as i16,
+            width: client.geom.w as u16,
+            height: client.geom.h as u16,
+            border_width: client.border_width,
+            override_redirect: false,
+        };
+        self.conn
+            .send_event(false, client.window, EventMask::STRUCTURE_NOTIFY, event)
+            .ok();
+    }
+
+    /// Upstream's `showhide()` moves hidden clients off-screen instead of
+    /// unmapping them, so tag switches do not generate UnmapNotify events.
+    fn show_hide(&mut self, mon_idx: usize) {
+        let Some(mon) = self.monitors.get(mon_idx) else {
+            return;
+        };
+        let selected = mon.selected_tags;
+        let layout = mon.layout();
+        let keys: Vec<usize> = mon.stack.to_vec();
+        let mut hidden = Vec::new();
+
+        for &key in &keys {
+            let Some(client) = self.clients.get(key) else {
+                continue;
+            };
+            if client.is_visible_on(selected) {
+                let (window, geom, hints) = (client.window, client.geom, client.hints);
+                let resize =
+                    (client.is_floating || layout == LayoutKind::Floating) && !client.is_fullscreen;
+                if !client.is_mapped {
+                    self.clients[key].is_mapped = true;
+                }
+                self.conn.map_window(window).ok();
                 self.atoms
-                    .set_u32(
-                        &self.conn,
-                        win,
-                        self.atoms.net_wm_state,
-                        &[self.atoms.net_wm_state_hidden],
+                    .delete(&self.conn, window, self.atoms.net_wm_state_hidden)
+                    .ok();
+                let mut aux = ConfigureWindowAux::new().x(geom.x).y(geom.y);
+                if resize {
+                    let rect = hints.apply(geom, false, self.bar.height);
+                    aux = aux.width(rect.w).height(rect.h);
+                    self.clients[key].geom = rect;
+                }
+                self.conn.configure_window(window, &aux).ok();
+            } else {
+                hidden.push(key);
+            }
+        }
+
+        // Upstream performs this on the way back out of its recursion, so
+        // hidden windows are moved in reverse focus-stack order.
+        for key in hidden.into_iter().rev() {
+            if let Some(client) = self.clients.get(key) {
+                self.conn
+                    .configure_window(
+                        client.window,
+                        &ConfigureWindowAux::new()
+                            .x(-2 * client.geom.w as i32)
+                            .y(client.geom.y),
                     )
                     .ok();
             }
@@ -955,12 +1311,16 @@ impl Wm {
                 }
             }
         }
-        let systray_width = if cfg!(feature = "systray") {
-            self.systray.as_ref().map_or(0, |s| s.width(self.config))
+        let systray_width = self.systray_width_for(mon_idx);
+        let status_width = self.status_width(mon_idx);
+        let is_selected = mon_idx == self.focused_monitor;
+        let focused_tags = if is_selected {
+            self.focused_client()
+                .and_then(|k| self.clients.get(k))
+                .map_or(0, |c| c.tags)
         } else {
             0
         };
-        let status_width = self.status_width(mon_idx);
         let conn = &self.conn;
         let atoms = &self.atoms;
         let bar = &self.bar;
@@ -973,9 +1333,10 @@ impl Wm {
             config,
             occupied,
             urgent,
+            focused_tags,
             systray_width,
             status_width,
-            mon_idx == self.focused_monitor,
+            is_selected,
         );
         // Keep the bar stacked above normal windows.
         self.conn
@@ -994,59 +1355,18 @@ impl Wm {
     }
 
     pub fn toggle_bar(&mut self) {
-        let show = !self.monitors[self.focused_monitor].showbar;
+        let idx = self.focused_monitor;
         let bar_height = self.bar.height;
-        for mon in &mut self.monitors {
-            mon.showbar = show;
-            if show {
-                mon.bar_y = if self.config.top_bar {
-                    mon.geometry.y
-                } else {
-                    mon.geometry.y + mon.geometry.h as i32 - bar_height as i32
-                };
-                if !mon.bar_created {
-                    self.bar
-                        .create_window(
-                            &self.conn,
-                            mon.bar_window,
-                            self.root,
-                            mon.geometry.w,
-                            mon.geometry.x,
-                            mon.bar_y,
-                            self.config.colors.norm_bg,
-                        )
-                        .ok();
-                    mon.bar_created = true;
-                } else {
-                    self.conn
-                        .configure_window(
-                            mon.bar_window,
-                            &ConfigureWindowAux::new()
-                                .x(mon.geometry.x)
-                                .y(mon.bar_y)
-                                .width(mon.geometry.w)
-                                .height(bar_height),
-                        )
-                        .ok();
-                }
-                self.conn.map_window(mon.bar_window).ok();
-                if self.config.top_bar {
-                    mon.geometry.y += bar_height as i32;
-                }
-                mon.geometry.h = mon.geometry.h.saturating_sub(bar_height);
-            } else {
-                self.conn.unmap_window(mon.bar_window).ok();
-                if self.config.top_bar {
-                    mon.geometry.y -= bar_height as i32;
-                }
-                mon.geometry.h += bar_height;
-            }
-        }
-        let count = self.monitors.len();
-        for i in 0..count {
-            self.arrange(i);
-        }
+        let Some(mon) = self.monitors.get_mut(idx) else {
+            return;
+        };
+        // Upstream toggles only `selmon`.
+        mon.showbar = !mon.showbar;
+        mon.sync_geometry(bar_height, self.config.top_bar);
+        self.place_bar_windows().ok();
+        self.arrange(idx);
         self.refresh_systray().ok();
+        self.draw_bar(idx);
     }
 
     // ------------------------------------------------------------ lifecycle
@@ -1064,7 +1384,7 @@ impl Wm {
             let event = crate::systray::client_message_bytes(
                 window,
                 self.atoms.wm_protocols,
-                [self.atoms.wm_delete_window, 0, 0, 0, 0],
+                [self.atoms.wm_delete_window, x11rb::CURRENT_TIME, 0, 0, 0],
             );
             self.conn
                 .send_event(false, window, EventMask::NO_EVENT, event)
@@ -1154,6 +1474,25 @@ impl Wm {
         status_panel::panel_width(mon.bar_y, self.bar.height, &self.status_panel_windows())
     }
 
+    /// Width reserved for the tray on one monitor. Upstream's
+    /// `getsystraywidth(m)` returns zero on every monitor the tray does not
+    /// currently belong to.
+    pub(crate) fn systray_width_for(&self, mon_idx: usize) -> u32 {
+        if !cfg!(feature = "systray") {
+            return 0;
+        }
+        let Some(tray) = self.systray.as_ref() else {
+            return 0;
+        };
+        if tray.target_monitor_index(&self.monitors, self.focused_monitor, self.config)
+            == Some(mon_idx)
+        {
+            tray.width(self.config)
+        } else {
+            0
+        }
+    }
+
     /// Space reserved for status text/panel before the systray.
     pub fn status_width(&self, mon_idx: usize) -> u32 {
         let text = self
@@ -1166,7 +1505,7 @@ impl Wm {
         } else {
             0
         };
-        status_panel::effective_status_width(self.bar.text_width(text), self.bar.char_width, panel)
+        status_panel::effective_status_width(self.bar.text_width(text), self.bar.lrpad(), panel)
     }
 
     /// Read the root window name, falling back to a fixed label.
@@ -1374,57 +1713,98 @@ impl Wm {
         rects.sort_by_key(|r| (r.y, r.x));
 
         if rects.len() == self.monitors.len()
-            && rects.iter().zip(&self.monitors).all(|(a, m)| {
-                *a == m
-                    .geometry
-                    .union_bar(self.bar.height, self.config.top_bar, m.showbar)
-            })
+            && rects
+                .iter()
+                .zip(&self.monitors)
+                .all(|(a, m)| *a == m.full_geometry)
         {
             return Ok(());
         }
 
-        let old_count = self.monitors.len();
-        let master_counts: Vec<usize> = self.monitors.iter().map(|m| m.master_count).collect();
-        let factors: Vec<f32> = self.monitors.iter().map(|m| m.master_factor).collect();
-        let layouts: Vec<LayoutKind> = self.monitors.iter().map(|m| m.layout).collect();
-
-        // Move clients to monitors that still exist before rebuilding.
-        for (_, client) in self.clients.iter_mut() {
-            client.monitor = client.monitor.min(rects.len() - 1);
-        }
+        // Preserve all per-monitor state across hotplug. Upstream's
+        // updategeom() keeps the same Monitor objects; rebuilding them from
+        // scratch here would silently reset tags, layouts and the focus stack.
+        let old_monitors = std::mem::take(&mut self.monitors);
+        let last = old_monitors.len().saturating_sub(1);
         let mut monitors = Vec::with_capacity(rects.len());
         for (i, rect) in rects.into_iter().enumerate() {
-            let mut created = false;
-            let win = if let Some(old) = self.monitors.get(i) {
-                created = old.bar_created;
-                old.bar_window
+            let old = old_monitors.get(i).or_else(|| old_monitors.get(last));
+            let win = if i < old_monitors.len() {
+                old_monitors[i].bar_window
             } else {
                 self.conn.generate_id()?
             };
             let mut mon = Monitor::new(i, rect, win);
-            mon.bar_created = created;
-            mon.master_count = *master_counts.get(i).unwrap_or(&self.config.master_count);
-            mon.master_factor = *factors.get(i).unwrap_or(&self.config.master_factor);
-            mon.layout = *layouts.get(i).unwrap_or(&LayoutKind::Tile);
-            mon.showbar = self.config.show_bar;
+            if let Some(old) = old {
+                mon.bar_created = i < old_monitors.len() && old.bar_created;
+                mon.master_count = old.master_count;
+                mon.master_factor = old.master_factor;
+                mon.layout_slots = old.layout_slots;
+                mon.selected_layout = old.selected_layout;
+                mon.selected_tags = old.selected_tags;
+                mon.previous_tags = old.previous_tags;
+                mon.selected_tagset = old.selected_tagset;
+                mon.status_text = old.status_text.clone();
+                mon.showbar = old.showbar;
+            }
             monitors.push(mon);
         }
         // Release bar windows belonging to outputs that disappeared.
-        for old in self.monitors.iter().skip(monitors.len()) {
+        for old in old_monitors.iter().skip(monitors.len()) {
             if old.bar_created {
                 self.conn.destroy_window(old.bar_window).ok();
             }
         }
-        self.monitors = monitors;
-        let focused = self.focused_monitor.min(self.monitors.len() - 1);
-        self.focused_monitor = focused;
-        for (key, _) in self.clients.iter() {
-            let idx = self.clients[key].monitor.min(self.monitors.len() - 1);
-            self.monitors[idx].attach(key);
+
+        // Remap client monitor indices and rebuild insertion/focus order.
+        let new_last = monitors.len().saturating_sub(1);
+        for (_, client) in self.clients.iter_mut() {
+            client.monitor = client.monitor.min(new_last);
         }
-        // Create/reposition bar windows and subtract the bar from each
-        // monitor's work area.
-        self.create_bar_windows()?;
+        for (new_idx, mon) in monitors.iter_mut().enumerate() {
+            if let Some(old) = old_monitors.get(new_idx) {
+                mon.clients = old
+                    .clients
+                    .iter()
+                    .copied()
+                    .filter(|k| self.clients.contains(*k))
+                    .collect();
+                mon.stack = old
+                    .stack
+                    .iter()
+                    .copied()
+                    .filter(|k| self.clients.contains(*k))
+                    .collect();
+            }
+        }
+        // Clients from removed outputs move to the last output. Iterate in
+        // reverse so the old head stays at the head of the merged stack.
+        for old_idx in (0..old_monitors.len()).rev() {
+            if old_idx < monitors.len() {
+                continue;
+            }
+            let target = new_last;
+            for &k in old_monitors[old_idx].clients.iter().rev() {
+                if self.clients.contains(k) && !monitors[target].clients.contains(&k) {
+                    monitors[target].clients.push(k);
+                }
+            }
+            for &k in old_monitors[old_idx].stack.iter().rev() {
+                if self.clients.contains(k) {
+                    monitors[target].attach(k);
+                }
+            }
+        }
+        let old_count = old_monitors.len();
+        self.monitors = monitors;
+        self.focused_monitor = self.focused_monitor.min(new_last);
+        // Preserve each monitor's `showbar` state; `create_bar_windows()` would
+        // reset a user-toggled bar back to the config default.
+        let bar_height = self.bar.height;
+        for mon in &mut self.monitors {
+            mon.sync_geometry(bar_height, self.config.top_bar);
+        }
+        self.place_bar_windows()?;
         if old_count != self.monitors.len() {
             self.focus_visible();
         }
@@ -1464,20 +1844,47 @@ impl Wm {
     }
 
     pub fn handle_tray_message(&mut self, window: Window, data: [u32; 5]) -> Result<()> {
-        let Some(tray) = self.systray.as_mut() else {
+        let Some(tray) = self.systray.as_ref() else {
             return Ok(());
         };
         if tray.window != window {
             return Ok(());
         }
-        let atoms = self.atoms.clone();
-        match data[1] {
-            0 => tray.handle_dock_request(&self.conn, &atoms, data[2], self.root, self.config)?,
-            1 => {} // BEGIN_MESSAGE: icons render their own bubbles.
-            2 => {} // CANCEL_MESSAGE.
-            _ => {}
+        if data[1] != crate::systray::SYSTEM_TRAY_REQUEST_DOCK {
+            return Ok(());
         }
-        Ok(())
+        let icon = data[2];
+        if icon == 0
+            || icon == self.root
+            || icon == self.wm_check
+            || self.client_key(icon).is_some()
+            || self.monitors.iter().any(|m| m.bar_window == icon)
+        {
+            return Ok(());
+        }
+        let atoms = self.atoms.clone();
+        if let Some(tray) = self.systray.as_mut() {
+            tray.handle_dock_request(&self.conn, &atoms, icon, self.root, self.config)?;
+        }
+        self.refresh_systray()
+    }
+
+    pub(crate) fn update_systray_icon_state(&mut self, window: Window) {
+        let atoms = self.atoms.clone();
+        if let Some(tray) = self.systray.as_mut() {
+            if let Err(err) = tray.update_icon_state(&self.conn, &atoms, window) {
+                tracing::warn!("failed to update tray icon state: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn on_systray_icon_map(&mut self, window: Window) {
+        let atoms = self.atoms.clone();
+        if let Some(tray) = self.systray.as_mut() {
+            if let Err(err) = tray.on_icon_map(&self.conn, &atoms, window) {
+                tracing::warn!("failed to activate tray icon: {err}");
+            }
+        }
     }
 
     // ------------------------------------------------------- mouse support
@@ -1545,7 +1952,7 @@ impl Wm {
                     self.clients[key].geom.y = y;
                 }
                 x11rb::protocol::Event::ButtonRelease(_) => break,
-                _ => {}
+                other => self.deferred_events.push_back(other),
             }
         }
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
@@ -1606,7 +2013,7 @@ impl Wm {
                     let h = (start.h as i32 + (e.root_y as i32 - py)).max(1) as u32;
                     let proposed = Rect::new(start.x, start.y, w, h);
                     let rect = if self.config.resize_hints {
-                        hints.apply(proposed, true)
+                        hints.apply(proposed, true, self.bar.height)
                     } else {
                         proposed
                     };
@@ -1620,7 +2027,7 @@ impl Wm {
                     self.clients[key].geom.h = rect.h;
                 }
                 x11rb::protocol::Event::ButtonRelease(_) => break,
-                _ => {}
+                other => self.deferred_events.push_back(other),
             }
         }
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
@@ -1663,45 +2070,44 @@ impl Wm {
 
 /// Read the fields of `WM_NORMAL_HINTS` we honour.
 pub(crate) fn read_size_hints(atoms: &Atoms, conn: &RustConnection, window: Window) -> SizeHints {
+    // XSizeHints field order (Xutil.h): flags, x, y, width, height, min*,
+    // max*, width_inc, height_inc, min_aspect.x/y, max_aspect.x/y, base*.
+    const P_MIN_SIZE: u32 = 1 << 4;
+    const P_MAX_SIZE: u32 = 1 << 5;
+    const P_RESIZE_INC: u32 = 1 << 6;
+    const P_ASPECT: u32 = 1 << 7;
+    const P_BASE_SIZE: u32 = 1 << 8;
+
     let values = atoms.get_u32(conn, window, atoms.wm_normal_hints);
     let get = |i: usize| values.get(i).copied().unwrap_or(0);
     let flags = get(0);
     let mut hints = SizeHints::default();
-    if flags & (1 << 0) != 0 {
-        hints.min_w = get(5);
-        hints.min_h = get(6);
+
+    if flags & P_BASE_SIZE != 0 {
+        hints.base_w = get(15);
+        hints.base_h = get(16);
+    } else if flags & P_MIN_SIZE != 0 {
+        hints.base_w = get(5);
+        hints.base_h = get(6);
     }
-    if flags & (1 << 1) != 0 && get(7) > 0 && get(8) > 0 {
+    if flags & P_RESIZE_INC != 0 {
+        hints.width_inc = get(9);
+        hints.height_inc = get(10);
+    }
+    if flags & P_MAX_SIZE != 0 {
         hints.max_w = get(7);
         hints.max_h = get(8);
     }
-    if flags & (1 << 3) != 0 {
-        hints.width_inc = get(13);
-        hints.height_inc = get(14);
+    if flags & P_MIN_SIZE != 0 {
+        hints.min_w = get(5);
+        hints.min_h = get(6);
+    } else if flags & P_BASE_SIZE != 0 {
+        hints.min_w = get(15);
+        hints.min_h = get(16);
     }
-    if flags & (1 << 6) != 0 {
-        hints.base_w = get(9);
-        hints.base_h = get(10);
+    if flags & P_ASPECT != 0 && get(11) > 0 && get(12) > 0 && get(13) > 0 && get(14) > 0 {
+        hints.min_aspect = (get(11), get(12));
+        hints.max_aspect = (get(13), get(14));
     }
     hints
-}
-
-impl Rect {
-    /// Reconstruct the full monitor rectangle (bar included) for change
-    /// detection in `update_geometry`.
-    fn union_bar(self, bar_height: u32, top_bar: bool, showbar: bool) -> Self {
-        if !showbar {
-            return self;
-        }
-        if top_bar {
-            Rect::new(
-                self.x,
-                self.y - bar_height as i32,
-                self.w,
-                self.h + bar_height,
-            )
-        } else {
-            Rect::new(self.x, self.y, self.w, self.h + bar_height)
-        }
-    }
 }

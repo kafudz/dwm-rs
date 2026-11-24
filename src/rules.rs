@@ -32,16 +32,23 @@ pub fn apply<C: Connection>(rules: &[Rule], atoms: &Atoms, conn: &C, window: Win
     } else {
         title
     };
+    // Upstream falls back to the literal string "broken" for missing hints.
+    let instance = if instance.is_empty() {
+        "broken"
+    } else {
+        &instance
+    };
+    let class = if class.is_empty() { "broken" } else { &class };
+    let title = if title.is_empty() { "broken" } else { &title };
 
     let mut result = RuleResult::default();
     for rule in rules {
-        let class_match = rule.class.is_none_or(|c| class == c);
-        let instance_match = rule.instance.is_none_or(|i| instance == i);
-        let title_match = rule.title.is_none_or(|t| title == t);
+        // Upstream uses strstr(), not equality.
+        let class_match = rule.class.is_none_or(|c| class.contains(c));
+        let instance_match = rule.instance.is_none_or(|i| instance.contains(i));
+        let title_match = rule.title.is_none_or(|t| title.contains(t));
         if class_match && instance_match && title_match {
-            if rule.tags != 0 {
-                result.tags = rule.tags;
-            }
+            result.tags |= rule.tags;
             result.floating |= rule.floating;
             result.monitor = rule.monitor;
         }

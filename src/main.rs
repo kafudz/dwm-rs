@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use anyhow::Result;
 use dwm_rs::{config::DEFAULT_CONFIG, wm::Wm};
 use tracing_subscriber::EnvFilter;

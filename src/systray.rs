@@ -3,7 +3,8 @@
 use anyhow::Result;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask, Window, WindowClass,
+    ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask,
+    PropMode, SetMode, StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -15,6 +16,8 @@ use crate::util::Rect;
 pub const SYSTEM_TRAY_REQUEST_DOCK: u32 = 0;
 pub const XEMBED_EMBEDDED_NOTIFY: u32 = 0;
 pub const XEMBED_WINDOW_ACTIVATE: u32 = 1;
+pub const XEMBED_WINDOW_DEACTIVATE: u32 = 2;
+pub const XEMBED_FOCUS_IN: u32 = 4;
 pub const XEMBED_VERSION: u32 = 0;
 pub const XEMBED_MAPPED: u32 = 1;
 
@@ -23,7 +26,9 @@ pub struct Icon {
     pub window: Window,
     pub width: u32,
     pub height: u32,
-    pub mapped: bool,
+    /// XEmbed's mapped flag: an inactive icon is kept in the tray window but
+    /// is unmapped and excluded from the reserved bar width.
+    pub active: bool,
 }
 
 #[derive(Debug)]
@@ -46,6 +51,42 @@ pub fn client_message_bytes(window: Window, message_type: u32, data: [u32; 5]) -
         event[12 + i * 4..16 + i * 4].copy_from_slice(&value.to_ne_bytes());
     }
     event
+}
+
+fn send_xembed(
+    conn: &RustConnection,
+    atoms: &Atoms,
+    icon: Window,
+    code: u32,
+    tray: Window,
+) -> Result<()> {
+    let event = client_message_bytes(
+        icon,
+        atoms.xembed,
+        [x11rb::CURRENT_TIME, code, 0, tray, XEMBED_VERSION],
+    );
+    conn.send_event(false, icon, EventMask::STRUCTURE_NOTIFY, event)?;
+    Ok(())
+}
+
+fn set_icon_state(conn: &RustConnection, atoms: &Atoms, icon: Window, active: bool) -> Result<()> {
+    // WM_STATE: NormalState (1) or WithdrawnState (0), icon window None.
+    atoms.set_u32_as(
+        conn,
+        icon,
+        atoms.wm_state,
+        atoms.wm_state,
+        &[u32::from(active), 0],
+    )
+}
+
+fn xembed_flags(atoms: &Atoms, conn: &RustConnection, window: Window) -> Option<u32> {
+    let values = atoms.get_u32(conn, window, atoms.xembed_info);
+    if values.len() >= 2 {
+        Some(values[1])
+    } else {
+        None
+    }
 }
 
 impl Systray {
@@ -74,10 +115,10 @@ impl Systray {
             &CreateWindowAux::new()
                 .background_pixel(config.colors.norm_bg)
                 .override_redirect(1)
-                .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::EXPOSURE),
+                .event_mask(EventMask::BUTTON_PRESS | EventMask::EXPOSURE),
         )?;
         conn.change_property(
-            x11rb::protocol::xproto::PropMode::REPLACE,
+            PropMode::REPLACE,
             window,
             atoms.net_system_tray_orientation,
             atoms.cardinal,
@@ -85,7 +126,7 @@ impl Systray {
             1,
             &0u32.to_ne_bytes(),
         )?;
-
+        conn.map_window(window)?;
         conn.set_selection_owner(atoms.net_system_tray_s0, window, x11rb::CURRENT_TIME)?;
         conn.flush()?;
         let owner = conn
@@ -138,38 +179,104 @@ impl Systray {
         {
             return Ok(());
         }
-        if conn.get_window_attributes(window)?.reply().is_err() {
+        // Only same-screen InputOutput windows can be safely reparented.
+        // x11rb's `GetWindowAttributesReply` omits `root`, so ask the server
+        // for the window's top-level ancestor instead.
+        let attrs = conn.get_window_attributes(window)?.reply()?;
+        let tree = conn.query_tree(window)?.reply()?;
+        if tree.root != root || attrs.class == WindowClass::INPUT_ONLY {
             return Ok(());
         }
         let geom = conn.get_geometry(window)?.reply()?;
+        let h = config.systray_icon_size.min(u32::from(geom.height).max(1));
         let ratio = if geom.height > 0 {
-            geom.width as f32 / geom.height as f32
+            f64::from(geom.width) / f64::from(geom.height)
         } else {
             1.0
         };
-        let h = config.systray_icon_size.min(u32::from(geom.height).max(1));
-        let w = ((h as f32 * ratio).round() as u32).max(1);
-        self.icons.push(Icon {
-            window,
-            width: w,
-            height: h,
-            mapped: true,
-        });
-
-        // XEmbed: hand the icon its new parent and tell it we are ready.
-        conn.reparent_window(window, self.window, 0, 0)?;
-        atoms.set_u32(
-            conn,
-            window,
-            atoms.xembed_info,
-            &[XEMBED_VERSION, XEMBED_MAPPED],
-        )?;
-        let event = client_message_bytes(
-            window,
-            atoms.xembed,
-            [0, XEMBED_EMBEDDED_NOTIFY, 0, self.window, XEMBED_VERSION],
+        let w = ((f64::from(h) * ratio).round() as u32).clamp(1, u16::MAX as u32);
+        let active =
+            xembed_flags(atoms, conn, window).is_none_or(|flags| flags & XEMBED_MAPPED != 0);
+        self.icons.insert(
+            0,
+            Icon {
+                window,
+                width: w,
+                height: h,
+                active,
+            },
         );
-        conn.send_event(false, window, EventMask::NO_EVENT, event)?;
+
+        conn.change_save_set(SetMode::INSERT, window)?;
+        conn.change_window_attributes(
+            window,
+            &ChangeWindowAttributesAux::new()
+                .background_pixel(config.colors.norm_bg)
+                .event_mask(
+                    EventMask::STRUCTURE_NOTIFY
+                        | EventMask::PROPERTY_CHANGE
+                        | EventMask::RESIZE_REDIRECT,
+                ),
+        )?;
+        conn.reparent_window(window, self.window, 0, 0)?;
+        send_xembed(conn, atoms, window, XEMBED_EMBEDDED_NOTIFY, self.window)?;
+        if active {
+            send_xembed(conn, atoms, window, XEMBED_FOCUS_IN, self.window)?;
+            send_xembed(conn, atoms, window, XEMBED_WINDOW_ACTIVATE, self.window)?;
+        }
+        conn.flush()?;
+        set_icon_state(conn, atoms, window, active)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Port of upstream `updatesystrayiconstate()`.
+    pub fn update_icon_state(
+        &mut self,
+        conn: &RustConnection,
+        atoms: &Atoms,
+        window: Window,
+    ) -> Result<()> {
+        let Some(flags) = xembed_flags(atoms, conn, window) else {
+            return Ok(());
+        };
+        let Some(icon) = self.icons.iter_mut().find(|i| i.window == window) else {
+            return Ok(());
+        };
+        let mapped = flags & XEMBED_MAPPED != 0;
+        let (code, active) = if mapped && !icon.active {
+            (XEMBED_WINDOW_ACTIVATE, true)
+        } else if !mapped && icon.active {
+            (XEMBED_WINDOW_DEACTIVATE, false)
+        } else {
+            return Ok(());
+        };
+        icon.active = active;
+        if active {
+            conn.map_window(window)?;
+        } else {
+            conn.unmap_window(window)?;
+        }
+        set_icon_state(conn, atoms, window, active)?;
+        send_xembed(conn, atoms, window, code, self.window)?;
+        self.dirty = true;
+        conn.flush()?;
+        Ok(())
+    }
+
+    /// A docked icon re-mapped itself: upstream re-sends activation.
+    pub fn on_icon_map(
+        &mut self,
+        conn: &RustConnection,
+        atoms: &Atoms,
+        window: Window,
+    ) -> Result<()> {
+        let Some(icon) = self.icons.iter_mut().find(|i| i.window == window) else {
+            return Ok(());
+        };
+        icon.active = true;
+        set_icon_state(conn, atoms, window, true)?;
+        send_xembed(conn, atoms, window, XEMBED_WINDOW_ACTIVATE, self.window)?;
         self.dirty = true;
         conn.flush()?;
         Ok(())
@@ -180,17 +287,18 @@ impl Systray {
         self.dirty = true;
     }
 
-    /// Width reserved in the bar for the tray, including trailing spacing.
+    /// Width reserved in the bar for the tray, including surrounding spacing.
     pub fn width(&self, config: &Config) -> u32 {
-        if self.failed || self.icons.is_empty() {
-            return 0;
+        if self.failed || !self.icons.iter().any(|i| i.active) {
+            return 1;
         }
         let mut w = 0;
         for icon in &self.icons {
-            w += icon.width;
-            w += config.systray_spacing;
+            if icon.active {
+                w += icon.width + config.systray_spacing;
+            }
         }
-        w.max(config.systray_spacing)
+        w + config.systray_spacing
     }
 
     /// Pick the monitor index the tray belongs to (pinning or selected).
@@ -204,7 +312,8 @@ impl Systray {
             return None;
         }
         Some(match config.systray_pinning {
-            Some(pinned) if pinned < monitors.len() => pinned,
+            // Upstream's systraypinning is one-based.
+            Some(pinned) if pinned > 0 && pinned <= monitors.len() => pinned - 1,
             Some(_) => {
                 if config.systray_pinning_fail_first {
                     0
@@ -240,24 +349,23 @@ impl Systray {
         if self.failed {
             return Ok(());
         }
-        if self.icons.is_empty() {
-            conn.unmap_window(self.window)?;
-            self.dirty = false;
-            return Ok(());
-        }
         let target_idx = self.target_monitor_index(monitors, focused, config);
-        let Some(mon) = target_idx
-            .and_then(|idx| monitors.get(idx))
-            .map(|m| Rect::new(m.geometry.x, m.bar_y, m.bar_width, bar_height))
-        else {
+        let Some((bar_window, mon)) = target_idx.and_then(|idx| {
+            monitors.get(idx).map(|m| {
+                (
+                    m.bar_window,
+                    Rect::new(m.full_geometry.x, m.bar_y, m.bar_width, bar_height),
+                )
+            })
+        }) else {
             return Ok(());
         };
         let is_selected = target_idx == Some(focused);
 
-        let total = self.width(config).min(mon.w);
+        let total = self.width(config).min(mon.w.max(1)).max(1);
         let mut x = mon.x + mon.w as i32 - total as i32;
         if config.systray_on_left && is_selected {
-            // systrayonleft means "left of the dwmstatus panel", not left of
+            // `systrayonleft` means left of the dwmstatus panel, not left of
             // the monitor. Reserve the panel/text width before the tray.
             x -= status_width.min(mon.w) as i32;
             x = x.max(mon.x);
@@ -268,28 +376,33 @@ impl Systray {
                 .x(x)
                 .y(mon.y)
                 .width(total)
-                .height(mon.h),
+                .height(mon.h)
+                .stack_mode(StackMode::ABOVE)
+                .sibling(bar_window),
         )?;
         conn.map_window(self.window)?;
 
-        let mut cursor = if config.systray_on_left {
-            x
-        } else {
-            x + config.systray_spacing as i32
-        };
-        for icon in &self.icons {
+        let mut cursor = x + config.systray_spacing as i32;
+        for icon in self.icons.iter().filter(|i| i.active) {
             let h = icon.height.min(mon.h).max(1);
             let w = icon.width.min(mon.w).max(1);
             conn.configure_window(
                 icon.window,
                 &ConfigureWindowAux::new()
                     .x(cursor - x)
-                    .y(0)
+                    .y((mon.h as i32 - h as i32) / 2)
                     .width(w)
                     .height(h),
             )?;
+            conn.change_window_attributes(
+                icon.window,
+                &ChangeWindowAttributesAux::new().background_pixel(config.colors.norm_bg),
+            )?;
             conn.map_window(icon.window)?;
             cursor += w as i32 + config.systray_spacing as i32;
+        }
+        for icon in self.icons.iter().filter(|i| !i.active) {
+            conn.unmap_window(icon.window)?;
         }
         conn.flush()?;
         self.dirty = false;
@@ -319,5 +432,30 @@ mod tests {
         assert_eq!(u32::from_ne_bytes(bytes[8..12].try_into().unwrap()), 0x99);
         assert_eq!(u32::from_ne_bytes(bytes[12..16].try_into().unwrap()), 1);
         assert_eq!(u32::from_ne_bytes(bytes[28..32].try_into().unwrap()), 5);
+    }
+
+    #[test]
+    fn tray_width_includes_trailing_spacing_and_skips_inactive_icons() {
+        let config = &crate::config::DEFAULT_CONFIG;
+        let tray = Systray {
+            window: 1,
+            icons: vec![
+                Icon {
+                    window: 2,
+                    width: 16,
+                    height: 16,
+                    active: true,
+                },
+                Icon {
+                    window: 3,
+                    width: 16,
+                    height: 16,
+                    active: false,
+                },
+            ],
+            failed: false,
+            dirty: false,
+        };
+        assert_eq!(tray.width(config), 2 * config.systray_spacing + 16);
     }
 }

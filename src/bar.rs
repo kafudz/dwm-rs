@@ -1,47 +1,65 @@
-//! Bar drawing. Text uses the X core font protocol (no Xft, no C code).
+//! Bar drawing with Xft-equivalent TrueType rendering in pure Rust.
+//!
+//! Upstream dwm rasterises text with Xft/FreeType. This module loads the same
+//! Fontconfig pattern with `fontdb`, rasterises glyphs with `fontdue`, and
+//! uploads the finished bar as a 24-bit `PutImage`. No C code or unsafe FFI is
+//! involved.
 
 use anyhow::Result;
 use x11rb::connection::Connection;
+use x11rb::image::Image;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt, CreateWindowAux, EventMask, Font, Gcontext, PropMode, Rectangle,
-    Window, WindowClass,
+    AtomEnum, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gcontext, PropMode, Window,
+    WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
 use crate::config::Config;
+use crate::font::FontSet;
 use crate::monitor::Monitor;
 
 /// `WM_CLASS` advertised by every bar window. `dwmstatus` discovers the bar
 /// through this hint so its panels can inherit the bar height and geometry.
 pub const BAR_WM_CLASS: &[u8] = b"dwm\0dwm\0";
 
+/// Upstream `STATUSGAP` from `dwm.c`.
+pub const STATUS_GAP: u32 = 12;
+
 pub struct Bar {
     pub gc: Gcontext,
-    pub font: Font,
+    pub font: FontSet,
     pub height: u32,
-    /// Fixed advance width of the loaded core font, used for text measurement.
+    /// Advance width of `M`, kept for callers that need a single-cell width.
     pub char_width: u32,
+    depth: u8,
 }
 
 impl Bar {
-    pub fn create(conn: &RustConnection, config: &Config) -> Result<Self> {
-        let font = conn.generate_id()?;
-        conn.open_font(font, config.font.as_bytes())?;
-        let info = conn.query_font(font)?.reply()?;
+    pub fn create(conn: &RustConnection, screen_num: usize, config: &Config) -> Result<Self> {
+        let font = FontSet::load(config.font)?;
+        // Upstream uses the configured height verbatim; zero requests the
+        // font-derived height (`lrpad + 2`).
         let height = if config.bar_height > 0 {
             config.bar_height
         } else {
-            (info.font_ascent + info.font_descent).max(1) as u32 + 2
+            font.height + 2
         };
-        let char_width = info.max_bounds.character_width.max(1) as u32;
+        let char_width = font.text_width("M").max(1);
         let gc = conn.generate_id()?;
+        let depth = conn.setup().roots[screen_num].root_depth;
         Ok(Self {
             gc,
             font,
             height,
             char_width,
+            depth,
         })
+    }
+
+    /// Upstream `lrpad`: the font height used for text padding and `TEXTW()`.
+    pub fn lrpad(&self) -> u32 {
+        self.font.height
     }
 
     pub fn create_window(
@@ -60,7 +78,7 @@ impl Bar {
             root,
             x as i16,
             y as i16,
-            width as u16,
+            width.min(u16::MAX as u32) as u16,
             self.height as u16,
             0,
             WindowClass::INPUT_OUTPUT,
@@ -80,11 +98,7 @@ impl Bar {
             u32::try_from(BAR_WM_CLASS.len()).unwrap_or(0),
             BAR_WM_CLASS,
         )?;
-        conn.create_gc(
-            self.gc,
-            window,
-            &x11rb::protocol::xproto::CreateGCAux::new().font(self.font),
-        )?;
+        conn.create_gc(self.gc, window, &CreateGCAux::new())?;
         Ok(())
     }
 
@@ -92,57 +106,12 @@ impl Bar {
         if !cfg!(feature = "text") {
             return 0;
         }
-        text.chars().count() as u32 * self.char_width
+        self.font.text_width(text)
     }
 
-    fn set_fg(&self, conn: &RustConnection, color: u32) -> Result<()> {
-        conn.change_gc(
-            self.gc,
-            &x11rb::protocol::xproto::ChangeGCAux::new().foreground(color),
-        )?;
-        Ok(())
-    }
-
-    fn rect(&self, conn: &RustConnection, win: Window, x: i32, w: u32, color: u32) -> Result<()> {
-        self.set_fg(conn, color)?;
-        conn.poly_fill_rectangle(
-            win,
-            self.gc,
-            &[Rectangle {
-                x: x as i16,
-                y: 0,
-                width: w as u16,
-                height: self.height as u16,
-            }],
-        )?;
-        Ok(())
-    }
-
-    fn text(
-        &self,
-        conn: &RustConnection,
-        win: Window,
-        x: i32,
-        text: &str,
-        color: u32,
-    ) -> Result<()> {
-        if !cfg!(feature = "text") {
-            return Ok(());
-        }
-        self.set_fg(conn, color)?;
-        conn.poly_text8(
-            win,
-            self.gc,
-            x as i16,
-            (self.height - 2) as i16,
-            text.as_bytes(),
-        )?;
-        Ok(())
-    }
-
-    /// Draw the whole bar. `occupied`/`urgent` are OR-ed tag masks from the
-    /// monitor's clients. `systray_width` and `status_width` are reserved on
-    /// the right-hand side; `status_width` may come from the dwmstatus panel.
+    /// Draw a complete bar frame. `focused_tags` is the selected client's tag
+    /// mask, used for the filled occupancy squares.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         conn: &RustConnection,
@@ -151,6 +120,7 @@ impl Bar {
         config: &Config,
         occupied: u32,
         urgent: u32,
+        focused_tags: u32,
         systray_width: u32,
         status_width: u32,
         is_selected: bool,
@@ -159,82 +129,139 @@ impl Bar {
             return Ok(());
         }
         let c = config.colors;
-        let width = monitor.bar_width;
+        let lrpad = self.lrpad();
+        let full_width = monitor.bar_width;
+        let tray = systray_width.min(full_width);
+        // Upstream's resizebarwin() excludes a right-hand tray from the bar
+        // window itself; a left-hand tray is stacked on top of the full bar.
+        let width = if config.systray_on_left {
+            full_width
+        } else {
+            full_width.saturating_sub(tray)
+        };
+        if width == 0 {
+            return Ok(());
+        }
         let height = self.height;
-        self.rect(conn, monitor.bar_window, 0, width, c.norm_bg)?;
+        let mut pixels = vec![c.norm_bg & 0x00ff_ffff; width as usize * height as usize];
+
+        let textw = |text: &str| self.text_width(text);
+        let text_box =
+            |pixels: &mut Vec<u32>, x: i32, w: u32, text: &str, fg: u32, bg: u32, invert: bool| {
+                let (box_bg, box_fg) = if invert { (fg, bg) } else { (bg, fg) };
+                FontSet::fill_rect(pixels, width, height, x, 0, w, height, box_bg);
+                if cfg!(feature = "text") {
+                    self.font
+                        .draw_text(pixels, width, height, x, 0, w, lrpad / 2, text, box_fg);
+                }
+            };
 
         let mut x = 0i32;
         for (i, &label) in config.tags.iter().enumerate() {
-            let w = self.text_width(label) + self.char_width;
-            let selected = monitor.selected_tags & (1 << i) != 0;
+            let w = textw(label) + lrpad;
+            let mask = 1u32 << i;
+            let selected = monitor.selected_tags & mask != 0;
             let (fg, bg) = if selected {
                 (c.sel_fg, c.sel_bg)
             } else {
                 (c.norm_fg, c.norm_bg)
             };
-            self.rect(conn, monitor.bar_window, x, w, bg)?;
-            self.text(
-                conn,
-                monitor.bar_window,
-                x + self.char_width as i32 / 2,
-                label,
-                fg,
-            )?;
-            if occupied & (1 << i) != 0 {
-                // Small occupancy square, matching upstream's visual affordance.
-                let color = if urgent & (1 << i) != 0 { c.sel_fg } else { fg };
-                self.rect(
-                    conn,
-                    monitor.bar_window,
-                    x + self.char_width as i32,
-                    (height / 5).max(2),
-                    color,
-                )?;
+            let invert = urgent & mask != 0;
+            text_box(&mut pixels, x, w, label, fg, bg, invert);
+
+            if occupied & mask != 0 {
+                let boxs = (lrpad / 9).max(1) as i32;
+                let boxw = (lrpad / 6 + 2).max(2);
+                let color = if invert { bg } else { fg };
+                let sx = x + boxs;
+                let sy = boxs;
+                let filled = is_selected && focused_tags & mask != 0;
+                if filled {
+                    FontSet::fill_rect(&mut pixels, width, height, sx, sy, boxw, boxw, color);
+                } else {
+                    FontSet::fill_rect(&mut pixels, width, height, sx, sy, boxw, 1, color);
+                    FontSet::fill_rect(
+                        &mut pixels,
+                        width,
+                        height,
+                        sx,
+                        sy + boxw as i32 - 1,
+                        boxw,
+                        1,
+                        color,
+                    );
+                    FontSet::fill_rect(&mut pixels, width, height, sx, sy, 1, boxw, color);
+                    FontSet::fill_rect(
+                        &mut pixels,
+                        width,
+                        height,
+                        sx + boxw as i32 - 1,
+                        sy,
+                        1,
+                        boxw,
+                        color,
+                    );
+                }
             }
             x += w as i32;
         }
 
-        let symbol = monitor.layout.symbol();
-        let sw = self.text_width(symbol) + self.char_width;
+        let symbol = monitor.layout().symbol();
+        let sw = textw(symbol) + lrpad;
+        text_box(&mut pixels, x, sw, symbol, c.norm_fg, c.norm_bg, false);
+        x += sw as i32;
+
+        // No window title: clear everything up to the status slot. The tray is
+        // stacked above this area when it is on the left.
         let status_reserved = if is_selected {
             status_width.min(width)
         } else {
             0
         };
-        let reserved = systray_width + status_reserved + config.status_gap;
-        let gap_end = width.saturating_sub(reserved);
-
-        // Clear everything to the right of the tags, then draw the layout
-        // symbol into the gap before the reserved status/tray region.
-        if gap_end > x as u32 {
-            self.rect(conn, monitor.bar_window, x, gap_end - x as u32, c.norm_bg)?;
-        }
-        self.text(
-            conn,
-            monitor.bar_window,
-            x + self.char_width as i32 / 2,
-            symbol,
-            c.norm_fg,
-        )?;
-        x += sw as i32;
-
-        // The status text is right-aligned inside its reserved slot. When a
-        // dwmstatus panel is present the panel paints over the slot itself.
-        let text_available = status_reserved.min(gap_end.saturating_sub(x as u32));
-        if is_selected && !monitor.status_text.is_empty() && text_available > 0 {
-            let status = truncate_to_width(
-                &monitor.status_text,
-                text_available / self.char_width.max(1),
+        let status_x = (width as i32 - status_reserved as i32 - STATUS_GAP as i32).max(x);
+        if status_x > x {
+            FontSet::fill_rect(
+                &mut pixels,
+                width,
+                height,
+                x,
+                0,
+                (status_x - x) as u32,
+                height,
+                c.norm_bg,
             );
-            let end = gap_end + status_reserved;
-            let tx = end.saturating_sub(self.text_width(&status)) as i32;
-            self.text(conn, monitor.bar_window, tx.max(x), &status, c.norm_fg)?;
         }
 
-        conn.change_gc(
-            self.gc,
-            &x11rb::protocol::xproto::ChangeGCAux::new().foreground(c.norm_bg),
+        if is_selected && status_reserved > 0 && !monitor.status_text.is_empty() {
+            let lpad = (lrpad / 2).saturating_sub(2);
+            self.font.draw_text(
+                &mut pixels,
+                width,
+                height,
+                status_x,
+                0,
+                status_reserved,
+                lpad,
+                &monitor.status_text,
+                c.norm_fg,
+            );
+        }
+
+        let mut image = Image::allocate_native(
+            width.min(u16::MAX as u32) as u16,
+            height as u16,
+            self.depth,
+            conn.setup(),
         )?;
+        let image_width = width.min(u16::MAX as u32) as u16;
+        for (i, &pixel) in pixels.iter().enumerate() {
+            image.put_pixel(
+                (i % image_width as usize) as u16,
+                (i / image_width as usize) as u16,
+                pixel,
+            );
+        }
+        let _ = image.put(conn, monitor.bar_window, self.gc, 0, 0)?;
         atoms.delete(conn, monitor.bar_window, atoms.net_wm_name)?;
         conn.flush()?;
         Ok(())
@@ -260,5 +287,14 @@ mod tests {
     #[test]
     fn bar_class_matches_dwmstatus_contract() {
         assert_eq!(BAR_WM_CLASS, b"dwm\0dwm\0");
+    }
+
+    #[test]
+    fn loads_nerd_font_for_bar() {
+        let config = &crate::config::DEFAULT_CONFIG;
+        let font = FontSet::load(config.font).expect("configured font must be loadable");
+        assert!(font.height > 0);
+        assert!(font.text_width("T") > 0);
+        assert!(font.text_width("  T") > font.text_width("T"));
     }
 }

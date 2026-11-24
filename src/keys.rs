@@ -37,12 +37,16 @@ pub const XK_J: u32 = 0x006a;
 pub const XK_K: u32 = 0x006b;
 pub const XK_L: u32 = 0x006c;
 pub const XK_M: u32 = 0x006d;
+pub const XK_O: u32 = 0x006f;
 pub const XK_P: u32 = 0x0070;
 pub const XK_Q: u32 = 0x0071;
 pub const XK_R: u32 = 0x0072;
 pub const XK_T: u32 = 0x0074;
+pub const XK_V: u32 = 0x0076;
+pub const XK_Z: u32 = 0x007a;
 pub const XK_TAB: u32 = 0xff09;
 pub const XK_RETURN: u32 = 0xff0d;
+pub const XK_PRINT: u32 = 0xff61;
 
 pub const XF86_MON_BRIGHTNESS_DOWN: u32 = 0x1008_ff03;
 pub const XF86_MON_BRIGHTNESS_UP: u32 = 0x1008_ff02;

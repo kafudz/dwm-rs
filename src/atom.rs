@@ -14,6 +14,7 @@ pub struct Atoms {
     pub wm_transient_for: Atom,
     pub wm_protocols: Atom,
     pub wm_delete_window: Atom,
+    pub wm_take_focus: Atom,
     pub wm_state: Atom,
     pub wm_change_state: Atom,
     pub net_supported: Atom,
@@ -31,7 +32,9 @@ pub struct Atoms {
     pub net_wm_state_demands_attention: Atom,
     pub net_wm_window_type: Atom,
     pub net_wm_window_type_dock: Atom,
+    pub net_wm_window_type_dialog: Atom,
     pub net_wm_desktop: Atom,
+    pub net_close_window: Atom,
     pub net_supporting_wm_check: Atom,
     pub net_system_tray_s0: Atom,
     pub net_system_tray_opcode: Atom,
@@ -56,6 +59,7 @@ impl Atoms {
             wm_transient_for: intern(conn, b"WM_TRANSIENT_FOR")?,
             wm_protocols: intern(conn, b"WM_PROTOCOLS")?,
             wm_delete_window: intern(conn, b"WM_DELETE_WINDOW")?,
+            wm_take_focus: intern(conn, b"WM_TAKE_FOCUS")?,
             wm_state: intern(conn, b"WM_STATE")?,
             wm_change_state: intern(conn, b"WM_CHANGE_STATE")?,
             net_supported: intern(conn, b"_NET_SUPPORTED")?,
@@ -73,7 +77,9 @@ impl Atoms {
             net_wm_state_demands_attention: intern(conn, b"_NET_WM_STATE_DEMANDS_ATTENTION")?,
             net_wm_window_type: intern(conn, b"_NET_WM_WINDOW_TYPE")?,
             net_wm_window_type_dock: intern(conn, b"_NET_WM_WINDOW_TYPE_DOCK")?,
+            net_wm_window_type_dialog: intern(conn, b"_NET_WM_WINDOW_TYPE_DIALOG")?,
             net_wm_desktop: intern(conn, b"_NET_WM_DESKTOP")?,
+            net_close_window: intern(conn, b"_NET_CLOSE_WINDOW")?,
             net_supporting_wm_check: intern(conn, b"_NET_SUPPORTING_WM_CHECK")?,
             net_system_tray_s0: intern(conn, b"_NET_SYSTEM_TRAY_S0")?,
             net_system_tray_opcode: intern(conn, b"_NET_SYSTEM_TRAY_OPCODE")?,
@@ -89,13 +95,14 @@ impl Atoms {
         })
     }
 
-    /// Write a 32-bit property. `x11rb` takes raw bytes for format-32
-    /// properties, so values are serialised little-endian explicitly.
-    pub fn set_u32<C: Connection>(
+    /// Write a format-32 property with an explicit type atom. X11 format-32
+    /// values are serialised in the client's native byte order.
+    pub(crate) fn set_u32_as<C: Connection>(
         &self,
         conn: &C,
         window: Window,
         property: Atom,
+        type_: Atom,
         values: &[u32],
     ) -> Result<()> {
         let mut bytes = Vec::with_capacity(values.len() * 4);
@@ -106,7 +113,7 @@ impl Atoms {
             PropMode::REPLACE,
             window,
             property,
-            self.cardinal,
+            type_,
             32,
             values.len() as u32,
             &bytes,
@@ -114,6 +121,18 @@ impl Atoms {
         Ok(())
     }
 
+    /// CARDINAL properties: `_NET_CURRENT_DESKTOP`, work areas, etc.
+    pub fn set_u32<C: Connection>(
+        &self,
+        conn: &C,
+        window: Window,
+        property: Atom,
+        values: &[u32],
+    ) -> Result<()> {
+        self.set_u32_as(conn, window, property, self.cardinal, values)
+    }
+
+    /// ATOM properties: `_NET_SUPPORTED`, `_NET_WM_STATE`.
     pub fn set_atom<C: Connection>(
         &self,
         conn: &C,
@@ -121,7 +140,18 @@ impl Atoms {
         property: Atom,
         values: &[Atom],
     ) -> Result<()> {
-        self.set_u32(conn, window, property, values)
+        self.set_u32_as(conn, window, property, self.atom, values)
+    }
+
+    /// WINDOW properties: `_NET_ACTIVE_WINDOW`, `_NET_SUPPORTING_WM_CHECK`.
+    pub fn set_window<C: Connection>(
+        &self,
+        conn: &C,
+        window: Window,
+        property: Atom,
+        values: &[Window],
+    ) -> Result<()> {
+        self.set_u32_as(conn, window, property, self.window, values)
     }
 
     /// Write an 8-bit string property with an explicit type atom.

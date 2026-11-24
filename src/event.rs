@@ -1,9 +1,10 @@
 //! X11 event dispatch. All policy lives on `Wm`; this module only routes.
 
-use x11rb::protocol::xproto::{Atom, ConfigureWindowAux, ConnectionExt, Window};
+use x11rb::protocol::xproto::{Atom, ConfigureWindowAux, ConnectionExt, Property, Window};
 use x11rb::protocol::Event;
 
 use crate::keys::{Click, CLEANMASK, SHIFT};
+use crate::layout::LayoutKind;
 use crate::wm::Wm;
 
 pub fn dispatch(wm: &mut Wm, event: Event) {
@@ -42,8 +43,63 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
         }
         Event::ConfigureRequest(e) => {
             if let Some(key) = wm.client_key(e.window) {
-                let mon = wm.clients[key].monitor;
-                wm.arrange(mon);
+                const CW_X: u16 = 1 << 0;
+                const CW_Y: u16 = 1 << 1;
+                const CW_WIDTH: u16 = 1 << 2;
+                const CW_HEIGHT: u16 = 1 << 3;
+                const CW_BORDER: u16 = 1 << 4;
+                let mask = u16::from(e.value_mask);
+                let mon_idx = wm.clients[key].monitor;
+                let layout = wm.monitors[mon_idx].layout();
+                if mask & CW_BORDER != 0 {
+                    wm.clients[key].border_width = e.border_width;
+                    wm.send_configure_notify(key);
+                } else if wm.clients[key].is_floating || layout == LayoutKind::Floating {
+                    let origin = wm.monitors[mon_idx].full_geometry;
+                    let selected = wm.monitors[mon_idx].selected_tags;
+                    let visible = wm.clients[key].is_visible_on(selected);
+                    let client = &mut wm.clients[key];
+                    if mask & CW_X != 0 {
+                        client.geom.x = origin.x + e.x as i32;
+                    }
+                    if mask & CW_Y != 0 {
+                        client.geom.y = origin.y + e.y as i32;
+                    }
+                    if mask & CW_WIDTH != 0 {
+                        client.geom.w = e.width as u32;
+                    }
+                    if mask & CW_HEIGHT != 0 {
+                        client.geom.h = e.height as u32;
+                    }
+                    if client.is_floating
+                        && client.geom.x + client.geom.w as i32 > origin.x + origin.w as i32
+                    {
+                        client.geom.x = origin.x + (origin.w as i32 - client.geom.w as i32) / 2;
+                    }
+                    if client.is_floating
+                        && client.geom.y + client.geom.h as i32 > origin.y + origin.h as i32
+                    {
+                        client.geom.y = origin.y + (origin.h as i32 - client.geom.h as i32) / 2;
+                    }
+                    if mask & (CW_X | CW_Y) != 0 && mask & (CW_WIDTH | CW_HEIGHT) == 0 {
+                        wm.send_configure_notify(key);
+                    }
+                    if visible {
+                        let rect = wm.clients[key].geom;
+                        wm.conn
+                            .configure_window(
+                                wm.clients[key].window,
+                                &ConfigureWindowAux::new()
+                                    .x(rect.x)
+                                    .y(rect.y)
+                                    .width(rect.w)
+                                    .height(rect.h),
+                            )
+                            .ok();
+                    }
+                } else {
+                    wm.send_configure_notify(key);
+                }
                 return;
             }
             let mask = u16::from(e.value_mask);
@@ -119,21 +175,32 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
             let data = e.data.as_data32();
             if e.type_ == wm.atoms.net_system_tray_opcode {
                 let _ = wm.handle_tray_message(e.window, data);
+                return;
+            }
+            let Some(key) = wm.client_key(e.window) else {
+                return;
+            };
+            if e.type_ == wm.atoms.net_wm_state {
+                let fullscreen = wm.atoms.net_wm_state_fullscreen;
+                if data[1] == fullscreen || data[2] == fullscreen {
+                    let enabled = data[0] == 1 || (data[0] == 2 && !wm.clients[key].is_fullscreen);
+                    wm.set_fullscreen(key, enabled);
+                }
             } else if e.type_ == wm.atoms.net_active_window {
-                if let Some(key) = wm.client_key(data[0]) {
-                    wm.focus(key);
+                // Upstream does not steal focus: an activation request for a
+                // non-selected client only marks it urgent.
+                if wm.focused_client() != Some(key) && !wm.clients[key].is_urgent {
+                    wm.set_urgent(key, true);
                 }
             } else if e.type_ == wm.atoms.wm_change_state && data[0] == 1 {
                 // IconicState: hide the client on its current monitor.
-                if let Some(key) = wm.client_key(e.window) {
-                    let mon = wm.clients[key].monitor;
-                    wm.clients[key].tags = 0;
-                    wm.arrange(mon);
-                }
+                let mon = wm.clients[key].monitor;
+                wm.clients[key].tags = 0;
+                wm.arrange(mon);
             }
         }
         Event::PropertyNotify(e) => {
-            handle_property(wm, e.window, e.atom);
+            handle_property(wm, e.window, e.atom, e.state);
         }
         Event::Expose(e) => {
             if let Some(idx) = wm.monitors.iter().position(|m| m.bar_window == e.window) {
@@ -146,7 +213,16 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
             }
         }
         Event::MapNotify(e) => {
-            wm.on_status_window_change(e.window);
+            if wm
+                .systray
+                .as_ref()
+                .is_some_and(|tray| tray.is_icon(e.window))
+            {
+                wm.on_systray_icon_map(e.window);
+                let _ = wm.refresh_systray();
+            } else {
+                wm.on_status_window_change(e.window);
+            }
         }
         Event::ConfigureNotify(e) => {
             if e.window == wm.root {
@@ -159,6 +235,14 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
             if let Err(err) = wm.reload_keymap() {
                 tracing::warn!("failed to reload keymap: {err}");
             }
+        }
+        // x11rb exposes CRTC changes as fields of `ScreenChangeNotify`; there
+        // is no separate `RandrCrtcChangeNotify` event variant.
+        Event::RandrScreenChangeNotify(_) => {
+            if let Err(err) = wm.update_geometry() {
+                tracing::warn!("failed to update monitor geometry: {err}");
+            }
+            wm.draw_all_bars();
         }
         Event::MotionNotify(_)
         | Event::ButtonRelease(_)
@@ -174,11 +258,13 @@ fn handle_button(wm: &mut Wm, window: Window, button: u8, state: u16, x: i32) {
 
     if let Some(idx) = bar_idx {
         wm.focused_monitor = idx;
+        let lrpad = wm.bar.lrpad();
         let mut cursor = 0i32;
         let mut tag_mask = 0u32;
-        let mut region = Click::LayoutSymbol;
+        let mut region = Click::WinTitle;
         for (i, label) in wm.config.tags.iter().enumerate() {
-            let w = wm.bar.text_width(label) + wm.bar.char_width;
+            // Upstream uses TEXTW(), which is the Xft text extent plus lrpad.
+            let w = wm.bar.text_width(label) + lrpad;
             if x >= cursor && x < cursor + w as i32 {
                 region = Click::TagBar;
                 tag_mask = 1 << i;
@@ -186,13 +272,25 @@ fn handle_button(wm: &mut Wm, window: Window, button: u8, state: u16, x: i32) {
             }
             cursor += w as i32;
         }
-        if region == Click::LayoutSymbol {
-            let symbol = wm.monitors[idx].layout.symbol();
-            let sw = (wm.bar.text_width(symbol) + wm.bar.char_width) as i32;
-            if x < cursor + sw {
+        if region == Click::WinTitle {
+            let symbol = wm.monitors[idx].layout().symbol();
+            let sw = wm.bar.text_width(symbol) + lrpad;
+            if x < cursor + sw as i32 {
                 region = Click::LayoutSymbol;
             } else {
-                region = Click::StatusText;
+                // A right-hand tray shrinks the bar window; a left-hand tray
+                // does not. This mirrors upstream's `buttonpress()`.
+                let tray = if wm.config.systray_on_left {
+                    0
+                } else {
+                    wm.systray_width_for(idx)
+                };
+                let barw = wm.monitors[idx].bar_width.saturating_sub(tray) as i32;
+                let gap = crate::bar::STATUS_GAP as i32;
+                let statusw = wm.status_width(idx) as i32;
+                if x > barw - statusw - gap && x < barw - gap {
+                    region = Click::StatusText;
+                }
             }
         }
         let action = wm
@@ -233,7 +331,7 @@ fn handle_button(wm: &mut Wm, window: Window, button: u8, state: u16, x: i32) {
     }
 }
 
-fn handle_property(wm: &mut Wm, window: Window, atom: Atom) {
+fn handle_property(wm: &mut Wm, window: Window, atom: Atom, state: Property) {
     if window == wm.root {
         if atom == wm.atoms.wm_name || atom == wm.atoms.net_wm_name {
             wm.update_status();
@@ -241,11 +339,19 @@ fn handle_property(wm: &mut Wm, window: Window, atom: Atom) {
         return;
     }
 
-    if let Some(tray) = wm.systray.as_mut() {
-        if tray.is_icon(window) && atom == wm.atoms.xembed_info {
-            tray.dirty = true;
-            let _ = wm.refresh_systray();
-        }
+    if wm
+        .systray
+        .as_ref()
+        .is_some_and(|tray| tray.is_icon(window) && atom == wm.atoms.xembed_info)
+    {
+        wm.update_systray_icon_state(window);
+        let _ = wm.refresh_systray();
+        return;
+    }
+
+    // Upstream ignores property deletions for managed clients.
+    if state == Property::DELETE {
+        return;
     }
 
     let Some(key) = wm.client_key(window) else {
@@ -259,24 +365,24 @@ fn handle_property(wm: &mut Wm, window: Window, atom: Atom) {
             title
         };
         wm.clients[key].title = title;
+        wm.draw_all_bars();
     } else if atom == wm.atoms.wm_hints {
-        let hints = wm.atoms.get_u32(&wm.conn, window, wm.atoms.wm_hints);
-        // XWMHints: flags(0), input(1), initial_state(2), icon_pixmap(3),
-        // icon_window(4), icon_x(5), icon_y(6), icon_mask(7), window_group(8).
-        if hints.first().is_some_and(|&f| f & (1 << 8) != 0) {
-            let urgent =
-                hints.get(1).copied().unwrap_or(0) != 0 && hints.get(2).copied().unwrap_or(0) == 1;
-            wm.set_urgent(key, urgent);
-        }
+        wm.update_wm_hints(key);
+        wm.draw_all_bars();
     } else if atom == wm.atoms.wm_normal_hints {
         wm.clients[key].hints = crate::wm::read_size_hints(&wm.atoms, &wm.conn, window);
-    } else if atom == wm.atoms.net_wm_state {
-        let fullscreen = wm
+        wm.clients[key].is_fixed = wm.clients[key].hints.is_fixed();
+    } else if atom == wm.atoms.wm_transient_for {
+        let trans = wm
             .atoms
-            .get_u32(&wm.conn, window, wm.atoms.net_wm_state)
-            .contains(&wm.atoms.net_wm_state_fullscreen);
-        if fullscreen != wm.clients[key].is_fullscreen {
-            wm.set_fullscreen(key, fullscreen);
+            .get_first_u32(&wm.conn, window, wm.atoms.wm_transient_for);
+        let is_transient = trans.is_some_and(|w| wm.client_key(w).is_some());
+        if !wm.clients[key].is_floating && is_transient {
+            wm.clients[key].is_floating = true;
+            let mon = wm.clients[key].monitor;
+            wm.arrange(mon);
         }
+    } else if atom == wm.atoms.net_wm_window_type {
+        wm.update_window_type(key);
     }
 }

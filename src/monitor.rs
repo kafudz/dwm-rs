@@ -1,13 +1,15 @@
-//! Per-monitor state: geometry, tag selection, layout and focus stack.
+//! Per-monitor state: geometry, tag selection, layouts and focus stack.
 
 use x11rb::protocol::xproto::Window;
 
 use crate::layout::LayoutKind;
-use crate::util::{Rect, ALL_TAGS};
+use crate::util::Rect;
 
 pub struct Monitor {
     pub num: usize,
-    /// Screen area in root coordinates (excluding the bar).
+    /// Full output rectangle, including the bar.
+    pub full_geometry: Rect,
+    /// Work area in root coordinates (excluding the bar when shown).
     pub geometry: Rect,
     pub bar_window: Window,
     /// Whether `CreateWindow` has already been issued for `bar_window`.
@@ -20,8 +22,13 @@ pub struct Monitor {
     /// Focus order, most recently focused first.
     pub stack: Vec<usize>,
     pub selected_tags: u32,
+    /// The inactive tag set, i.e. upstream `tagset[seltags ^ 1]`.
     pub previous_tags: u32,
-    pub layout: LayoutKind,
+    /// Which of the two tag slots is active (`seltags` upstream).
+    pub selected_tagset: usize,
+    /// The two layouts remembered per monitor, as upstream's `lt[2]`.
+    pub layout_slots: [LayoutKind; 2],
+    pub selected_layout: usize,
     pub master_count: usize,
     pub master_factor: f32,
     pub status_text: String,
@@ -31,6 +38,7 @@ impl Monitor {
     pub fn new(num: usize, geometry: Rect, bar_window: Window) -> Self {
         Self {
             num,
+            full_geometry: geometry,
             geometry,
             bar_window,
             bar_created: false,
@@ -39,12 +47,51 @@ impl Monitor {
             showbar: true,
             clients: Vec::new(),
             stack: Vec::new(),
-            selected_tags: ALL_TAGS,
-            previous_tags: ALL_TAGS,
-            layout: LayoutKind::Tile,
+            selected_tags: 1,
+            previous_tags: 1,
+            selected_tagset: 0,
+            layout_slots: [LayoutKind::Tile, LayoutKind::Monocle],
+            selected_layout: 0,
             master_count: 1,
             master_factor: 0.50,
             status_text: String::new(),
+        }
+    }
+
+    /// The layout currently in use on this monitor.
+    pub fn layout(&self) -> LayoutKind {
+        self.layout_slots[self.selected_layout.min(1)]
+    }
+
+    /// Upstream `setlayout()`: choose a slot, switching slots when the
+    /// requested layout is not already selected.
+    pub fn set_layout_kind(&mut self, kind: LayoutKind) {
+        if self.layout() != kind {
+            self.selected_layout ^= 1;
+        }
+        self.layout_slots[self.selected_layout.min(1)] = kind;
+    }
+
+    /// Upstream `setlayout(NULL)`: switch to the other remembered layout.
+    pub fn toggle_layout_slot(&mut self) {
+        self.selected_layout ^= 1;
+    }
+
+    /// Recompute the work area from the full output geometry. This is
+    /// idempotent, unlike incrementally adding/removing the bar height.
+    pub fn sync_geometry(&mut self, bar_height: u32, top_bar: bool) {
+        self.bar_width = self.full_geometry.w;
+        self.bar_y = if top_bar {
+            self.full_geometry.y
+        } else {
+            self.full_geometry.y + self.full_geometry.h as i32 - bar_height as i32
+        };
+        self.geometry = self.full_geometry;
+        if self.showbar {
+            if top_bar {
+                self.geometry.y += bar_height as i32;
+            }
+            self.geometry.h = self.geometry.h.saturating_sub(bar_height);
         }
     }
 
@@ -92,5 +139,17 @@ mod tests {
         m.detach(3);
         assert_eq!(m.stack, vec![1, 2]);
         assert_eq!(m.clients, vec![1, 2]);
+    }
+
+    #[test]
+    fn geometry_sync_is_idempotent() {
+        let mut m = Monitor::new(0, Rect::new(0, 0, 800, 600), 1);
+        m.sync_geometry(29, true);
+        assert_eq!(m.geometry, Rect::new(0, 29, 800, 571));
+        m.sync_geometry(29, true);
+        assert_eq!(m.geometry, Rect::new(0, 29, 800, 571));
+        m.showbar = false;
+        m.sync_geometry(29, true);
+        assert_eq!(m.geometry, Rect::new(0, 0, 800, 600));
     }
 }

@@ -16,6 +16,7 @@ pub mod bar;
 pub mod client;
 pub mod config;
 pub mod event;
+pub mod font;
 pub mod keys;
 pub mod layout;
 pub mod monitor;

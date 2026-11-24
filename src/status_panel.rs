@@ -50,13 +50,16 @@ pub fn panel_width(bar_y: i32, bar_height: u32, panels: &[PanelWindow]) -> u32 {
     width
 }
 
-/// Effective status width: the panel width when present, otherwise the width
-/// of the root-window status text including its padding.
-pub fn effective_status_width(text_width: u32, char_width: u32, panel_width: u32) -> u32 {
+/// Space reserved for the status text or panel.
+///
+/// Upstream `statuswidth()` returns the panel width when present, otherwise
+/// `TEXTW(stext) - lrpad / 2 + 2`. Since `TEXTW` is text width plus `lrpad`,
+/// this is `text_width + lrpad / 2 + 2` for a proportional or fixed font.
+pub fn effective_status_width(text_width: u32, lrpad: u32, panel_width: u32) -> u32 {
     if panel_width > 0 {
         return panel_width;
     }
-    text_width.saturating_sub(char_width / 2).saturating_add(2)
+    text_width.saturating_add(lrpad / 2).saturating_add(2)
 }
 
 /// Resolve the status text drawn on the bar.
@@ -117,8 +120,8 @@ mod tests {
 
     #[test]
     fn panel_width_wins_over_text_width() {
-        assert_eq!(effective_status_width(400, 8, 260), 260);
-        assert_eq!(effective_status_width(400, 8, 0), 398);
+        assert_eq!(effective_status_width(400, 16, 260), 260);
+        assert_eq!(effective_status_width(400, 16, 0), 410);
     }
 
     #[test]
