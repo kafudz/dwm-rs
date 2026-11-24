@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+    tags: ['v*']
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  build:
+    runs-on: docker
+    container:
+      image: codeberg.org/forgejo-contrib/rust:1.82-bookworm
+    steps:
+      - name: Checkout
+        uses: https://codeberg.org/actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            libxcb1-dev libxcb-randr0-dev pkg-config ca-certificates
+
+      - name: Rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Build
+        run: cargo build --release --all-features
+
+      - name: Test
+        run: cargo test --all-features
+
+      - name: Verify unsafe boundary
+        run: |
+          set -e
+          HITS=$(grep -rln 'unsafe' src/ | grep -v '^src/systray/xcb_bridge.rs$' || true)
+          if [ -n "$HITS" ]; then
+            echo "::error::unsafe code found outside xcb_bridge.rs:"
+            echo "$HITS"
+            exit 1
+          fi
+          echo "unsafe boundary intact"
+
+  audit:
+    runs-on: docker
+    container:
+      image: codeberg.org/forgejo-contrib/rust:1.82-bookworm
+    steps:
+      - name: Checkout
+        uses: https://codeberg.org/actions/checkout@v4
+
+      - name: cargo-deny
+        run: |
+          cargo install cargo-deny --locked
+          cargo deny check advisories licenses
+
+      - name: cargo-audit
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
