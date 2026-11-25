@@ -11,7 +11,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, NotifyMask as RandrNotifyMask};
 use x11rb::protocol::xproto::{
     ButtonIndex, ChangeWindowAttributesAux, ConfigureNotifyEvent, ConfigureWindowAux,
-    ConnectionExt, EventMask, GrabMode, InputFocus, MapState, ModMask, StackMode, Window,
+    ConnectionExt, EventMask, GrabMode, GrabStatus, InputFocus, MapState, ModMask, StackMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -1262,6 +1262,22 @@ impl Wm {
             client.geom.x = (area.x + (area.w as i32 - client.geom.w as i32) / 2).max(area.x);
             client.geom.y = (area.y + (area.h as i32 - client.geom.h as i32) / 2).max(area.y);
             client.remember_floating_geom();
+            // `arrange` skips floating clients, so push the restored geometry
+            // to the X window here (upstream calls `resize()`); otherwise the
+            // window stays at its tiled rectangle while `geom` says otherwise.
+            let (window, g, bw) = (client.window, client.geom, client.border_width);
+            self.conn
+                .configure_window(
+                    window,
+                    &ConfigureWindowAux::new()
+                        .x(g.x)
+                        .y(g.y)
+                        .width(g.w)
+                        .height(g.h)
+                        .border_width(bw as u32),
+                )
+                .ok();
+            self.send_configure_notify(key);
         }
         self.arrange(mon_idx);
     }
@@ -2375,7 +2391,9 @@ impl Wm {
         }
         let floating = self.clients[key].is_floating
             || self.monitors[mon_idx].layout() == LayoutKind::Floating;
-        if self
+        // A failed grab (e.g. `AlreadyGrabbed`) must not enter the nested loop:
+        // no ButtonRelease would ever arrive and the WM would hang.
+        let grabbed = self
             .conn
             .grab_pointer(
                 false,
@@ -2387,8 +2405,10 @@ impl Wm {
                 x11rb::NONE,
                 x11rb::CURRENT_TIME,
             )
-            .is_err()
-        {
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.status == GrabStatus::SUCCESS);
+        if !grabbed {
             return;
         }
         let mut last = Instant::now();
@@ -2465,7 +2485,9 @@ impl Wm {
         let floating = self.clients[key].is_floating
             || self.monitors[mon_idx].layout() == LayoutKind::Floating;
         let hints = self.clients[key].hints;
-        if self
+        // A failed grab (e.g. `AlreadyGrabbed`) must not enter the nested loop:
+        // no ButtonRelease would ever arrive and the WM would hang.
+        let grabbed = self
             .conn
             .grab_pointer(
                 false,
@@ -2477,8 +2499,10 @@ impl Wm {
                 x11rb::NONE,
                 x11rb::CURRENT_TIME,
             )
-            .is_err()
-        {
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.status == GrabStatus::SUCCESS);
+        if !grabbed {
             return;
         }
         let mut last = Instant::now();
