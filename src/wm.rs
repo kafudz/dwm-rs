@@ -2411,49 +2411,62 @@ impl Wm {
         if !grabbed {
             return;
         }
-        let mut last = Instant::now();
-        let interval = if cfg!(feature = "refresh-rate") {
-            Duration::from_millis(1000 / self.config.refresh_rate.max(1) as u64)
-        } else {
-            Duration::ZERO
-        };
-        while let Ok(evt) = self.conn.wait_for_event() {
-            match evt {
-                x11rb::protocol::Event::MotionNotify(e) => {
-                    let Some(c) = self.clients.get_mut(key) else {
-                        break;
-                    };
-                    if last.elapsed() < interval {
-                        continue;
-                    }
-                    last = Instant::now();
-                    let mut x = start.x + (e.root_x as i32 - px);
-                    let mut y = start.y + (e.root_y as i32 - py);
-                    let bw = c.border_width as i32;
-                    let right_edge = area.x + area.w as i32 - (c.geom.w as i32 + 2 * bw);
-                    let bottom_edge = area.y + area.h as i32 - (c.geom.h as i32 + 2 * bw);
-                    if (x - area.x).abs() < self.config.snap {
-                        x = area.x;
-                    } else if (x - right_edge).abs() < self.config.snap {
-                        x = right_edge;
-                    }
-                    if (y - area.y).abs() < self.config.snap {
-                        y = area.y;
-                    } else if (y - bottom_edge).abs() < self.config.snap {
-                        y = bottom_edge;
-                    }
-                    c.geom.x = x;
-                    c.geom.y = y;
-                    if floating {
-                        c.remember_floating_geom();
-                    }
-                    self.conn
-                        .configure_window(win, &ConfigureWindowAux::new().x(x).y(y))
-                        .ok();
+                // Smooth dragging: never sleep or drop motion events. Each wake-up
+        // drains every queued event, keeps only the newest pointer position
+        // and applies it once, so the window tracks the cursor with no
+        // backlog. The final position is applied even when the release
+        // arrives in the same batch, and every move is flushed immediately.
+        let mut released = false;
+        while !released {
+            let Ok(first) = self.conn.wait_for_event() else {
+                break;
+            };
+            let mut motion = None;
+            let mut next = Some(first);
+            while let Some(evt) = next.take() {
+                match evt {
+                    x11rb::protocol::Event::MotionNotify(e) => motion = Some(e),
+                    x11rb::protocol::Event::ButtonRelease(_) => released = true,
+                    other => self.deferred_events.push_back(other),
                 }
-                x11rb::protocol::Event::ButtonRelease(_) => break,
-                other => self.deferred_events.push_back(other),
+                if released {
+                    break;
+                }
+                next = self.conn.poll_for_event().ok().flatten();
             }
+            let Some(e) = motion else {
+                continue;
+            };
+            let Some(c) = self.clients.get_mut(key) else {
+                break;
+            };
+            let mut x = start.x + (e.root_x as i32 - px);
+            let mut y = start.y + (e.root_y as i32 - py);
+            let bw = c.border_width as i32;
+            let right_edge = area.x + area.w as i32 - (c.geom.w as i32 + 2 * bw);
+            let bottom_edge = area.y + area.h as i32 - (c.geom.h as i32 + 2 * bw);
+            if (x - area.x).abs() < self.config.snap {
+                x = area.x;
+            } else if (x - right_edge).abs() < self.config.snap {
+                x = right_edge;
+            }
+            if (y - area.y).abs() < self.config.snap {
+                y = area.y;
+            } else if (y - bottom_edge).abs() < self.config.snap {
+                y = bottom_edge;
+            }
+            if x == c.geom.x && y == c.geom.y {
+                continue;
+            }
+            c.geom.x = x;
+            c.geom.y = y;
+            if floating {
+                c.remember_floating_geom();
+            }
+            self.conn
+                .configure_window(win, &ConfigureWindowAux::new().x(x).y(y))
+                .ok();
+            let _ = self.conn.flush();
         }
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
         let _ = self.conn.flush();
