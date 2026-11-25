@@ -199,7 +199,14 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                 }
                 return;
             }
-            handle_button(wm, e.event, e.detail, u16::from(e.state), e.event_x as i32);
+            handle_button(
+                wm,
+                e.event,
+                e.detail,
+                u16::from(e.state),
+                e.event_x as i32,
+                e.time,
+            );
         }
         Event::ClientMessage(e) => {
             let data = e.data.as_data32();
@@ -293,7 +300,14 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
     }
 }
 
-fn handle_button(wm: &mut Wm, window: Window, button: u8, state: u16, x: i32) {
+fn handle_button(
+    wm: &mut Wm,
+    window: Window,
+    button: u8,
+    state: u16,
+    x: i32,
+    time: x11rb::protocol::xproto::Timestamp,
+) {
     let mods = state & CLEANMASK;
     let bar_idx = wm.monitors.iter().position(|m| m.bar_window == window);
 
@@ -359,12 +373,13 @@ fn handle_button(wm: &mut Wm, window: Window, button: u8, state: u16, x: i32) {
     }
 
     if let Some(key) = wm.client_key(window) {
-        // Upstream `buttonpress()`: focus the clicked client, then replay the
-        // click that the click-to-focus grab froze so the application gets it.
+        // Upstream `buttonpress()`: focus the clicked client, run any
+        // modifier+button action while the passive grab is still active, and
+        // only then replay the click that the click-to-focus grab froze.
+        // Replaying before `movemouse()`/`resizemouse()` releases the grab too
+        // early, so the WM never sees ButtonRelease and hangs in its nested
+        // event loop.
         wm.focus(key);
-        wm.conn
-            .allow_events(Allow::REPLAY_POINTER, x11rb::CURRENT_TIME)
-            .ok();
         let action = wm
             .config
             .buttons
@@ -374,6 +389,7 @@ fn handle_button(wm: &mut Wm, window: Window, button: u8, state: u16, x: i32) {
         if let Some(action) = action {
             wm.execute(action);
         }
+        wm.conn.allow_events(Allow::REPLAY_POINTER, time).ok();
     }
 }
 

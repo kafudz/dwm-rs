@@ -143,7 +143,10 @@ impl Systray {
             &0u32.to_ne_bytes(),
         )?;
         conn.map_window(window)?;
-        conn.set_selection_owner(atoms.net_system_tray_s0, window, x11rb::CURRENT_TIME)?;
+        // x11rb's generated signature is (owner, selection, time). Reversing
+        // owner and selection makes X reply BadWindow and silently disables
+        // the tray.
+        conn.set_selection_owner(window, atoms.net_system_tray_s0, x11rb::CURRENT_TIME)?;
         conn.flush()?;
         let owner = conn
             .get_selection_owner(atoms.net_system_tray_s0)?
