@@ -226,6 +226,14 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                 e.event_x as i32,
                 e.time,
             );
+            // Unfocused clients carry a SYNC click-to-focus grab, which freezes
+            // the pointer for the whole display until the WM releases it.
+            // `handle_button` only replays on the happy path (the window is
+            // still a managed client). If the client vanished, or the press
+            // took any other branch, the pointer would stay frozen and the
+            // desktop would look hung. Replaying is a no-op when nothing is
+            // frozen, so always release here.
+            wm.conn.allow_events(Allow::REPLAY_POINTER, e.time).ok();
         }
         Event::ClientMessage(e) => {
             let data = e.data.as_data32();
