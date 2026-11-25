@@ -12,7 +12,26 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
         Event::MapRequest(e) => {
             let _ = wm.manage(e.window);
         }
+        Event::ResizeRequest(e) => {
+            let config = wm.config;
+            let resized = wm
+                .systray
+                .as_mut()
+                .is_some_and(|tray| tray.handle_resize_request(e.window, e.width, e.height, config));
+            if resized {
+                let _ = wm.refresh_systray();
+                wm.draw_all_bars();
+            }
+        }
         Event::UnmapNotify(e) => {
+            if wm
+                .systray
+                .as_mut()
+                .is_some_and(|tray| tray.on_icon_unmap(e.window))
+            {
+                let _ = wm.refresh_systray();
+                return;
+            }
             // Managed clients are by far the common case; checking the reverse
             // index first avoids classifying every client unmap as a possible
             // dwmstatus window.

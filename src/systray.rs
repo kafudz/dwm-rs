@@ -302,6 +302,40 @@ impl Systray {
         Ok(())
     }
 
+    /// Port of upstream `resizerequest()`/`updatesystrayicongeom()`: icons are
+    /// selected with `ResizeRedirect`, so their own resize requests never take
+    /// effect unless the tray applies them. Returns true when `window` is a
+    /// docked icon whose size was updated.
+    pub fn handle_resize_request(
+        &mut self,
+        window: Window,
+        width: u16,
+        height: u16,
+        config: &Config,
+    ) -> bool {
+        let Some(icon) = self.icons.iter_mut().find(|i| i.window == window) else {
+            return false;
+        };
+        let (w, h) = compute_icon_size(width, height, config.systray_icon_size);
+        icon.width = w;
+        icon.height = h;
+        self.dirty = true;
+        true
+    }
+
+    /// Upstream's `unmapnotify()` kludge: icons sometimes unmap themselves
+    /// without being destroyed. Returns true (and schedules a re-layout, which
+    /// maps the icon again) when an icon that should be visible went away.
+    pub fn on_icon_unmap(&mut self, window: Window) -> bool {
+        match self.icons.iter().find(|i| i.window == window) {
+            Some(icon) if icon.active => {
+                self.dirty = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn undock(&mut self, window: Window) {
         self.icons.retain(|i| i.window != window);
         self.dirty = true;
