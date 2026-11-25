@@ -5,6 +5,9 @@ use x11rb::protocol::xproto::Window;
 use crate::layout::LayoutKind;
 use crate::util::{Rect, NUM_TAGS, TAGMASK};
 
+/// `(has_arrange, raised client, tiled order, bar window, bar visibility)`
+pub(crate) type RestackSignature = (bool, Option<usize>, Vec<usize>, Window, bool);
+
 /// Settings every workspace (tag) keeps for itself, as in dwm's `pertag` patch.
 /// The matching fields on [`Monitor`] always hold the *active* workspace's
 /// values; they are saved here when leaving it and restored when entering one.
@@ -31,6 +34,9 @@ pub struct Monitor {
     /// Last bar geometry and map state actually applied to X, so repeated
     /// layout/tag passes do not generate another Configure/MapNotify storm.
     pub(crate) bar_applied: Option<(Rect, bool)>,
+    /// Last stacking order actually applied to X. Repeating the same order on
+    /// every layout pass generated a ConfigureNotify storm.
+    pub(crate) restack_applied: Option<RestackSignature>,
     pub showbar: bool,
     /// Every client assigned to this monitor, in insertion order.
     pub clients: Vec<usize>,
@@ -65,6 +71,7 @@ impl Monitor {
             bar_width: geometry.w,
             bar_y: geometry.y,
             bar_applied: None,
+            restack_applied: None,
             showbar: true,
             clients: Vec::new(),
             stack: Vec::new(),

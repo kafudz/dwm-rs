@@ -1410,47 +1410,65 @@ impl Wm {
 
     /// Port of upstream `restack()`: keep tiled clients below the bar in focus
     /// order, and raise a floating selection above everything else.
-    pub(crate) fn restack(&self, mon_idx: usize) {
+    pub(crate) fn restack(&mut self, mon_idx: usize) {
         let Some(mon) = self.monitors.get(mon_idx) else {
             return;
         };
         let layout = mon.layout();
-        if let Some(key) = self.focused_client().filter(|&key| {
+        let selected_tags = mon.selected_tags;
+        let bar_window = mon.bar_window;
+        let showbar = mon.showbar;
+        let has_arrange = layout.has_arrange();
+        let focused = self.focused_client().filter(|&key| {
             self.clients
                 .get(key)
-                .is_some_and(|c| c.monitor == mon_idx && c.is_visible_on(mon.selected_tags))
-        }) {
-            let selected = self.clients.get(key).is_some_and(|c| c.is_floating);
-            if selected || !layout.has_arrange() {
-                self.conn
-                    .configure_window(
-                        self.clients[key].window,
-                        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                    )
-                    .ok();
-            }
-        }
-        if !layout.has_arrange() {
+                .is_some_and(|c| c.monitor == mon_idx && c.is_visible_on(selected_tags))
+        });
+        let raised = focused
+            .filter(|&key| !has_arrange || self.clients.get(key).is_some_and(|c| c.is_floating));
+        let tiled: Vec<usize> = if has_arrange {
+            mon.stack
+                .iter()
+                .copied()
+                .filter(|&key| {
+                    self.clients.get(key).is_some_and(|c| {
+                        !c.is_floating && c.is_visible_on(selected_tags) && !c.is_fullscreen
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let signature = (has_arrange, raised, tiled.clone(), bar_window, showbar);
+        if self.monitors[mon_idx].restack_applied.as_ref() == Some(&signature) {
             return;
         }
-        let mut sibling = mon.bar_window;
-        for &key in &mon.stack {
-            let Some(client) = self.clients.get(key) else {
-                continue;
-            };
-            if client.is_floating || !client.is_visible_on(mon.selected_tags) {
-                continue;
-            }
+
+        if let Some(key) = raised {
             self.conn
                 .configure_window(
-                    client.window,
+                    self.clients[key].window,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                )
+                .ok();
+        }
+        if !has_arrange {
+            self.monitors[mon_idx].restack_applied = Some(signature);
+            return;
+        }
+        let mut sibling = bar_window;
+        for &key in &tiled {
+            self.conn
+                .configure_window(
+                    self.clients[key].window,
                     &ConfigureWindowAux::new()
                         .sibling(sibling)
                         .stack_mode(StackMode::BELOW),
                 )
                 .ok();
-            sibling = client.window;
+            sibling = self.clients[key].window;
         }
+        self.monitors[mon_idx].restack_applied = Some(signature);
     }
 
     /// Send the synthetic `ConfigureNotify` upstream uses to tell a tiled or
@@ -2179,6 +2197,12 @@ impl Wm {
                 mon.current_tag = old.current_tag;
                 mon.status_text = old.status_text.clone();
                 mon.showbar = old.showbar;
+                if old.full_geometry == rect {
+                    // An unchanged output keeps its applied caches; otherwise
+                    // the first arrange after hotplug would reconfigure it.
+                    mon.bar_applied = old.bar_applied;
+                    mon.restack_applied = old.restack_applied.clone();
+                }
             }
             monitors.push(mon);
         }
