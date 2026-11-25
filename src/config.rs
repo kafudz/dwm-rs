@@ -74,6 +74,9 @@ pub struct Config {
     pub show_systray: bool,
     /// `None` means "follow the selected monitor"; `Some(n)` pins to monitor n.
     pub systray_pinning: Option<usize>,
+    /// Place the tray immediately left of the dwmstatus right panel. With the
+    /// volume glyph first in that panel, this puts the tray to the left of the
+    /// volume status icon.
     pub systray_on_left: bool,
     pub systray_spacing: u32,
     pub systray_icon_size: u32,

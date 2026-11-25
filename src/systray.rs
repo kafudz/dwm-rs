@@ -408,7 +408,8 @@ impl Systray {
         let mut x = mon.x + mon.w as i32 - total as i32;
         if config.systray_on_left && is_selected {
             // `systrayonleft` means left of the dwmstatus panel, not left of
-            // the monitor. Reserve the panel/text width before the tray.
+            // the monitor. The volume glyph is the panel's first segment, so
+            // the tray ends immediately before the volume status icon.
             x -= status_width.min(mon.w) as i32;
             x = x.max(mon.x);
         }

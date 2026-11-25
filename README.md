@@ -29,7 +29,8 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
   root-window status text, top/bottom toggle, systray area reservation
 - Systray/XEmbed: `_NET_SYSTEM_TRAY_S0` ownership, `MANAGER` announcement,
   XEmbed dock requests, icon reparenting/layout, pinning/spacing/icon-size
-  options
+  options. The tray ends immediately before the volume status icon in the
+  dwmstatus right panel.
 - Multi-monitor via RandR (active-monitor discovery with connected-output/CRTC
   fallback, cloned-output de-duplication, hotplug, per-monitor tags)
 - Mouse move/resize with snap and the upstream `refreshrate` throttle
