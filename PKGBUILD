@@ -15,10 +15,12 @@ optdepends=(
 )
 provides=("$_pkgname")
 conflicts=("$_pkgname")
-options=('!debug')
+# Cargo's release profile already strips the binary. Letting makepkg strip it
+# again produces a different file than the build we validate locally.
+options=('!strip' '!debug')
 
 # Override to build from a local clone (committed state only), e.g.:
-#   _repo=file:///home/koi/dwm makepkg -sri
+#   _repo=file:///home/koi/Codeberg/dwm makepkg -sri
 _repo=${_repo:-https://codeberg.org/kafudz/dwm.git}
 source=("$pkgname::git+$_repo#branch=main")
 sha256sums=('SKIP')
@@ -32,14 +34,20 @@ build() {
   cd "$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo build --locked --release --all-features
+  # makepkg injects --remap-path-prefix through RUSTFLAGS when its `debug`
+  # option is on. That changes the binary even though Cargo already strips it.
+  unset RUSTFLAGS DEBUG_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+  # Default features are the validated upstream-equivalent set. --all-features
+  # only adds aliases and produces a different binary than local validation.
+  cargo build --locked --release
 }
 
 check() {
   cd "$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo test --locked --release --all-features
+  unset RUSTFLAGS DEBUG_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+  cargo test --locked --release
 }
 
 package() {
