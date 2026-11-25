@@ -308,7 +308,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     snap: 32,
     show_bar: true,
     top_bar: true,
-    bar_height: 29,
+    bar_height: 30,
     status_gap: 12,
     font: "JetBrainsMono Nerd Font:size=12",
     workspace_font: "Cairo:size=17",
