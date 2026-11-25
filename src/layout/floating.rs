@@ -1,4 +1,4 @@
-//! Floating layout: honour the client's stored geometry, but keep it reachable.
+//! Floating layout: restore each client's original geometry, but keep it reachable.
 
 use slab::Slab;
 
@@ -8,7 +8,7 @@ use crate::util::{clamp_i32, Rect};
 pub fn floating_rects(area: Rect, keys: &[usize], clients: &Slab<Client>) -> Vec<Rect> {
     keys.iter()
         .map(|&k| {
-            let g = clients[k].geom;
+            let g = clients[k].floating_geom;
             let w = g.w.min(area.w).max(1);
             let h = g.h.min(area.h).max(1);
             Rect::new(
@@ -33,6 +33,19 @@ mod tests {
         assert_eq!(
             floating_rects(area, &[k], &clients),
             vec![Rect::new(0, 20, 1000, 700)]
+        );
+    }
+
+    #[test]
+    fn restores_original_size_after_tiling() {
+        let area = Rect::new(0, 20, 1000, 700);
+        let mut clients = Slab::new();
+        let mut client = Client::test(1, Rect::new(100, 100, 320, 240));
+        client.geom = Rect::new(0, 20, 500, 680);
+        let k = clients.insert(client);
+        assert_eq!(
+            floating_rects(area, &[k], &clients),
+            vec![Rect::new(100, 100, 320, 240)]
         );
     }
 }

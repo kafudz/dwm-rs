@@ -83,8 +83,8 @@ pub fn arrange(ctx: &LayoutContext<'_>) -> Vec<(usize, Rect)> {
         LayoutKind::Monocle => {
             vec![monocle::monocle_rect(area).inset_border(ctx.border_px); visible.len()]
         }
-        // Floating rectangles come straight from the client's stored X
-        // geometry, which already includes its border.
+        // Floating rectangles restore the size from before tiling, so every
+        // window keeps its original dimensions when this layout is selected.
         LayoutKind::Floating => floating::floating_rects(area, &visible, ctx.clients),
     };
 
@@ -100,5 +100,23 @@ mod tests {
         assert_eq!(LayoutKind::Tile.symbol(), "  T");
         assert_eq!(LayoutKind::Floating.symbol(), "  F");
         assert_eq!(LayoutKind::Monocle.symbol(), "  M");
+    }
+
+    #[test]
+    fn floating_layout_restores_original_size() {
+        let mut monitor = Monitor::new(0, Rect::new(0, 20, 1000, 700), 0);
+        monitor.set_layout_kind(LayoutKind::Floating);
+        let mut client = Client::test(1, Rect::new(100, 100, 320, 240));
+        client.geom = Rect::new(0, 20, 500, 680);
+        let mut clients = Slab::new();
+        let key = clients.insert(client);
+        monitor.clients.push(key);
+
+        let ctx = LayoutContext {
+            monitor: &monitor,
+            clients: &clients,
+            border_px: 1,
+        };
+        assert_eq!(arrange(&ctx), vec![(key, Rect::new(100, 100, 320, 240))]);
     }
 }

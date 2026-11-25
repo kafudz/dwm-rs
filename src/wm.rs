@@ -705,6 +705,8 @@ impl Wm {
                     .ok();
             }
         }
+        // Tiling will overwrite `geom`; keep the mapped size for floating mode.
+        self.clients[key].remember_floating_geom();
         match self.conn.map_window(window) {
             Ok(_) => self.clients[key].is_mapped = true,
             Err(err) => tracing::warn!("failed to map {window:#x}: {err}"),
@@ -1246,14 +1248,20 @@ impl Wm {
         }
         let mon_idx = self.clients[key].monitor;
         let is_fixed = self.clients[key].is_fixed;
+        let floating_geom = self.clients[key].floating_geom;
         let client = &mut self.clients[key];
         client.is_floating = !client.is_floating || is_fixed;
         if client.is_floating {
             let Some(area) = self.monitors.get(mon_idx).map(|m| m.geometry) else {
                 return;
             };
+            // Restore the size from before tiling instead of floating the
+            // tiled rectangle, then centre that original window.
+            client.geom.w = floating_geom.w.max(1);
+            client.geom.h = floating_geom.h.max(1);
             client.geom.x = (area.x + (area.w as i32 - client.geom.w as i32) / 2).max(area.x);
             client.geom.y = (area.y + (area.h as i32 - client.geom.h as i32) / 2).max(area.y);
+            client.remember_floating_geom();
         }
         self.arrange(mon_idx);
     }
@@ -2341,6 +2349,8 @@ impl Wm {
                 start = c.geom;
             }
         }
+        let floating = self.clients[key].is_floating
+            || self.monitors[mon_idx].layout() == LayoutKind::Floating;
         if self
             .conn
             .grab_pointer(
@@ -2390,6 +2400,9 @@ impl Wm {
                     }
                     c.geom.x = x;
                     c.geom.y = y;
+                    if floating {
+                        c.remember_floating_geom();
+                    }
                     self.conn
                         .configure_window(win, &ConfigureWindowAux::new().x(x).y(y))
                         .ok();
@@ -2406,9 +2419,9 @@ impl Wm {
         let Some(key) = self.focused_client() else {
             return;
         };
-        let (win, mut start) = {
+        let (win, mut start, mon_idx) = {
             let c = &self.clients[key];
-            (c.window, c.geom)
+            (c.window, c.geom, c.monitor)
         };
         let Some(ptr) = self
             .conn
@@ -2425,6 +2438,8 @@ impl Wm {
                 start = c.geom;
             }
         }
+        let floating = self.clients[key].is_floating
+            || self.monitors[mon_idx].layout() == LayoutKind::Floating;
         let hints = self.clients[key].hints;
         if self
             .conn
@@ -2468,6 +2483,9 @@ impl Wm {
                     };
                     c.geom.w = rect.w;
                     c.geom.h = rect.h;
+                    if floating {
+                        c.remember_floating_geom();
+                    }
                     self.conn
                         .configure_window(
                             win,

@@ -62,10 +62,11 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                     return;
                 };
                 let layout = mon.layout();
+                let floating = wm.clients[key].is_floating || layout == LayoutKind::Floating;
                 if mask & CW_BORDER != 0 {
                     wm.clients[key].border_width = e.border_width;
                     wm.send_configure_notify(key);
-                } else if wm.clients[key].is_floating || layout == LayoutKind::Floating {
+                } else if floating {
                     let area = mon.geometry;
                     let selected = mon.selected_tags;
                     let visible = wm.clients[key].is_visible_on(selected);
@@ -92,6 +93,7 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                     if client.is_floating && client.geom.y + client.geom.h as i32 + bw > max_y {
                         client.geom.y = area.y + (area.h as i32 - (client.geom.h as i32 + bw)) / 2;
                     }
+                    client.remember_floating_geom();
                     if mask & (CW_X | CW_Y) != 0 && mask & (CW_WIDTH | CW_HEIGHT) == 0 {
                         wm.send_configure_notify(key);
                     }

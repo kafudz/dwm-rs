@@ -99,6 +99,9 @@ pub struct Client {
     pub window: Window,
     /// Current X geometry, border included.
     pub geom: Rect,
+    /// Geometry remembered for floating mode. Tiling overwrites `geom`, so this
+    /// keeps the size the window originally had when it was mapped.
+    pub floating_geom: Rect,
     /// Geometry to restore after leaving fullscreen.
     pub restore_geom: Option<Rect>,
     /// Current X border width (`c->bw` upstream).
@@ -133,6 +136,7 @@ impl Client {
         Self {
             window,
             geom,
+            floating_geom: geom,
             restore_geom: None,
             border_width: 1,
             restore_floating: false,
@@ -156,6 +160,11 @@ impl Client {
 
     pub fn is_visible_on(&self, selected_tags: u32) -> bool {
         self.tags & selected_tags != 0
+    }
+
+    /// Remember the current geometry as the one floating mode restores.
+    pub fn remember_floating_geom(&mut self) {
+        self.floating_geom = self.geom;
     }
 
     #[cfg(test)]

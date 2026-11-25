@@ -21,7 +21,8 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
 - Nine tags with per-monitor selection, focus stack, and all four tag
   operations (view, toggle-view, tag, toggle-tag)
 - Tile / floating / monocle layouts with `nmaster`, `mfact`, and zoom; `NextLayout`
-  cycles through all three configured layouts
+  cycles through all three configured layouts. Floating restores each window's
+  original size, and moves/resizes made while floating are remembered
 - Focus-follows-mouse, keyboard focus navigation, urgency hints
 - Fullscreen with EWMH state and geometry restore, floating toggle, kill client
 - Bar: clickable tag blocks with occupancy/urgency indicators, layout symbol,
