@@ -31,6 +31,8 @@ pub struct Icon {
     pub active: bool,
 }
 
+type AppliedLayout = (usize, Rect, u32, Vec<(Window, u32, u32, bool)>);
+
 #[derive(Debug)]
 pub struct Systray {
     pub window: Window,
@@ -38,6 +40,9 @@ pub struct Systray {
     pub failed: bool,
     /// Set when a dock request arrives and icons need re-laying out.
     pub dirty: bool,
+    /// Last geometry/icon set applied to X, so refresh after a layout or tag
+    /// change does not generate another Configure/MapNotify storm.
+    applied: Option<AppliedLayout>,
 }
 
 /// Serialise a 32-bit `ClientMessage` event for `x11rb::send_event`.
@@ -151,6 +156,7 @@ impl Systray {
                 icons: Vec::new(),
                 failed: true,
                 dirty: false,
+                applied: None,
             }));
         }
 
@@ -167,6 +173,7 @@ impl Systray {
             icons: Vec::new(),
             failed: false,
             dirty: true,
+            applied: None,
         }))
     }
 
@@ -359,6 +366,7 @@ impl Systray {
         if self.failed || !config.show_systray {
             conn.unmap_window(self.window)?;
             conn.flush()?;
+            self.applied = None;
             return Ok(());
         }
         let target_idx = self.target_monitor_index(monitors, focused, config);
@@ -373,14 +381,28 @@ impl Systray {
         }) else {
             conn.unmap_window(self.window)?;
             conn.flush()?;
+            self.applied = None;
             return Ok(());
         };
         if !showbar {
             conn.unmap_window(self.window)?;
             conn.flush()?;
+            self.applied = None;
             return Ok(());
         }
         let is_selected = target_idx == Some(focused);
+        let signature = (
+            target_idx.unwrap_or(usize::MAX),
+            mon,
+            status_width,
+            self.icons
+                .iter()
+                .map(|i| (i.window, i.width, i.height, i.active))
+                .collect::<Vec<_>>(),
+        );
+        if !self.dirty && self.applied.as_ref() == Some(&signature) {
+            return Ok(());
+        }
 
         let total = self.width(config).min(mon.w.max(1)).max(1);
         let mut x = mon.x + mon.w as i32 - total as i32;
@@ -426,6 +448,7 @@ impl Systray {
         }
         conn.flush()?;
         self.dirty = false;
+        self.applied = Some(signature);
         Ok(())
     }
 
@@ -475,6 +498,7 @@ mod tests {
             ],
             failed: false,
             dirty: false,
+            applied: None,
         };
         assert_eq!(tray.width(config), 2 * config.systray_spacing + 16);
     }

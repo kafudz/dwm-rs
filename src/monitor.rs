@@ -28,6 +28,9 @@ pub struct Monitor {
     pub bar_created: bool,
     pub bar_width: u32,
     pub bar_y: i32,
+    /// Last bar geometry and map state actually applied to X, so repeated
+    /// layout/tag passes do not generate another Configure/MapNotify storm.
+    pub(crate) bar_applied: Option<(Rect, bool)>,
     pub showbar: bool,
     /// Every client assigned to this monitor, in insertion order.
     pub clients: Vec<usize>,
@@ -61,6 +64,7 @@ impl Monitor {
             bar_created: false,
             bar_width: geometry.w,
             bar_y: geometry.y,
+            bar_applied: None,
             showbar: true,
             clients: Vec::new(),
             stack: Vec::new(),

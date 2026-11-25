@@ -114,6 +114,9 @@ pub struct Client {
     pub is_fullscreen: bool,
     pub is_urgent: bool,
     pub is_mapped: bool,
+    /// Hidden clients stay mapped but are parked off-screen. Tracking this
+    /// avoids reconfiguring them on every layout pass.
+    pub offscreen: bool,
     /// The `dwmstatus` panel itself. It is override-redirect and never managed.
     pub is_status_panel: bool,
     /// A `dwmstatus-popup` client: floated, but placed by its owner.
@@ -142,6 +145,7 @@ impl Client {
             is_fullscreen: false,
             is_urgent: false,
             is_mapped: false,
+            offscreen: false,
             is_status_panel: false,
             is_status_popup: false,
             dismiss_on_outside_click: false,

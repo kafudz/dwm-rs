@@ -58,14 +58,18 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                 const CW_BORDER: u16 = 1 << 4;
                 let mask = u16::from(e.value_mask);
                 let mon_idx = wm.clients[key].monitor;
-                let layout = wm.monitors[mon_idx].layout();
+                let Some(mon) = wm.monitors.get(mon_idx) else {
+                    return;
+                };
+                let layout = mon.layout();
                 if mask & CW_BORDER != 0 {
                     wm.clients[key].border_width = e.border_width;
                     wm.send_configure_notify(key);
                 } else if wm.clients[key].is_floating || layout == LayoutKind::Floating {
-                    let area = wm.monitors[mon_idx].geometry;
-                    let selected = wm.monitors[mon_idx].selected_tags;
+                    let area = mon.geometry;
+                    let selected = mon.selected_tags;
                     let visible = wm.clients[key].is_visible_on(selected);
+                    let previous = wm.clients[key].geom;
                     let client = &mut wm.clients[key];
                     if mask & CW_X != 0 {
                         client.geom.x = area.x + e.x as i32;
@@ -91,7 +95,7 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                     if mask & (CW_X | CW_Y) != 0 && mask & (CW_WIDTH | CW_HEIGHT) == 0 {
                         wm.send_configure_notify(key);
                     }
-                    if visible {
+                    if visible && wm.clients[key].geom != previous {
                         let rect = wm.clients[key].geom;
                         wm.conn
                             .configure_window(

@@ -276,6 +276,10 @@ impl Wm {
         let bar_height = self.bar.height;
         for mon in &mut self.monitors {
             let (x, y, width) = (mon.full_geometry.x, mon.bar_y, mon.bar_width);
+            let geometry = Rect::new(x, y, width, bar_height);
+            if mon.bar_applied == Some((geometry, mon.showbar)) {
+                continue;
+            }
             if !mon.bar_created {
                 self.bar.create_window(
                     &self.conn,
@@ -302,6 +306,7 @@ impl Wm {
             } else {
                 self.conn.unmap_window(mon.bar_window)?;
             }
+            mon.bar_applied = Some((geometry, mon.showbar));
         }
         Ok(())
     }
@@ -595,7 +600,8 @@ impl Wm {
             let parent = &self.clients[parent];
             (parent.monitor, parent.tags)
         } else {
-            let mon_idx = result.monitor.unwrap_or(self.focused_monitor);
+            let last = self.monitors.len().saturating_sub(1);
+            let mon_idx = result.monitor.unwrap_or(self.focused_monitor).min(last);
             let tags = result.tags & TAGMASK;
             let tags = if tags == 0 {
                 self.monitors.get(mon_idx).map_or(1, |m| m.selected_tags)
@@ -1107,14 +1113,17 @@ impl Wm {
     /// Load the layout, master count/size and bar visibility of the workspace
     /// that just became active, so every workspace behaves individually.
     fn apply_tag_settings(&mut self, idx: usize) {
-        if !self.monitors[idx].switch_tag_settings() {
-            return;
-        }
-        // This workspace shows or hides the bar differently from the last one.
+        let bar_changed = self.monitors[idx].switch_tag_settings();
+        // Work area depends on the restored bar state even when visibility did
+        // not change, but bar/tray X work only matters when it actually did.
         let bar_height = self.bar.height;
         self.monitors[idx].sync_geometry(bar_height, self.config.top_bar);
+        if !bar_changed {
+            return;
+        }
         self.place_bar_windows().ok();
         self.refresh_systray().ok();
+        self.panel_snapshot = self.status_panel_windows();
     }
 
     /// Upstream `toggleview()`: mutate only the active slot; a zero result is
@@ -1160,6 +1169,7 @@ impl Wm {
         self.clients[key].tags ^= mask & TAGMASK;
         let mon = self.clients[key].monitor;
         self.update_client_desktop(key);
+        self.focus_visible();
         self.arrange(mon);
     }
 
@@ -1176,7 +1186,9 @@ impl Wm {
 
     pub fn next_layout(&mut self) {
         let idx = self.focused_monitor;
-        self.monitors[idx].toggle_layout_slot();
+        let current = self.monitors[idx].layout();
+        let next = next_layout_kind(self.config.layouts, current);
+        self.monitors[idx].set_layout_kind(next);
         self.arrange(idx);
     }
 
@@ -1237,7 +1249,9 @@ impl Wm {
         let client = &mut self.clients[key];
         client.is_floating = !client.is_floating || is_fixed;
         if client.is_floating {
-            let area = self.monitors[mon_idx].geometry;
+            let Some(area) = self.monitors.get(mon_idx).map(|m| m.geometry) else {
+                return;
+            };
             client.geom.x = (area.x + (area.w as i32 - client.geom.w as i32) / 2).max(area.x);
             client.geom.y = (area.y + (area.h as i32 - client.geom.h as i32) / 2).max(area.y);
         }
@@ -1255,7 +1269,9 @@ impl Wm {
             return;
         }
         let (window, mon_idx) = (client.window, client.monitor);
-        let area = self.monitors[mon_idx].geometry;
+        let Some(area) = self.monitors.get(mon_idx).map(|m| m.geometry) else {
+            return;
+        };
         let old = (client.geom, client.is_floating, client.border_width);
 
         if enabled {
@@ -1329,6 +1345,9 @@ impl Wm {
         let rects = layout::arrange(&ctx);
         for (key, rect) in rects {
             if let Some(client) = self.clients.get_mut(key) {
+                if client.geom == rect && client.border_width == self.config.border_px {
+                    continue;
+                }
                 self.conn
                     .configure_window(
                         client.window,
@@ -1358,6 +1377,9 @@ impl Wm {
         let area = self.monitors[mon_idx].geometry;
         for key in fullscreens {
             if let Some(c) = self.clients.get_mut(key) {
+                if c.geom == area && c.border_width == 0 {
+                    continue;
+                }
                 self.conn
                     .configure_window(
                         c.window,
@@ -1385,7 +1407,11 @@ impl Wm {
             return;
         };
         let layout = mon.layout();
-        if let Some(key) = self.focused_client() {
+        if let Some(key) = self.focused_client().filter(|&key| {
+            self.clients
+                .get(key)
+                .is_some_and(|c| c.monitor == mon_idx && c.is_visible_on(mon.selected_tags))
+        }) {
             let selected = self.clients.get(key).is_some_and(|c| c.is_floating);
             if selected || !layout.has_arrange() {
                 self.conn
@@ -1450,49 +1476,42 @@ impl Wm {
             return;
         };
         let selected = mon.selected_tags;
-        let layout = mon.layout();
         let keys: Vec<usize> = mon.stack.to_vec();
-        let mut hidden = Vec::new();
 
         for &key in &keys {
             let Some(client) = self.clients.get(key) else {
                 continue;
             };
             if client.is_visible_on(selected) {
-                let (window, geom, hints) = (client.window, client.geom, client.hints);
-                let resize =
-                    (client.is_floating || layout == LayoutKind::Floating) && !client.is_fullscreen;
-                if !client.is_mapped {
+                let (window, was_offscreen, was_mapped) =
+                    (client.window, client.offscreen, client.is_mapped);
+                if !was_mapped {
+                    self.conn.map_window(window).ok();
                     self.clients[key].is_mapped = true;
                 }
-                self.conn.map_window(window).ok();
-                self.atoms
-                    .delete(&self.conn, window, self.atoms.net_wm_state_hidden)
-                    .ok();
-                let mut aux = ConfigureWindowAux::new().x(geom.x).y(geom.y);
-                if resize {
-                    let rect = hints.apply(geom, false, self.bar.height);
-                    aux = aux.width(rect.w).height(rect.h);
-                    self.clients[key].geom = rect;
+                if was_offscreen {
+                    let geom = self.clients[key].geom;
+                    self.conn
+                        .configure_window(window, &ConfigureWindowAux::new().x(geom.x).y(geom.y))
+                        .ok();
+                    self.clients[key].offscreen = false;
                 }
-                self.conn.configure_window(window, &aux).ok();
-            } else {
-                hidden.push(key);
-            }
-        }
-
-        // Upstream performs this on the way back out of its recursion, so
-        // hidden windows are moved in reverse focus-stack order.
-        for key in hidden.into_iter().rev() {
-            if let Some(client) = self.clients.get(key) {
-                self.conn
-                    .configure_window(
-                        client.window,
-                        &ConfigureWindowAux::new()
-                            .x(-2 * client.geom.w as i32)
-                            .y(client.geom.y),
-                    )
-                    .ok();
+                if was_offscreen || !was_mapped {
+                    self.atoms
+                        .delete(&self.conn, window, self.atoms.net_wm_state_hidden)
+                        .ok();
+                }
+            } else if let Some(client) = self.clients.get(key) {
+                if !client.offscreen {
+                    let (window, geom) = (client.window, client.geom);
+                    self.conn
+                        .configure_window(
+                            window,
+                            &ConfigureWindowAux::new().x(-2 * geom.w as i32).y(geom.y),
+                        )
+                        .ok();
+                    self.clients[key].offscreen = true;
+                }
             }
         }
         // A popup moved off-screen by a tag change must not keep the root
@@ -1523,6 +1542,7 @@ impl Wm {
         let focused_tags = if is_selected {
             self.focused_client()
                 .and_then(|k| self.clients.get(k))
+                .filter(|c| c.monitor == mon_idx && c.is_visible_on(mon.selected_tags))
                 .map_or(0, |c| c.tags)
         } else {
             0
@@ -1714,7 +1734,9 @@ impl Wm {
         self.sync_popup_grab();
         self.update_status();
         self.refresh_systray().ok();
-        self.raise_status_panels();
+        if self.refresh_panel_snapshot() {
+            self.raise_status_panels();
+        }
         self.conn.flush().ok();
     }
 
@@ -2570,6 +2592,19 @@ pub(crate) fn read_size_hints(atoms: &Atoms, conn: &RustConnection, window: Wind
     hints
 }
 
+/// Next layout in configured order. `NextLayout` used to flip between two
+/// remembered slots, which could never reach all three configured layouts.
+fn next_layout_kind(layouts: &[LayoutKind], current: LayoutKind) -> LayoutKind {
+    if layouts.is_empty() {
+        return current;
+    }
+    let pos = layouts
+        .iter()
+        .position(|&kind| kind == current)
+        .unwrap_or(0);
+    layouts[(pos + 1) % layouts.len()]
+}
+
 /// Put RandR rectangles into a stable top-to-bottom, left-to-right order and
 /// drop duplicates. Cloned outputs can otherwise produce two bars/tag sets on
 /// the same screen, and an unordered reply would shuffle per-monitor state on
@@ -2583,7 +2618,8 @@ fn normalize_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_rects, opaque_border, strip_deleted_suffix};
+    use super::{next_layout_kind, normalize_rects, opaque_border, strip_deleted_suffix};
+    use crate::layout::LayoutKind;
     use crate::util::Rect;
     use std::path::PathBuf;
 
@@ -2591,6 +2627,23 @@ mod tests {
     fn border_colours_are_opaque_argb() {
         assert_eq!(opaque_border(0x00_5577), 0xff_005577);
         assert_eq!(opaque_border(0xff_abcdef), 0xff_abcdef);
+    }
+
+    #[test]
+    fn next_layout_cycles_every_configured_layout() {
+        let layouts = [LayoutKind::Tile, LayoutKind::Floating, LayoutKind::Monocle];
+        assert_eq!(
+            next_layout_kind(&layouts, LayoutKind::Tile),
+            LayoutKind::Floating
+        );
+        assert_eq!(
+            next_layout_kind(&layouts, LayoutKind::Floating),
+            LayoutKind::Monocle
+        );
+        assert_eq!(
+            next_layout_kind(&layouts, LayoutKind::Monocle),
+            LayoutKind::Tile
+        );
     }
 
     #[test]
