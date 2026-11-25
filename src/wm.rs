@@ -2518,47 +2518,61 @@ impl Wm {
         if !grabbed {
             return;
         }
-        let mut last = Instant::now();
-        let interval = if cfg!(feature = "refresh-rate") {
-            Duration::from_millis(1000 / self.config.refresh_rate.max(1) as u64)
-        } else {
-            Duration::ZERO
-        };
-        while let Ok(evt) = self.conn.wait_for_event() {
-            match evt {
-                x11rb::protocol::Event::MotionNotify(e) => {
-                    let Some(c) = self.clients.get_mut(key) else {
-                        break;
-                    };
-                    if last.elapsed() < interval {
-                        continue;
-                    }
-                    last = Instant::now();
-                    let w = (start.w as i32 + (e.root_x as i32 - px)).max(1) as u32;
-                    let h = (start.h as i32 + (e.root_y as i32 - py)).max(1) as u32;
-                    let proposed = Rect::new(start.x, start.y, w, h);
-                    let rect = if self.config.resize_hints {
-                        hints.apply(proposed, true, self.bar.height)
-                    } else {
-                        proposed
-                    };
-                    c.geom.w = rect.w;
-                    c.geom.h = rect.h;
-                    if floating {
-                        c.remember_floating_geom();
-                    }
-                    self.conn
-                        .configure_window(
-                            win,
-                            &ConfigureWindowAux::new().width(rect.w).height(rect.h),
-                        )
-                        .ok();
+                // Smooth resizing: no sleeping and no dropped events. Each wake-up
+        // drains the queue, keeps only the newest pointer position and applies
+        // it once, so the window tracks the cursor without backlog. The final
+        // size is applied even if the release arrives in the same batch, and
+        // every resize is flushed immediately.
+        let mut released = false;
+        while !released {
+            let Ok(first) = self.conn.wait_for_event() else {
+                break;
+            };
+            let mut motion = None;
+            let mut next = Some(first);
+            while let Some(evt) = next.take() {
+                match evt {
+                    x11rb::protocol::Event::MotionNotify(e) => motion = Some(e),
+                    x11rb::protocol::Event::ButtonRelease(_) => released = true,
+                    other => self.deferred_events.push_back(other),
                 }
-                x11rb::protocol::Event::ButtonRelease(_) => break,
-                other => self.deferred_events.push_back(other),
+                if released {
+                    break;
+                }
+                next = self.conn.poll_for_event().ok().flatten();
             }
+            let Some(e) = motion else {
+                continue;
+            };
+            let Some(c) = self.clients.get_mut(key) else {
+                break;
+            };
+            let w = (start.w as i32 + (e.root_x as i32 - px)).max(1) as u32;
+            let h = (start.h as i32 + (e.root_y as i32 - py)).max(1) as u32;
+            let proposed = Rect::new(start.x, start.y, w, h);
+            let rect = if self.config.resize_hints {
+                hints.apply(proposed, true, self.bar.height)
+            } else {
+                proposed
+            };
+            if rect.w == c.geom.w && rect.h == c.geom.h {
+                continue;
+            }
+            c.geom.w = rect.w;
+            c.geom.h = rect.h;
+            if floating {
+                c.remember_floating_geom();
+            }
+            self.conn
+                .configure_window(
+                    win,
+                    &ConfigureWindowAux::new().width(rect.w).height(rect.h),
+                )
+                .ok();
+            let _ = self.conn.flush();
         }
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        self.send_configure_notify(key);
         let _ = self.conn.flush();
     }
 
