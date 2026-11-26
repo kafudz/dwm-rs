@@ -373,7 +373,11 @@ fn read_wifi_enabled() -> Option<bool> {
 }
 
 fn wifi_interface<'a>(devices: Option<&'a [Device]>) -> Option<&'a str> {
-    devices?
+    // Unwrap the optional slice once. Calling `.iter()` on `Option<&[Device]>`
+    // iterates the option itself (yielding `&&[Device]`), not its devices.
+    let devices = devices?;
+
+    devices
         .iter()
         .find(|device| device.kind == "wifi" && device.state.starts_with("connected"))
         .or_else(|| {
