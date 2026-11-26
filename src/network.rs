@@ -1218,12 +1218,13 @@ fn popup_origin(
 }
 
 /// Interactive and read-only tracks are rendered as crisp one-pixel lines.
-/// The volume/brightness handle is a one-pixel marker at the current value.
+/// The volume/brightness handle is a tall, one-pixel-wide vertical marker.
 const TRACK_THICKNESS: u32 = 1;
-const SLIDER_HANDLE_THICKNESS: u32 = 1;
+const SLIDER_HANDLE_WIDTH: u32 = 1;
+const SLIDER_HANDLE_HEIGHT: u32 = 11;
 
-/// Draw a one-pixel track from `x0` to `x1`, filled up to `percent`, with an
-/// optional one-pixel handle marker at the end of the fill.
+/// Draw a one-pixel horizontal track from `x0` to `x1`, filled up to `percent`,
+/// with an optional 1px-wide, 11px-tall vertical handle at the fill endpoint.
 #[allow(clippy::too_many_arguments)]
 fn draw_track(
     pixels: &mut [u32],
@@ -1244,14 +1245,15 @@ fn draw_track(
         FontSet::fill_rect(pixels, w, h, x0, mid, filled, TRACK_THICKNESS, fill);
     }
     if let Some(color) = knob {
+        let handle_top = mid.saturating_sub((SLIDER_HANDLE_HEIGHT / 2) as i32);
         FontSet::fill_rect(
             pixels,
             w,
             h,
             end,
-            mid,
-            SLIDER_HANDLE_THICKNESS,
-            TRACK_THICKNESS,
+            handle_top,
+            SLIDER_HANDLE_WIDTH,
+            SLIDER_HANDLE_HEIGHT,
             color,
         );
     }
@@ -2173,16 +2175,24 @@ mod tests {
             Some(0x33_3333),
         );
 
-        // At 50%, the one-pixel handle sits at x=11. No track or handle
-        // pixels are painted above or below the shared one-pixel centreline.
-        assert_eq!(interactive[(5 * w + 11) as usize], 0x33_3333);
+        // At 50%, the handle is a 1px-wide vertical marker at x=11. Its
+        // 11px height is centered on the horizontal track's 1px centreline.
         for y in 0..h {
             for x in 0..w {
-                if y != 5 {
+                let is_handle = x == 11 && (y == 0..=10).contains(&y);
+                let is_track = y == 5 && (2..21).contains(&x);
+                if is_handle {
+                    assert_eq!(interactive[(y * w + x) as usize], 0x33_3333);
+                } else if is_track {
+                    let expected = if x < 11 { 0x11_1111 } else { 0x22_2222 };
+                    assert_eq!(interactive[(y * w + x) as usize], expected);
+                } else {
                     assert_eq!(interactive[(y * w + x) as usize], 0);
                 }
             }
         }
+        assert_eq!(SLIDER_HANDLE_WIDTH, 1);
+        assert_eq!(SLIDER_HANDLE_HEIGHT, 11);
         assert!(interactive[(5 * w + 2) as usize..(5 * w + 21) as usize]
             .iter()
             .all(|pixel| *pixel != 0));
@@ -2211,7 +2221,6 @@ mod tests {
         assert_eq!(battery[(5 * w + 2) as usize], 0x44_4444);
         assert_eq!(battery[(5 * w + 20) as usize], 0x55_5555);
         assert_eq!(TRACK_THICKNESS, 1);
-        assert_eq!(SLIDER_HANDLE_THICKNESS, 1);
     }
 
     #[test]

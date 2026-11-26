@@ -68,9 +68,10 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
   click to confirm. Action failures are reported with `notify-send` when
   available. Needs NetworkManager's `nmcli`; without it the label falls back
   to `/sys/class/net`
-- System popup volume and brightness sliders use a one-pixel track and a
-  one-pixel handle; the battery indicator uses the same one-pixel track. The
-  wider rows remain clickable for comfortable pointer interaction.
+- System popup volume and brightness sliders use a one-pixel horizontal track
+  with a 1px-wide, 11px-tall vertical handle; the battery indicator uses the
+  same one-pixel track without a handle. The wider rows remain clickable for
+  comfortable pointer interaction.
 - Systray/XEmbed: `_NET_SYSTEM_TRAY_S0` ownership, `MANAGER` announcement,
   XEmbed dock requests, icon reparenting/layout, pinning/spacing/icon-size
   options. By default the tray sits immediately before the right-side network
