@@ -35,16 +35,22 @@ const XK_ESCAPE: u32 = 0xff1b;
 const ASCII_Q: u32 = 0x0071;
 
 const PAD: u32 = 12;
+/// Outer top and bottom padding; horizontal padding remains `PAD`.
+const PAD_Y: u32 = 16;
+/// Vertical breathing room inside ordinary text rows (above and below text).
+const ROW_VERTICAL_PADDING: u32 = 6;
 /// Vertical space inserted above every section after the first. The hairline
 /// separator is centred in this gap, so sections breathe instead of touching.
-const SECTION_GAP: u32 = 10;
+const SECTION_GAP: u32 = 14;
 /// Extra height for rows that draw a slider or the battery track, so the bar
 /// is not cramped against the row above and below.
 const TRACK_ROW_EXTRA: u32 = 6;
 /// Extra height for the standalone footer action, giving it a button-like feel.
 const ACTION_ROW_EXTRA: u32 = 4;
 /// Two-column power buttons at the bottom of the system popup.
-const POWER_BUTTON_GAP: u32 = 8;
+const POWER_BUTTON_GAP: u32 = 10;
+const POWER_BUTTON_VERTICAL_INSET: u32 = 8;
+const POWER_BUTTON_HEIGHT_EXTRA: u32 = 18;
 const POWER_BUTTON_TEXT_GAP: u32 = 8;
 const POWER_BUTTON_COLS: u32 = 2;
 const POWER_BUTTON_ROWS: u32 = 2;
@@ -775,9 +781,9 @@ fn is_track(kind: Kind) -> bool {
 
 impl Metrics {
     fn new(font: &FontSet, lines: &[Line]) -> Self {
-        let base = font.height + 8;
+        let base = font.height + ROW_VERTICAL_PADDING * 2;
         let mut rows = Vec::with_capacity(lines.len());
-        let mut y = PAD;
+        let mut y = PAD_Y;
         for (i, l) in lines.iter().enumerate() {
             if i > 0 && is_section_start(l.kind) {
                 y = y.saturating_add(SECTION_GAP);
@@ -787,16 +793,16 @@ impl Metrics {
             } else if l.kind == Kind::Action {
                 base.saturating_add(ACTION_ROW_EXTRA)
             } else if l.kind == Kind::PowerButtons {
-                (font.height + 14) * POWER_BUTTON_ROWS
+                (font.height + POWER_BUTTON_HEIGHT_EXTRA) * POWER_BUTTON_ROWS
                     + POWER_BUTTON_GAP * (POWER_BUTTON_ROWS - 1)
-                    + 8
+                    + POWER_BUTTON_VERTICAL_INSET * 2
             } else {
                 base
             };
             rows.push(RowSpan { top: y, height });
             y = y.saturating_add(height);
         }
-        let height = if rows.is_empty() { PAD * 2 } else { y + PAD };
+        let height = if rows.is_empty() { PAD_Y * 2 } else { y + PAD_Y };
         Self {
             width: WIDTH,
             height,
@@ -807,7 +813,7 @@ impl Metrics {
     /// Row index under a y coordinate inside the popup. Gaps between sections
     /// and the padding bands return `None`.
     fn row_at(&self, y: i32) -> Option<usize> {
-        if y < PAD as i32 {
+        if y < PAD_Y as i32 {
             return None;
         }
         let y = y as u32;
@@ -943,9 +949,11 @@ fn power_button_rect(
     let button_row = index as u32 / POWER_BUTTON_COLS;
     let gap = POWER_BUTTON_GAP * (POWER_BUTTON_COLS - 1);
     let button_w = m.width.saturating_sub(PAD * 2 + gap) / POWER_BUTTON_COLS;
-    let button_h = font_height + 14;
+    let button_h = font_height + POWER_BUTTON_HEIGHT_EXTRA;
     let x = PAD + col * (button_w + POWER_BUTTON_GAP);
-    let y = row.top + 4 + button_row * (button_h + POWER_BUTTON_GAP);
+    let y = row.top
+        + POWER_BUTTON_VERTICAL_INSET
+        + button_row * (button_h + POWER_BUTTON_GAP);
     Some((x as i32, y as i32, button_w, button_h))
 }
 
@@ -1786,14 +1794,21 @@ mod tests {
     fn power_buttons_are_hit_tested_in_a_two_by_two_grid() {
         let m = Metrics {
             width: WIDTH,
-            height: 100,
-            rows: vec![RowSpan { top: PAD, height: 70 }],
+            height: 120,
+            rows: vec![RowSpan { top: PAD_Y, height: 88 }],
         };
-        assert_eq!(power_action_at(&m, 0, 20, 20, 13), Some(Power::Lock));
-        assert_eq!(power_action_at(&m, 0, 170, 20, 13), Some(Power::Logout));
-        assert_eq!(power_action_at(&m, 0, 20, 55, 13), Some(Power::Reboot));
-        assert_eq!(power_action_at(&m, 0, 170, 55, 13), Some(Power::Shutdown));
-        assert_eq!(power_action_at(&m, 0, 160, 20, 13), None);
+        assert_eq!(power_action_at(&m, 0, 20, 30, 13), Some(Power::Lock));
+        assert_eq!(power_action_at(&m, 0, 170, 30, 13), Some(Power::Logout));
+        assert_eq!(power_action_at(&m, 0, 20, 75, 13), Some(Power::Reboot));
+        assert_eq!(power_action_at(&m, 0, 170, 75, 13), Some(Power::Shutdown));
+        assert_eq!(power_action_at(&m, 0, 160, 30, 13), None);
+
+        // Both taller buttons fit inside their row with matching top/bottom inset.
+        let (_, first_y, _, first_h) = power_button_rect(&m, 0, 0, 13).unwrap();
+        let (_, last_y, _, last_h) = power_button_rect(&m, 0, 2, 13).unwrap();
+        assert_eq!(first_y, (PAD_Y + POWER_BUTTON_VERTICAL_INSET) as i32);
+        assert_eq!(last_y, first_y + first_h as i32 + POWER_BUTTON_GAP as i32);
+        assert!(last_y + last_h as i32 <= (PAD_Y + 88) as i32);
     }
 
     #[test]
@@ -1803,20 +1818,20 @@ mod tests {
             height: 200,
             rows: vec![
                 RowSpan {
-                    top: PAD,
+                    top: PAD_Y,
                     height: 24,
                 },
                 RowSpan {
-                    top: PAD + 24,
+                    top: PAD_Y + 24,
                     height: 24,
                 },
             ],
         };
-        assert_eq!(m.row_at(PAD as i32 - 1), None);
-        assert_eq!(m.row_at(PAD as i32), Some(0));
-        assert_eq!(m.row_at(PAD as i32 + 23), Some(0));
-        assert_eq!(m.row_at(PAD as i32 + 24), Some(1));
-        assert_eq!(m.row_at(PAD as i32 + 48), None);
+        assert_eq!(m.row_at(PAD_Y as i32 - 1), None);
+        assert_eq!(m.row_at(PAD_Y as i32), Some(0));
+        assert_eq!(m.row_at(PAD_Y as i32 + 23), Some(0));
+        assert_eq!(m.row_at(PAD_Y as i32 + 24), Some(1));
+        assert_eq!(m.row_at(PAD_Y as i32 + 48), None);
         assert!(m.contains(0, 0) && !m.contains(320, 10) && !m.contains(10, -1));
     }
 
@@ -1835,8 +1850,10 @@ mod tests {
         };
         let m = Metrics::new(&font, &lines);
         assert_eq!(m.rows.len(), lines.len());
-        // The first section starts at the outer padding.
-        assert_eq!(m.rows[0].top, PAD);
+        // The first section starts at the outer padding and regular rows include
+        // the expanded top/bottom text padding.
+        assert_eq!(m.rows[0].top, PAD_Y);
+        assert_eq!(m.rows[0].height, font.height + ROW_VERTICAL_PADDING * 2);
         // The slider is taller than a plain text row.
         assert!(m.rows[1].height > m.rows[0].height);
         // The Network header is pushed down by a full section gap.
@@ -1850,7 +1867,7 @@ mod tests {
         let action = m.rows.last().expect("action row");
         assert!(action.height > font.height + 8);
         // The popup ends with the outer padding.
-        assert_eq!(m.height, action.top + action.height + PAD);
+        assert_eq!(m.height, action.top + action.height + PAD_Y);
     }
 
     #[test]
