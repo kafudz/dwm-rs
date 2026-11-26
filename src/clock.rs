@@ -8,8 +8,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, PropMode, Window};
+use x11rb::protocol::xproto::{Atom, AtomEnum, PropMode, Window};
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt;
 
 /// `strftime` format shown in the bar, e.g. `Thu 26 Nov  16:51`.
 const CLOCK_FORMAT: &str = "+%a %d %b  %H:%M";
