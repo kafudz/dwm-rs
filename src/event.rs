@@ -362,17 +362,9 @@ fn handle_button(
         if region == Click::WinTitle {
             let symbol = wm.monitors[idx].layout().symbol();
             let sw = wm.bar.workspace_text_width(symbol) + lrpad;
-            // The network label sits right after the layout symbol.
-            let nw = if wm.network_text.is_empty() {
-                0
-            } else {
-                wm.bar.workspace_text_width(&wm.network_text) + lrpad
-            };
-            let left_end = cursor + sw as i32 + nw as i32;
-            if x < cursor + sw as i32 {
+            let left_end = cursor + sw as i32;
+            if x < left_end {
                 region = Click::LayoutSymbol;
-            } else if x < left_end {
-                region = Click::Network;
             } else {
                 // A right-hand tray shrinks the bar window; a left-hand tray
                 // does not. This mirrors upstream's `buttonpress()`.
@@ -384,8 +376,11 @@ fn handle_button(
                 let barw = wm.monitors[idx].bar_width.saturating_sub(tray) as i32;
                 let gap = crate::bar::STATUS_GAP as i32;
                 let statusw = wm.status_width(idx) as i32;
+                let network = wm.network_span(idx).filter(|&(nx, _)| nx >= left_end);
                 if x > barw - statusw - gap && x < barw - gap {
                     region = Click::StatusText;
+                } else if network.is_some_and(|(nx, nw)| x >= nx && x < nx + nw as i32) {
+                    region = Click::Network;
                 } else if let Some((cx, cw)) = wm
                     .bar
                     .clock_span(wm.monitors[idx].bar_width, &wm.clock_text)
@@ -393,7 +388,12 @@ fn handle_button(
                     // Same free-space rule as the drawing code, so a click on
                     // a tag, the layout symbol or the status never hits it.
                     let cx_end = cx + cw as i32;
-                    if cx >= left_end && cx_end <= barw - statusw - gap && x >= cx && x < cx_end {
+                    if cx >= left_end
+                        && cx_end <= barw - statusw - gap
+                        && network.is_none_or(|(nx, _)| cx_end <= nx)
+                        && x >= cx
+                        && x < cx_end
+                    {
                         region = Click::Clock;
                     }
                 }

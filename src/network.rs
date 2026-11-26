@@ -39,8 +39,17 @@ const EDGE_GAP: u32 = 4;
 const WIDTH: u32 = 480;
 const FONT_PX: f32 = 15.0;
 const MAX_APS: usize = 8;
-const MAX_BAR_NAME: usize = 16;
 const EDITOR: &str = "nm-connection-editor";
+
+// Bar icons (Font Awesome 4 range of the Nerd Font used for the bar text).
+/// Connected over Wi-Fi.
+pub const ICON_WIFI: &str = "\u{f1eb}";
+/// Connected over Ethernet (plug).
+pub const ICON_WIRED: &str = "\u{f1e6}";
+/// A connection is being set up.
+pub const ICON_CONNECTING: &str = "\u{f021}";
+/// No connection.
+pub const ICON_OFFLINE: &str = "\u{f05e}";
 
 // ------------------------------------------------------------ nmcli parsing
 
@@ -143,36 +152,30 @@ pub fn truncate(text: &str, max: usize) -> String {
     out
 }
 
-/// The short label shown in the bar.
-pub fn summarize(devices: &[Device]) -> String {
+/// The bar icon for the current state: Wi-Fi beats Ethernet, which beats
+/// "connecting"; anything else is offline.
+pub fn summarize(devices: &[Device]) -> &'static str {
     let relevant = |d: &&Device| d.kind == "wifi" || d.kind == "ethernet";
     let connected = |d: &&Device| d.state.starts_with("connected");
-    if let Some(d) = devices
-        .iter()
-        .filter(relevant)
-        .find(|d| connected(d) && d.kind == "wifi")
-    {
-        return if d.connection.is_empty() || d.connection == "--" {
-            "Wi-Fi".to_owned()
-        } else {
-            format!("Wi-Fi {}", truncate(&d.connection, MAX_BAR_NAME))
-        };
+    let mut wired = false;
+    let mut connecting = false;
+    for d in devices.iter().filter(relevant) {
+        if connected(&d) {
+            if d.kind == "wifi" {
+                return ICON_WIFI;
+            }
+            wired = true;
+        } else if d.state.starts_with("connecting") {
+            connecting = true;
+        }
     }
-    if devices
-        .iter()
-        .filter(relevant)
-        .any(|d| connected(&d) && d.kind == "ethernet")
-    {
-        return "Wired".to_owned();
+    if wired {
+        ICON_WIRED
+    } else if connecting {
+        ICON_CONNECTING
+    } else {
+        ICON_OFFLINE
     }
-    if devices
-        .iter()
-        .filter(relevant)
-        .any(|d| d.state.starts_with("connecting"))
-    {
-        return "Connecting".to_owned();
-    }
-    "Offline".to_owned()
 }
 
 fn nmcli(args: &[&str]) -> Option<String> {
@@ -186,10 +189,10 @@ fn nmcli(args: &[&str]) -> Option<String> {
         .and_then(|out| String::from_utf8(out.stdout).ok())
 }
 
-/// Label used when `nmcli` is not installed: look at the kernel's view.
-fn sysfs_summary() -> String {
+/// Icon used when `nmcli` is not installed: look at the kernel's view.
+fn sysfs_summary() -> &'static str {
     let Ok(entries) = fs::read_dir("/sys/class/net") else {
-        return "Offline".to_owned();
+        return ICON_OFFLINE;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -202,18 +205,18 @@ fn sysfs_summary() -> String {
             .unwrap_or(false);
         if up {
             return if path.join("wireless").exists() {
-                "Wi-Fi".to_owned()
+                ICON_WIFI
             } else {
-                "Wired".to_owned()
+                ICON_WIRED
             };
         }
     }
-    "Offline".to_owned()
+    ICON_OFFLINE
 }
 
-/// Current network label for the bar. May block: call it off the WM thread.
+/// Current network icon for the bar. May block: call it off the WM thread.
 pub fn status_text() -> String {
-    match nmcli(&[
+    let icon = match nmcli(&[
         "-t",
         "-f",
         "DEVICE,TYPE,STATE,CONNECTION",
@@ -222,7 +225,8 @@ pub fn status_text() -> String {
     ]) {
         Some(text) => summarize(&parse_devices(&text)),
         None => sysfs_summary(),
-    }
+    };
+    icon.to_owned()
 }
 
 // ------------------------------------------------------------------ popup
@@ -628,43 +632,44 @@ mod tests {
     fn summary_prefers_wifi_then_wired_then_connecting() {
         let wifi = dev("wlan0", "wifi", "connected", "Home");
         let eth = dev("eth0", "ethernet", "connected", "Wired connection 1");
-        assert_eq!(summarize(&[eth.clone(), wifi.clone()]), "Wi-Fi Home");
-        assert_eq!(summarize(&[eth]), "Wired");
-        assert_eq!(
-            summarize(&[dev(
-                "wlan0",
-                "wifi",
-                "connecting (getting IP configuration)",
-                "Home"
-            )]),
-            "Connecting"
+        assert_eq!(summarize(&[eth.clone(), wifi]), ICON_WIFI);
+        assert_eq!(summarize(&[eth]), ICON_WIRED);
+        let connecting = dev(
+            "wlan0",
+            "wifi",
+            "connecting (getting IP configuration)",
+            "Home",
         );
+        assert_eq!(summarize(&[connecting]), ICON_CONNECTING);
         assert_eq!(
             summarize(&[dev("wlan0", "wifi", "disconnected", "--")]),
-            "Offline"
+            ICON_OFFLINE
         );
-        assert_eq!(summarize(&[]), "Offline");
-        assert_eq!(
-            summarize(&[dev("wlan0", "wifi", "connected", "--")]),
-            "Wi-Fi"
-        );
+        assert_eq!(summarize(&[]), ICON_OFFLINE);
         assert_eq!(
             summarize(&[dev("docker0", "bridge", "connected", "docker0")]),
-            "Offline"
+            ICON_OFFLINE
         );
     }
 
     #[test]
-    fn long_names_are_truncated_in_the_bar() {
-        let long = dev(
-            "wlan0",
-            "wifi",
-            "connected",
-            "A very long network name indeed",
-        );
-        let label = summarize(&[long]);
-        assert_eq!(label, "Wi-Fi A very long n...");
+    fn icons_are_distinct_single_glyphs() {
+        let icons = [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE];
+        for (i, a) in icons.iter().enumerate() {
+            assert_eq!(a.chars().count(), 1);
+            for b in &icons[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn truncation_marks_cut_text() {
         assert_eq!(truncate("short", 16), "short");
+        assert_eq!(
+            truncate("A very long network name indeed", 16),
+            "A very long n..."
+        );
         assert_eq!(truncate("abcdef", 3), "...");
     }
 

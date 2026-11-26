@@ -156,7 +156,7 @@ pub enum Click {
     StatusText,
     /// The clock drawn in the centre of the bar.
     Clock,
-    /// The network status label on the left of the bar.
+    /// The network status icon at the right of the bar.
     Network,
     WinTitle,
     ClientWin,

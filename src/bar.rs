@@ -176,6 +176,18 @@ impl Bar {
         Some((x, w))
     }
 
+    /// Box `(x, width)` of the network icon, right-aligned so that it ends at
+    /// `right`. `None` when there is no icon or it would start left of the bar.
+    /// The icon uses the main (Nerd) font; the workspace font has no symbols.
+    pub fn network_span(&self, right: i32, text: &str) -> Option<(i32, u32)> {
+        if text.is_empty() || !cfg!(feature = "text") {
+            return None;
+        }
+        let w = self.text_width(text).saturating_add(self.lrpad());
+        let x = right.saturating_sub(w as i32);
+        (x >= 0).then_some((x, w))
+    }
+
     pub fn create_window(
         &self,
         conn: &RustConnection,
@@ -242,6 +254,7 @@ impl Bar {
         is_selected: bool,
         clock_text: &str,
         network_text: &str,
+        network_span: Option<(i32, u32)>,
     ) -> Result<()> {
         if !monitor.showbar {
             return Ok(());
@@ -357,23 +370,6 @@ impl Bar {
         );
         x += sw as i32;
 
-        // Network label, in the workspace font, right after the layout symbol.
-        if !network_text.is_empty() {
-            let nw = self.workspace_text_width(network_text) + wlrpad;
-            text_box(
-                &mut pixels,
-                x,
-                nw,
-                network_text,
-                c.norm_fg,
-                c.norm_bg,
-                false,
-                wfont,
-                wlrpad,
-            );
-            x += nw as i32;
-        }
-
         // No window title: clear everything up to the status slot. The tray is
         // stacked above this area when it is on the left.
         let status_reserved = if is_selected {
@@ -410,12 +406,29 @@ impl Bar {
             );
         }
 
+        // Network icon: right-aligned just left of the tray / status area.
+        let mut right_limit = status_x;
+        if let Some((nx, nw)) = network_span.filter(|&(nx, _)| nx >= x) {
+            text_box(
+                &mut pixels,
+                nx,
+                nw,
+                network_text,
+                c.norm_fg,
+                c.norm_bg,
+                false,
+                &self.font,
+                lrpad,
+            );
+            right_limit = right_limit.min(nx);
+        }
+
         // Clock, centred on the monitor. It is only drawn when it fits between
-        // the layout symbol and the status area; the click hit-test in
-        // `event.rs` applies the same rule.
+        // the layout symbol and the network icon / status area; the click
+        // hit-test in `event.rs` applies the same rule.
         if let Some((cx, cw)) = self.clock_span(full_width, clock_text) {
             let fits = cx >= x
-                && cx.saturating_add(cw as i32) <= status_x
+                && cx.saturating_add(cw as i32) <= right_limit
                 && cx.saturating_add(cw as i32) <= width as i32;
             if fits {
                 wfont.draw_text(

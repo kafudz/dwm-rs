@@ -90,8 +90,8 @@ pub struct Wm {
     /// Formatted local time drawn in the centre of every bar; refreshed once
     /// a minute by [`Wm::update_clock`].
     pub clock_text: String,
-    /// Network label (`Wi-Fi <name>`, `Wired`, `Offline`) drawn after the layout
-    /// symbol; published by the ticker thread, empty until the first poll.
+    /// Network status icon drawn at the right of the bar, left of the tray and
+    /// status area; published by the ticker thread, empty until the first poll.
     pub network_text: String,
 }
 
@@ -1643,6 +1643,7 @@ impl Wm {
         } else {
             0
         };
+        let network_span = self.network_span(mon_idx);
         let conn = &self.conn;
         let atoms = &self.atoms;
         let bar = &self.bar;
@@ -1661,6 +1662,7 @@ impl Wm {
             is_selected,
             &self.clock_text,
             &self.network_text,
+            network_span,
         );
         // Do not raise the bar here. Raising it on every redraw buried the
         // dwmstatus panel; the panel's restack then fired another event, which
@@ -1955,6 +1957,33 @@ impl Wm {
             0
         };
         status_panel::effective_status_width(self.bar.text_width(text), self.bar.lrpad(), panel)
+    }
+
+    /// Box `(x, width)` of the network icon on monitor `mon_idx`: right-aligned
+    /// immediately left of the tray (when it is stacked on the left) and of the
+    /// status area. Mirrors the geometry in `Bar::draw`, which also uses it to
+    /// keep the clock clear of the icon.
+    pub fn network_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
+        if self.network_text.is_empty() {
+            return None;
+        }
+        let full = self.monitors.get(mon_idx)?.bar_width;
+        let tray = self.systray_width_for(mon_idx).min(full);
+        let is_selected = mon_idx == self.focused_monitor;
+        let reserved = if is_selected {
+            self.status_width(mon_idx).min(full)
+        } else {
+            0
+        };
+        let gap = self.config.status_gap.min(full) as i32;
+        let (width, tray_left) = if self.config.systray_on_left {
+            (full, full as i32 - tray as i32 - reserved as i32)
+        } else {
+            (full.saturating_sub(tray), i32::MAX)
+        };
+        let status_x = width as i32 - reserved as i32 - gap;
+        self.bar
+            .network_span(status_x.min(tray_left), &self.network_text)
     }
 
     /// Read the root window name, falling back to a fixed label.
