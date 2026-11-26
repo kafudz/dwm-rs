@@ -64,6 +64,33 @@ pub const ICON_VOL_OFF: &str = "\u{f075f}";
 pub const ICON_VOL_LOW: &str = "\u{f057f}";
 pub const ICON_VOL_MID: &str = "\u{f0580}";
 pub const ICON_VOL_HIGH: &str = "\u{f057e}";
+// Battery icons (nf-md-battery_*), shown after the volume icon in the bar.
+const BATTERY_LEVELS: [&str; 10] = [
+    "\u{f008e}", // outline (0-9%)
+    "\u{f007a}", // 10%
+    "\u{f007b}",
+    "\u{f007c}",
+    "\u{f007d}",
+    "\u{f007e}",
+    "\u{f007f}",
+    "\u{f0080}",
+    "\u{f0081}",
+    "\u{f0082}", // 90%
+];
+const BATTERY_FULL: &str = "\u{f0079}";
+const BATTERY_CHARGING: [&str; 10] = [
+    "\u{f089f}", // charging outline (0-9%)
+    "\u{f089c}", // 10%
+    "\u{f0086}",
+    "\u{f0087}",
+    "\u{f0088}",
+    "\u{f089d}",
+    "\u{f0089}",
+    "\u{f089e}",
+    "\u{f008a}",
+    "\u{f008b}", // 90%
+];
+const BATTERY_CHARGING_FULL: &str = "\u{f0085}";
 // Popup-only symbols.
 const ICON_GLOBE: &str = "\u{f0ac}";
 const ICON_LOCK: &str = "\u{f023}";
@@ -313,6 +340,51 @@ fn slider_percent(x: i32, x0: i32, x1: i32) -> u32 {
     (pos * 100 / span) as u32
 }
 
+// ----------------------------------------------------------------- battery
+
+/// Battery charge from `/sys/class/power_supply`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Battery {
+    pub percent: u32,
+    pub charging: bool,
+}
+
+/// Parse a sysfs `capacity` value and `status` string.
+pub fn parse_battery(capacity: &str, status: &str) -> Option<Battery> {
+    let percent: u32 = capacity.trim().parse().ok()?;
+    let status = status.trim();
+    Some(Battery {
+        percent: percent.min(100),
+        charging: status == "Charging" || status == "Full",
+    })
+}
+
+/// Bar / popup icon for a battery level.
+pub fn battery_icon(b: Battery) -> &'static str {
+    let step = (b.percent / 10).min(10) as usize;
+    match (b.charging, step) {
+        (false, 10) => BATTERY_FULL,
+        (true, 10) => BATTERY_CHARGING_FULL,
+        (false, s) => BATTERY_LEVELS[s],
+        (true, s) => BATTERY_CHARGING[s],
+    }
+}
+
+/// First battery found (`BAT0`, `BAT1`, ...), or `None` on machines without one.
+pub fn read_battery() -> Option<Battery> {
+    let mut dirs: Vec<_> = fs::read_dir("/sys/class/power_supply")
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("BAT"))
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    let dir = dirs.into_iter().next()?;
+    let capacity = fs::read_to_string(dir.join("capacity")).ok()?;
+    let status = fs::read_to_string(dir.join("status")).unwrap_or_default();
+    parse_battery(&capacity, &status)
+}
+
 /// Current network icon, then the volume icon, for the bar. One label, one
 /// click target. May block: call it off the WM thread.
 pub fn status_text() -> String {
@@ -331,6 +403,10 @@ pub fn status_text() -> String {
         text.push_str("  ");
         text.push_str(volume_icon(volume));
     }
+    if let Some(battery) = read_battery() {
+        text.push_str("  ");
+        text.push_str(battery_icon(battery));
+    }
     text
 }
 
@@ -347,6 +423,8 @@ enum Kind {
     Action,
     /// The volume slider row.
     Slider,
+    /// The battery level bar (read-only).
+    Battery,
 }
 
 /// One popup row: a Nerd Font symbol in a fixed left column, then text, and an
@@ -398,10 +476,14 @@ fn build_lines(
     devices: Option<&[Device]>,
     aps: &[AccessPoint],
     volume: Option<Volume>,
+    battery: Option<Battery>,
 ) -> Vec<Line> {
-    let mut lines = vec![line(Kind::Title, ICON_GLOBE, "Network & Volume")];
+    let mut lines = vec![line(Kind::Title, ICON_GLOBE, "Network, Volume & Battery")];
     if let Some(v) = volume {
         lines.push(line(Kind::Slider, volume_icon(v), ""));
+    }
+    if let Some(b) = battery {
+        lines.push(line(Kind::Battery, battery_icon(b), ""));
     }
     match devices {
         None => lines.push(line(
@@ -536,6 +618,7 @@ fn draw(
     m: &Metrics,
     lines: &[Line],
     vol: Option<Volume>,
+    battery: Option<Battery>,
     root_depth: u8,
 ) -> Result<()> {
     let colors = DEFAULT_CONFIG.colors;
@@ -558,7 +641,7 @@ fn draw(
         let fg = match l.kind {
             Kind::Title | Kind::Active => colors.sel_fg,
             Kind::Heading | Kind::Dim => dim,
-            Kind::Normal | Kind::Action | Kind::Slider => colors.norm_fg,
+            Kind::Normal | Kind::Action | Kind::Slider | Kind::Battery => colors.norm_fg,
         };
         if l.kind == Kind::Active {
             let row_w = w - 2 * (PAD / 2);
@@ -606,6 +689,31 @@ fn draw(
             } else {
                 format!("{}%", v.percent)
             };
+            let lw = font.text_width(&label);
+            font.draw_text_at(&mut pixels, w, h, right_edge - lw as i32, y, lw, 0, &label, dim);
+            continue;
+        }
+        if l.kind == Kind::Battery {
+            let b = battery.unwrap_or(Battery {
+                percent: 0,
+                charging: false,
+            });
+            font.draw_text_at(&mut pixels, w, h, PAD as i32, y, ICON_COL, 0, battery_icon(b), fg);
+            let (x0, x1) = track_bounds(m);
+            let mid = top + (m.row_h as i32 - 2) / 2;
+            let track_w = (x1 - x0).max(1) as u32;
+            FontSet::fill_rect(&mut pixels, w, h, x0, mid - 2, track_w, 4, mix(bg, colors.norm_fg, 0.25));
+            let filled = track_w * b.percent.min(100) / 100;
+            // Low and discharging: warn in red; charging: green.
+            let fill = if b.charging {
+                0x0050_b070
+            } else if b.percent <= 15 {
+                0x00d0_5050
+            } else {
+                mix(accent, colors.sel_fg, 0.5)
+            };
+            FontSet::fill_rect(&mut pixels, w, h, x0, mid - 2, filled, 4, fill);
+            let label = format!("{}%", b.percent);
             let lw = font.text_width(&label);
             font.draw_text_at(&mut pixels, w, h, right_edge - lw as i32, y, lw, 0, &label, dim);
             continue;
@@ -669,12 +777,13 @@ fn popup_loop(
     m: &Metrics,
     lines: &[Line],
     vol: &mut Option<Volume>,
+    battery: Option<Battery>,
     root_depth: u8,
 ) -> Result<bool> {
     let (tx0, tx1) = track_bounds(m);
     let mut dragging = false;
     loop {
-        draw(conn, gc, window, font, m, lines, *vol, root_depth)?;
+        draw(conn, gc, window, font, m, lines, *vol, battery, root_depth)?;
         conn.flush()?;
         match conn.wait_for_event()? {
             Event::MotionNotify(e) => {
@@ -762,7 +871,8 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
     .map(|text| parse_access_points(&text))
     .unwrap_or_default();
     let mut vol = read_volume();
-    let lines = build_lines(devices.as_deref(), &aps, vol);
+    let battery = read_battery();
+    let lines = build_lines(devices.as_deref(), &aps, vol, battery);
 
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn
@@ -867,6 +977,7 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         &m,
         &lines,
         &mut vol,
+        battery,
         screen.root_depth,
     );
 
@@ -962,6 +1073,8 @@ mod tests {
             ICON_VOL_LOW,
             ICON_VOL_MID,
             ICON_VOL_HIGH,
+            BATTERY_FULL,
+            BATTERY_CHARGING_FULL,
         ];
         for (i, a) in icons.iter().enumerate() {
             assert_eq!(a.chars().count(), 1);
@@ -993,6 +1106,35 @@ mod tests {
     }
 
     #[test]
+    fn parses_sysfs_battery() {
+        assert_eq!(
+            parse_battery("87\n", "Discharging\n"),
+            Some(Battery { percent: 87, charging: false })
+        );
+        assert_eq!(parse_battery("100", "Full").map(|b| b.charging), Some(true));
+        assert_eq!(parse_battery("55", "Charging").map(|b| b.charging), Some(true));
+        assert_eq!(parse_battery("x", "Charging"), None);
+    }
+
+    #[test]
+    fn battery_icon_follows_level_and_charging() {
+        let b = |percent, charging| Battery { percent, charging };
+        assert_eq!(battery_icon(b(5, false)), BATTERY_LEVELS[0]);
+        assert_eq!(battery_icon(b(55, false)), BATTERY_LEVELS[5]);
+        assert_eq!(battery_icon(b(99, false)), BATTERY_LEVELS[9]);
+        assert_eq!(battery_icon(b(100, false)), BATTERY_FULL);
+        assert_eq!(battery_icon(b(40, true)), BATTERY_CHARGING[4]);
+        assert_eq!(battery_icon(b(100, true)), BATTERY_CHARGING_FULL);
+    }
+
+    #[test]
+    fn popup_has_a_battery_row_only_with_a_battery() {
+        let b = Some(Battery { percent: 50, charging: false });
+        assert!(build_lines(None, &[], None, b).iter().any(|l| l.kind == Kind::Battery));
+        assert!(!build_lines(None, &[], None, None).iter().any(|l| l.kind == Kind::Battery));
+    }
+
+    #[test]
     fn slider_maps_x_to_percent_and_clamps() {
         assert_eq!(slider_percent(44, 44, 272), 0);
         assert_eq!(slider_percent(272, 44, 272), 100);
@@ -1005,8 +1147,8 @@ mod tests {
     #[test]
     fn popup_has_a_slider_row_only_with_volume() {
         let v = Some(Volume { percent: 30, muted: false });
-        assert!(build_lines(None, &[], v).iter().any(|l| l.kind == Kind::Slider));
-        assert!(!build_lines(None, &[], None).iter().any(|l| l.kind == Kind::Slider));
+        assert!(build_lines(None, &[], v, None).iter().any(|l| l.kind == Kind::Slider));
+        assert!(!build_lines(None, &[], None, None).iter().any(|l| l.kind == Kind::Slider));
     }
 
     #[test]
@@ -1049,7 +1191,7 @@ mod tests {
             signal: 70,
             security: "WPA2".into(),
         }];
-        let lines = build_lines(Some(&devices), &aps, None);
+        let lines = build_lines(Some(&devices), &aps, None, None);
         assert!(lines.iter().any(|l| {
             l.kind == Kind::Active
                 && l.icon == ICON_WIFI
@@ -1068,7 +1210,7 @@ mod tests {
             signal: 40,
             security: "--".into(),
         }];
-        let lines = build_lines(Some(&devices), &open, None);
+        let lines = build_lines(Some(&devices), &open, None, None);
         assert!(lines
             .iter()
             .any(|l| l.icon == ICON_UNLOCK && l.text == "Cafe" && l.detail == "40%"));
@@ -1078,7 +1220,7 @@ mod tests {
             signal: 40,
             security: "WPA2".into(),
         }];
-        assert!(build_lines(Some(&devices), &locked, None)
+        assert!(build_lines(Some(&devices), &locked, None, None)
             .iter()
             .any(|l| l.icon == ICON_LOCK));
     }

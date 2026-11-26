@@ -178,12 +178,15 @@ impl Bar {
 
     /// Box `(x, width)` of the network icon, right-aligned so that it ends at
     /// `right`. `None` when there is no icon or it would start left of the bar.
-    /// The icon uses the main (Nerd) font; the workspace font has no symbols.
+    /// The status icons (network, volume, battery) use the same Nerd Font face
+    /// and size as the clock and the workspace labels.
     pub fn network_span(&self, right: i32, text: &str) -> Option<(i32, u32)> {
         if text.is_empty() || !cfg!(feature = "text") {
             return None;
         }
-        let w = self.text_width(text).saturating_add(self.lrpad());
+        let w = self
+            .workspace_text_width(text)
+            .saturating_add(self.workspace_lrpad());
         let x = right.saturating_sub(w as i32);
         (x >= 0).then_some((x, w))
     }
@@ -417,8 +420,8 @@ impl Bar {
                 c.norm_fg,
                 c.norm_bg,
                 false,
-                &self.font,
-                lrpad,
+                wfont,
+                wlrpad,
             );
             right_limit = right_limit.min(nx);
         }
