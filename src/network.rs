@@ -48,6 +48,9 @@ const SECTION_GAP: u32 = 14;
 /// Extra height for rows that draw a slider or the battery track, so the bar
 /// is not cramped against the row above and below.
 const TRACK_ROW_EXTRA: u32 = 6;
+/// Raise interactive volume and brightness tracks (and their handles) by one
+/// pixel for optical alignment. The battery indicator remains row-centered.
+const SLIDER_VERTICAL_OFFSET: i32 = 1;
 /// Extra height for the standalone footer action, giving it a button-like feel.
 const ACTION_ROW_EXTRA: u32 = 4;
 /// Two-column power buttons at the bottom of the system popup.
@@ -1047,6 +1050,17 @@ fn is_track(kind: Kind) -> bool {
     )
 }
 
+/// Vertical center used to draw a track. Volume and brightness tracks are
+/// lifted together with their handles; the non-interactive battery bar stays
+/// at the center of its row.
+fn track_center(kind: Kind, row_mid: i32) -> i32 {
+    if matches!(kind, Kind::VolumeSlider | Kind::BrightnessSlider) {
+        row_mid.saturating_sub(SLIDER_VERTICAL_OFFSET)
+    } else {
+        row_mid
+    }
+}
+
 impl Metrics {
     fn new(font: &FontSet, lines: &[Line], available_width: u32) -> Self {
         let base = font.height + ROW_VERTICAL_PADDING * 2;
@@ -1369,7 +1383,20 @@ fn draw(
         };
         if let Some((percent, fill, knob)) = track {
             let knob = knob.then_some(colors.sel_fg);
-            draw_track(&mut pixels, w, h, bounds, mid, percent, fill, empty, knob);
+            // The track and handle share one adjusted center so they cannot
+            // become visually misaligned.
+            let track_mid = track_center(l.kind, mid);
+            draw_track(
+                &mut pixels,
+                w,
+                h,
+                bounds,
+                track_mid,
+                percent,
+                fill,
+                empty,
+                knob,
+            );
             continue;
         }
 
@@ -2120,6 +2147,16 @@ mod tests {
         assert!(with.iter().any(|l| l.kind == Kind::BrightnessSlider));
         let without = build_lines(None, &[], Panel::default());
         assert!(!without.iter().any(|l| l.kind == Kind::BrightnessSlider));
+    }
+
+    #[test]
+    fn volume_and_brightness_tracks_and_handles_share_one_pixel_lift() {
+        let row_mid = 40;
+        assert_eq!(track_center(Kind::VolumeSlider, row_mid), 39);
+        assert_eq!(track_center(Kind::BrightnessSlider, row_mid), 39);
+        assert_eq!(track_center(Kind::BatteryBar, row_mid), row_mid);
+        assert_eq!(track_center(Kind::Header, row_mid), row_mid);
+        assert_eq!(track_center(Kind::VolumeSlider, 0), -1);
     }
 
     #[test]
