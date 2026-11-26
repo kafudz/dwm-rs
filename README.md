@@ -40,8 +40,8 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
   in uniform 16 px square cells with 16 px gaps. The leading inset is 2 px;
   the systray-to-system-icon gap is 10 px and status-text separation is 6 px.
   Systray icons use 14 px internal/edge spacing. The clock glyph is rendered
-  separately at 12 px; the clock time and workspace labels both use a 16 px
-  font by default. The network glyph is
+  separately at 16 px and vertically centred in the 32 px bar. The clock
+  time and workspace labels both use a 16 px font by default. The network glyph is
   polled every 5 s off the WM thread; the ticker reconnects after X-connection
   failures and republishes a heartbeat so a restarted WM can recover the bar
   state. The previous icon sequence is loaded from the root property at startup

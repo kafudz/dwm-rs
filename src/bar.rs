@@ -48,6 +48,13 @@ const STATUS_ICON_LEFT_PAD: u32 = 2;
 /// Tint of the power/session button, the last icon in the status cluster.
 const POWER_FG: u32 = 0x00d0_5050;
 
+/// Top edge of a square clock-icon cell centred vertically in the bar.
+/// If the bar is shorter than the icon, clamp to its top edge rather than
+/// underflowing the coordinate calculation.
+fn centered_icon_y(bar_height: u32, icon_size: u32) -> i32 {
+    (bar_height.saturating_sub(icon_size) / 2) as i32
+}
+
 /// Width of `text` rendered as uniform icon cells. Whitespace only separates
 /// icons, so runs of spaces do not add extra width.
 fn status_icons_width_for(text: &str, box_w: u32, gap: u32) -> u32 {
@@ -317,7 +324,7 @@ impl Bar {
         if text.is_empty() || !cfg!(feature = "text") {
             return None;
         }
-        // The clock glyph is rendered in its own fixed 12 px cell; the time
+        // The clock glyph is rendered in its own fixed 16 px cell; the time
         // and its existing separator use the 16 px workspace font size.
         let content_width = text.strip_prefix(CLOCK_ICON).map_or_else(
             || self.workspace_text_width(text),
@@ -592,12 +599,14 @@ impl Bar {
             if fits {
                 let left_pad = wlrpad / 2;
                 if let Some(tail) = clock_text.strip_prefix(CLOCK_ICON) {
-                    // Keep the clock glyph visually 12x12 even when the
-                    // workspace font is configured smaller. The separator
-                    // and time remain normal text, and clock_span() measures
-                    // this same layout for click hit-testing.
+                    // Keep the clock glyph visually 16x16 even when the
+                    // workspace font is configured smaller. Centre its cell
+                    // in the full bar height; draw_icon_fitted() centres the
+                    // glyph ink inside that cell. The separator and time
+                    // remain normal text, and clock_span() measures this same
+                    // layout for click hit-testing.
                     let icon_x = cx.saturating_add(left_pad as i32);
-                    let icon_y = (height.saturating_sub(CLOCK_ICON_SIZE) / 2) as i32;
+                    let icon_y = centered_icon_y(height, CLOCK_ICON_SIZE);
                     if let Some(icon) = CLOCK_ICON.chars().next() {
                         self.workspace_font().draw_icon_fitted(
                             &mut pixels,
@@ -778,6 +787,16 @@ mod tests {
         let font = FontSet::load(config.layout_font).expect("layout font must be loadable");
         assert!((font.size() - 14.0).abs() < 0.01);
         assert!(font.text_width("T") > 0);
+    }
+
+    #[test]
+    fn clock_icon_cell_is_vertically_centered_in_bar() {
+        // The configured bar is 32 px high, so a 16 px icon has 8 px
+        // above and below its cell. Odd heights differ by at most one pixel.
+        assert_eq!(centered_icon_y(32, 16), 8);
+        assert_eq!(centered_icon_y(33, 16), 8);
+        assert_eq!(centered_icon_y(31, 16), 7);
+        assert_eq!(centered_icon_y(8, 16), 0);
     }
 
     #[test]
