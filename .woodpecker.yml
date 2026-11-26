@@ -1,13 +1,12 @@
 # Woodpecker CI (https://ci.codeberg.org)
 #
-# Placement: Woodpecker discovers `.woodpecker.yaml` / `.woodpecker.yml` at the
-# repository root, or any file inside `.woodpecker/`.
-# (`.forgejo/workflows/` is Forgejo Actions, a DIFFERENT CI system.)
+# Placement: `.woodpecker.yaml` / `.woodpecker.yml` at the repo root, or any
+# file inside `.woodpecker/`. (`.forgejo/workflows/` is Forgejo Actions — a
+# different CI system.)
 #
-# Steps are chained with `depends_on` so they run SEQUENTIALLY and share the
-# cloned workspace — each step reuses the `target/` the previous one built.
-# Without this, Woodpecker runs steps in parallel and compiles the crate five
-# times at once, defeating the shared-target optimisation.
+# Arch Linux base image: Rust, fonts and tooling are installed with pacman.
+# Steps run sequentially via `depends_on`, so every step reuses the shared
+# workspace's `target/` directory.
 
 when:
   # `branch` is not evaluated for tag events, so tags get their own entry.
@@ -16,45 +15,45 @@ when:
   - event: [tag, manual]
 
 variables:
-  - &rust_image docker.io/library/rust:1
+  - &arch_image docker.io/library/archlinux:latest
   - &cargo_env
     CARGO_TERM_COLOR: always
     CARGO_INCREMENTAL: "0"
 
 steps:
   fmt:
-    image: *rust_image
+    image: *arch_image
     environment: *cargo_env
     commands:
-      - rustup component add rustfmt
+      - pacman -Syu --noconfirm --needed rust rustfmt
       - cargo fmt --all -- --check
 
   clippy:
-    image: *rust_image
+    image: *arch_image
     environment: *cargo_env
     depends_on: [fmt]
     commands:
-      - rustup component add clippy
+      - pacman -Syu --noconfirm --needed rust clippy
       - cargo clippy --locked --all-targets -- -D warnings
 
   test:
-    image: *rust_image
+    image: *arch_image
     environment: *cargo_env
     depends_on: [clippy]
     commands:
-      # bar.rs font tests call FontSet::load(...).expect(...). The bare rust
-      # image ships no fonts, so give fontdb a resolvable fallback face or
-      # those tests panic on a clean container.
-      - apt-get update && apt-get install -y --no-install-recommends fontconfig fonts-dejavu-core
+      # bar.rs font tests call FontSet::load(...).expect(...). The bare Arch
+      # image ships no fonts; DejaVu + fontconfig give fontdb a resolvable face.
+      - pacman -Syu --noconfirm --needed rust fontconfig ttf-dejavu
       - cargo test --locked --all-targets
 
   # The Cargo features only toggle `cfg!` branches, so every subset must still
   # compile on its own.
   feature-matrix:
-    image: *rust_image
+    image: *arch_image
     environment: *cargo_env
     depends_on: [test]
     commands:
+      - pacman -Syu --noconfirm --needed rust
       - |
         for feature in systray xembed text multi-monitor mouse rules dwmstatus dwmstatus-panel refresh-rate refresh_rate; do
           echo "=== --no-default-features --features $feature"
@@ -63,8 +62,9 @@ steps:
       - cargo check --locked --no-default-features --all-targets
 
   build:
-    image: *rust_image
+    image: *arch_image
     environment: *cargo_env
     depends_on: [feature-matrix]
     commands:
+      - pacman -Syu --noconfirm --needed rust
       - cargo build --locked --release
