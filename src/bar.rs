@@ -34,11 +34,15 @@ use crate::monitor::Monitor;
 /// through this hint so its panels can inherit the bar height and geometry.
 pub const BAR_WM_CLASS: &[u8] = b"dwm\0dwm\0";
 /// Upstream `STATUSGAP` from `dwm.c`.
-pub const STATUS_GAP: u32 = 12;
+pub const STATUS_GAP: u32 = 6;
 
 /// Side length of one compact status icon cell, in pixels. Fixed so every
 /// status glyph is rendered at exactly the same size.
 const STATUS_ICON_BOX: u32 = 14;
+/// Compact spacing between adjacent status/system icon cells.
+const STATUS_ICON_GAP: u32 = 6;
+/// Small leading inset before the status/system icon cluster.
+const STATUS_ICON_LEFT_PAD: u32 = 2;
 
 /// Tint of the power/session button, the last icon in the status cluster.
 const POWER_FG: u32 = 0x00d0_5050;
@@ -215,17 +219,16 @@ impl Bar {
         STATUS_ICON_BOX.min(self.height.max(1))
     }
 
-    /// Gap between two compact status icon cells.
-    /// A fixed 12 px gap gives the right-side icons more breathing room.
+    /// Compact gap between adjacent status/system icon cells.
     fn status_icon_gap(&self) -> u32 {
-        12
+        STATUS_ICON_GAP
     }
 
-    /// Leading inset before the compact status icon cluster. There is
+    /// Small leading inset before the compact status icon cluster. There is
     /// deliberately no trailing inset: the final icon is flush with the
     /// cluster's right edge so the bar has no artificial right-side padding.
     fn status_icon_left_pad(&self) -> u32 {
-        (self.status_icon_box() / 8).max(2).saturating_mul(2)
+        STATUS_ICON_LEFT_PAD.min(self.status_icon_box())
     }
 
     /// Width of the compact status icon cluster. Whitespace in `text` only
@@ -750,14 +753,14 @@ mod tests {
 
     #[test]
     fn power_button_is_the_last_cell() {
-        // Four icons in 14 px cells with 12 px gaps and a 4 px leading inset.
+        // Four icons in 14 px cells with 6 px gaps and a 2 px leading inset.
         // The final cell ends exactly at the cluster's right edge.
-        let content = status_icons_width_for("A B C D", 14, 12);
-        let span = (100, content + 4);
-        let (x, w) = power_span_for(span, "A B C D", 14, 12, 4).expect("power span");
-        assert_eq!((x, w), (100 + 4 + 3 * 26, 14));
+        let content = status_icons_width_for("A B C D", 14, 6);
+        let span = (100, content + 2);
+        let (x, w) = power_span_for(span, "A B C D", 14, 6, 2).expect("power span");
+        assert_eq!((x, w), (100 + 2 + 3 * 20, 14));
         assert_eq!(x + w as i32, span.0 + span.1 as i32);
-        assert!(power_span_for((100, 0), "   ", 14, 12, 4).is_none());
+        assert!(power_span_for((100, 0), "   ", 14, 6, 2).is_none());
     }
 
     #[test]
