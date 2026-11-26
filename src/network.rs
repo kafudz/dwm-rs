@@ -72,6 +72,8 @@ pub const ICON_VOL_MID: &str = "\u{f0580}";
 pub const ICON_VOL_HIGH: &str = "\u{f057e}";
 /// Brightness (nf-md-white_balance_sunny).
 pub const ICON_BRIGHT: &str = "\u{f05a8}";
+/// Power/session button (nf-md-power), always the last icon in the bar cluster.
+pub const ICON_POWER: &str = "\u{f0425}";
 // Battery icons (nf-md-battery_*), shown after the volume icon in the bar.
 const BATTERY_LEVELS: [&str; 10] = [
     "\u{f008e}", // outline (0-9%)
@@ -467,6 +469,10 @@ pub fn status_text() -> String {
         text.push_str("  ");
         text.push_str(battery_icon(battery));
     }
+    // The power/session button is the last icon in the cluster. The bar tints
+    // it differently and hit-tests the final cell as `Click::Power`.
+    text.push_str("  ");
+    text.push_str(ICON_POWER);
     text
 }
 
@@ -1306,6 +1312,7 @@ mod tests {
             BATTERY_FULL,
             BATTERY_CHARGING_FULL,
             ICON_BRIGHT,
+            ICON_POWER,
         ];
         for (i, a) in icons.iter().enumerate() {
             assert_eq!(a.chars().count(), 1);

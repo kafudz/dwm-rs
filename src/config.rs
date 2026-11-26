@@ -394,6 +394,12 @@ pub const DEFAULT_CONFIG: Config = Config {
             action: Action::Network,
         },
         ButtonBinding {
+            click: Click::Power,
+            mods: 0,
+            button: 1,
+            action: Action::Power,
+        },
+        ButtonBinding {
             click: Click::WinTitle,
             mods: 0,
             button: 2,
@@ -493,6 +499,13 @@ mod tests {
     fn clicking_the_network_label_opens_the_popup() {
         assert!(DEFAULT_CONFIG.buttons.iter().any(|b| {
             b.click == Click::Network && b.button == 1 && b.mods == 0 && b.action == Action::Network
+        }));
+    }
+
+    #[test]
+    fn clicking_the_power_button_opens_the_system_popup() {
+        assert!(DEFAULT_CONFIG.buttons.iter().any(|b| {
+            b.click == Click::Power && b.button == 1 && b.mods == 0 && b.action == Action::Power
         }));
     }
 

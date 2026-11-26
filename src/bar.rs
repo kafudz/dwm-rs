@@ -40,6 +40,9 @@ pub const STATUS_GAP: u32 = 12;
 /// status glyph is rendered at exactly the same size.
 const STATUS_ICON_BOX: u32 = 14;
 
+/// Tint of the power/session button, the last icon in the status cluster.
+const POWER_FG: u32 = 0x00d0_5050;
+
 /// Width of `text` rendered as uniform icon cells. Whitespace only separates
 /// icons, so runs of spaces do not add extra width.
 fn status_icons_width_for(text: &str, box_w: u32, gap: u32) -> u32 {
@@ -50,6 +53,29 @@ fn status_icons_width_for(text: &str, box_w: u32, gap: u32) -> u32 {
     count
         .saturating_mul(box_w)
         .saturating_add(count.saturating_sub(1).saturating_mul(gap))
+}
+
+/// Box `(x, width)` of the last icon in a right-aligned cluster span. Used for
+/// the power/session button, which is always appended last to the cluster text.
+fn power_span_for(
+    span: (i32, u32),
+    text: &str,
+    box_w: u32,
+    gap: u32,
+    pad: u32,
+) -> Option<(i32, u32)> {
+    let count = text.chars().filter(|c| !c.is_whitespace()).count() as u32;
+    if count == 0 {
+        return None;
+    }
+    let offset = (count - 1)
+        .saturating_mul(box_w.saturating_add(gap))
+        .min(i32::MAX as u32);
+    let x = span
+        .0
+        .saturating_add(pad as i32)
+        .saturating_add(offset as i32);
+    Some((x, box_w))
 }
 
 pub struct Bar {
@@ -228,7 +254,22 @@ impl Bar {
         (x >= 0).then_some((x, w))
     }
 
-    /// Draw the compact status icons in uniform cells, vertically centred.
+    /// Box `(x, width)` of the last icon in the cluster, i.e. the power/session
+    /// button. The cluster layout is deterministic, so the click target is
+    /// derived from the cluster span without extra state.
+    pub fn power_span(&self, span: (i32, u32), text: &str) -> Option<(i32, u32)> {
+        power_span_for(
+            span,
+            text,
+            self.status_icon_box(),
+            self.status_icon_gap(),
+            self.status_icon_pad(),
+        )
+    }
+
+    /// Draw the compact status icons in uniform cells, vertically centred. The
+    /// final icon (power) is tinted with `power_fg`.
+    #[allow(clippy::too_many_arguments)]
     fn draw_status_icons(
         &self,
         pixels: &mut [u32],
@@ -237,12 +278,15 @@ impl Bar {
         x: i32,
         text: &str,
         fg: u32,
+        power_fg: u32,
     ) {
         let box_w = self.status_icon_box();
         let gap = self.status_icon_gap();
+        let count = text.chars().filter(|c| !c.is_whitespace()).count();
         let y = (height.saturating_sub(box_w) / 2) as i32;
         let mut cx = x.saturating_add(self.status_icon_pad() as i32);
         let mut first = true;
+        let mut index = 0usize;
         for c in text.chars() {
             if c.is_whitespace() {
                 continue;
@@ -250,10 +294,12 @@ impl Bar {
             if !first {
                 cx = cx.saturating_add(gap as i32);
             }
+            let color = if index + 1 == count { power_fg } else { fg };
             self.workspace_font()
-                .draw_icon_fitted(pixels, width, height, cx, y, box_w, box_w, c, fg);
+                .draw_icon_fitted(pixels, width, height, cx, y, box_w, box_w, c, color);
             cx = cx.saturating_add(box_w as i32);
             first = false;
+            index += 1;
         }
     }
 
@@ -497,7 +543,15 @@ impl Bar {
         let mut right_limit = status_x;
         if let Some((nx, nw)) = network_span.filter(|&(nx, _)| nx >= x) {
             FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
-            self.draw_status_icons(&mut pixels, width, height, nx, network_text, c.norm_fg);
+            self.draw_status_icons(
+                &mut pixels,
+                width,
+                height,
+                nx,
+                network_text,
+                c.norm_fg,
+                POWER_FG,
+            );
             right_limit = right_limit.min(nx);
         }
 
@@ -672,6 +726,15 @@ mod tests {
         // Runs of whitespace are collapsed: two spaces do not widen the gap.
         assert_eq!(status_icons_width_for("A  B", 20, 5), 45);
         assert_eq!(status_icons_width_for("A B C D", 20, 5), 95);
+    }
+
+    #[test]
+    fn power_button_is_the_last_cell() {
+        // Four icons in 14 px cells with 6 px gaps and 4 px cluster padding:
+        // the last cell starts after three cells plus three gaps.
+        let (x, w) = power_span_for((100, 82), "A B C D", 14, 6, 4).expect("power span");
+        assert_eq!((x, w), (100 + 4 + 3 * 20, 14));
+        assert!(power_span_for((100, 0), "   ", 14, 6, 4).is_none());
     }
 
     #[test]

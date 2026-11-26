@@ -1986,6 +1986,13 @@ impl Wm {
             .network_span(status_x.min(tray_left), &self.network_text)
     }
 
+    /// Box `(x, width)` of the power/session button: the last icon in the
+    /// status cluster.
+    pub fn power_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
+        let span = self.network_span(mon_idx)?;
+        self.bar.power_span(span, &self.network_text)
+    }
+
     /// Read the root window name, falling back to a fixed label.
     fn read_status_text(&self) -> String {
         let wm_name = self
@@ -2179,6 +2186,16 @@ impl Wm {
         self.spawn_popup("--network", anchor);
     }
 
+    /// Open the system popup (weather, calendar and power actions), anchored to
+    /// the power button so it hangs directly below it.
+    pub fn spawn_power(&mut self) {
+        let anchor = self.monitors.get(self.focused_monitor).and_then(|mon| {
+            self.power_span(self.focused_monitor)
+                .map(|(x, w)| mon.full_geometry.x + x + w as i32)
+        });
+        self.spawn_popup("--calendar", anchor);
+    }
+
     /// Start `dwm-rs <flag> --geometry <work area> [--bottom]` as a child.
     fn spawn_popup(&mut self, flag: &str, anchor_right: Option<i32>) {
         let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
@@ -2242,6 +2259,7 @@ impl Wm {
             Action::Menu(mode) => self.spawn_menu(mode),
             Action::Calendar => self.spawn_calendar(),
             Action::Network => self.spawn_network(),
+            Action::Power => self.spawn_power(),
             Action::ToggleBar => self.toggle_bar(),
             Action::FocusStack(dir) => self.focus_stack(dir),
             Action::IncNmMaster(d) => self.inc_nmaster(d),

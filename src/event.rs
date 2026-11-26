@@ -377,8 +377,11 @@ fn handle_button(
                 let gap = crate::bar::STATUS_GAP as i32;
                 let statusw = wm.status_width(idx) as i32;
                 let network = wm.network_span(idx).filter(|&(nx, _)| nx >= left_end);
+                let power = wm.power_span(idx);
                 if x > barw - statusw - gap && x < barw - gap {
                     region = Click::StatusText;
+                } else if power.is_some_and(|(px, pw)| x >= px && x < px + pw as i32) {
+                    region = Click::Power;
                 } else if network.is_some_and(|(nx, nw)| x >= nx && x < nx + nw as i32) {
                     region = Click::Network;
                 } else if let Some((cx, cw)) = wm

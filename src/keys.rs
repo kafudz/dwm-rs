@@ -118,6 +118,8 @@ pub enum Action {
     Calendar,
     /// Open the network status popup.
     Network,
+    /// Open the system popup with power/session actions.
+    Power,
     ToggleBar,
     FocusStack(i32),
     IncNmMaster(i32),
@@ -158,6 +160,8 @@ pub enum Click {
     Clock,
     /// The network status icon at the right of the bar.
     Network,
+    /// The power/session button at the right of the status icon cluster.
+    Power,
     WinTitle,
     ClientWin,
     RootWin,
