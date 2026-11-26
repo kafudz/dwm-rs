@@ -90,8 +90,8 @@ impl FontSet {
             candidates.push(format!("{family} Mono"));
         }
         candidates.extend([
-            "JetBrainsMono Nerd Font".to_string(),
             "VictorMono Nerd Font".to_string(),
+            "JetBrainsMono Nerd Font".to_string(),
             "monospace".to_string(),
             "sans-serif".to_string(),
             "DejaVu Sans".to_string(),

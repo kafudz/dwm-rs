@@ -136,10 +136,12 @@ It can also be invoked manually:
 
 There is deliberately no runtime `config.toml`: upstream is configured by
 editing `config.h` and recompiling, so this port mirrors that model in
-`src/config.rs`. Workspace/tag numbers use `workspace_font` (currently
-`JetBrainsMono Nerd Font:size=16`), which also sets the clock text size to
-16 px; the tile/float/monocle layout icons use `layout_font` (currently `JetBrainsMono Nerd Font:size=14`); leave either empty to inherit the main `font`.
-Status text keeps the main font. Alt+Shift+R restarts the WM, matching upstream.
+`src/config.rs`. The default face is `VictorMono Nerd Font`: the main/status
+font is 12 px, workspace labels (and clock text) use `workspace_font` at 16 px,
+and tile/float/monocle layout icons use `layout_font` at 14 px. Leave either
+specialised font empty to inherit the main `font`. If VictorMono Nerd Font is
+not installed, the renderer tries its configured fallback faces. Alt+Shift+R
+restarts the WM, matching upstream.
 
 ## Build
 
