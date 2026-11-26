@@ -1217,24 +1217,13 @@ fn popup_origin(
     )
 }
 
-fn fill_circle(pixels: &mut [u32], w: u32, h: u32, cx: i32, cy: i32, r: i32, color: u32) {
-    for dy in -r..=r {
-        let dx = ((r * r - dy * dy) as f32).sqrt().round() as i32;
-        FontSet::fill_rect(
-            pixels,
-            w,
-            h,
-            cx - dx,
-            cy + dy,
-            (2 * dx + 1) as u32,
-            1,
-            color,
-        );
-    }
-}
+/// Interactive and read-only tracks are rendered as crisp one-pixel lines.
+/// The volume/brightness handle is a one-pixel marker at the current value.
+const TRACK_THICKNESS: u32 = 1;
+const SLIDER_HANDLE_THICKNESS: u32 = 1;
 
-/// A rounded slider track from `x0` to `x1` centred on `mid`, filled up to
-/// `percent`, with an optional round knob at the end of the fill.
+/// Draw a one-pixel track from `x0` to `x1`, filled up to `percent`, with an
+/// optional one-pixel handle marker at the end of the fill.
 #[allow(clippy::too_many_arguments)]
 fn draw_track(
     pixels: &mut [u32],
@@ -1248,14 +1237,23 @@ fn draw_track(
     knob: Option<u32>,
 ) {
     let len = (x1 - x0).max(1);
-    FontSet::fill_rect(pixels, w, h, x0, mid - 3, len as u32, 7, empty);
-    fill_circle(pixels, w, h, x0, mid, 3, empty);
-    fill_circle(pixels, w, h, x1, mid, 3, empty);
+    FontSet::fill_rect(pixels, w, h, x0, mid, len as u32, TRACK_THICKNESS, empty);
     let end = x0 + (i64::from(len) * i64::from(percent.min(100)) / 100) as i32;
-    FontSet::fill_rect(pixels, w, h, x0, mid - 3, (end - x0).max(0) as u32, 7, fill);
-    fill_circle(pixels, w, h, x0, mid, 3, fill);
+    let filled = (end - x0).max(0) as u32;
+    if filled > 0 {
+        FontSet::fill_rect(pixels, w, h, x0, mid, filled, TRACK_THICKNESS, fill);
+    }
     if let Some(color) = knob {
-        fill_circle(pixels, w, h, end, mid, 7, color);
+        FontSet::fill_rect(
+            pixels,
+            w,
+            h,
+            end,
+            mid,
+            SLIDER_HANDLE_THICKNESS,
+            TRACK_THICKNESS,
+            color,
+        );
     }
 }
 
@@ -2157,6 +2155,63 @@ mod tests {
         assert_eq!(track_center(Kind::BatteryBar, row_mid), row_mid);
         assert_eq!(track_center(Kind::Header, row_mid), row_mid);
         assert_eq!(track_center(Kind::VolumeSlider, 0), -1);
+    }
+
+    #[test]
+    fn volume_brightness_and_battery_tracks_are_one_pixel_thick() {
+        let (w, h) = (24, 11);
+        let mut interactive = vec![0; (w * h) as usize];
+        draw_track(
+            &mut interactive,
+            w,
+            h,
+            (2, 21),
+            5,
+            50,
+            0x11_1111,
+            0x22_2222,
+            Some(0x33_3333),
+        );
+
+        // At 50%, the one-pixel handle sits at x=11. No track or handle
+        // pixels are painted above or below the shared one-pixel centreline.
+        assert_eq!(interactive[(5 * w + 11) as usize], 0x33_3333);
+        for y in 0..h {
+            for x in 0..w {
+                if y != 5 {
+                    assert_eq!(interactive[(y * w + x) as usize], 0);
+                }
+            }
+        }
+        assert!(interactive[(5 * w + 2) as usize..(5 * w + 21) as usize]
+            .iter()
+            .all(|pixel| *pixel != 0));
+
+        // The battery uses the same one-pixel track without an interactive
+        // handle, preserving its read-only appearance.
+        let mut battery = vec![0; (w * h) as usize];
+        draw_track(
+            &mut battery,
+            w,
+            h,
+            (2, 21),
+            5,
+            75,
+            0x44_4444,
+            0x55_5555,
+            None,
+        );
+        for y in 0..h {
+            for x in 0..w {
+                if y != 5 {
+                    assert_eq!(battery[(y * w + x) as usize], 0);
+                }
+            }
+        }
+        assert_eq!(battery[(5 * w + 2) as usize], 0x44_4444);
+        assert_eq!(battery[(5 * w + 20) as usize], 0x55_5555);
+        assert_eq!(TRACK_THICKNESS, 1);
+        assert_eq!(SLIDER_HANDLE_THICKNESS, 1);
     }
 
     #[test]
