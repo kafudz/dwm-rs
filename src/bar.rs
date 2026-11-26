@@ -317,7 +317,7 @@ impl Bar {
         if text.is_empty() || !cfg!(feature = "text") {
             return None;
         }
-        // The clock glyph is rendered in its own fixed 16 px cell; the time
+        // The clock glyph is rendered in its own fixed 14 px cell; the time
         // and its existing separator use the 16 px workspace font size.
         let content_width = text.strip_prefix(CLOCK_ICON).map_or_else(
             || self.workspace_text_width(text),
@@ -592,7 +592,7 @@ impl Bar {
             if fits {
                 let left_pad = wlrpad / 2;
                 if let Some(tail) = clock_text.strip_prefix(CLOCK_ICON) {
-                    // Keep the clock glyph visually 16x16 even when the
+                    // Keep the clock glyph visually 14x14 even when the
                     // workspace font is configured smaller. The separator
                     // and time remain normal text, and clock_span() measures
                     // this same layout for click hit-testing.
