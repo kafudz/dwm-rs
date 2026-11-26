@@ -362,8 +362,17 @@ fn handle_button(
         if region == Click::WinTitle {
             let symbol = wm.monitors[idx].layout().symbol();
             let sw = wm.bar.workspace_text_width(symbol) + lrpad;
+            // The network label sits right after the layout symbol.
+            let nw = if wm.network_text.is_empty() {
+                0
+            } else {
+                wm.bar.workspace_text_width(&wm.network_text) + lrpad
+            };
+            let left_end = cursor + sw as i32 + nw as i32;
             if x < cursor + sw as i32 {
                 region = Click::LayoutSymbol;
+            } else if x < left_end {
+                region = Click::Network;
             } else {
                 // A right-hand tray shrinks the bar window; a left-hand tray
                 // does not. This mirrors upstream's `buttonpress()`.
@@ -384,11 +393,7 @@ fn handle_button(
                     // Same free-space rule as the drawing code, so a click on
                     // a tag, the layout symbol or the status never hits it.
                     let cx_end = cx + cw as i32;
-                    if cx >= cursor + sw as i32
-                        && cx_end <= barw - statusw - gap
-                        && x >= cx
-                        && x < cx_end
-                    {
+                    if cx >= left_end && cx_end <= barw - statusw - gap && x >= cx && x < cx_end {
                         region = Click::Clock;
                     }
                 }
@@ -444,6 +449,8 @@ fn handle_property(wm: &mut Wm, window: Window, atom: Atom, state: Property) {
             wm.update_status_if_changed();
         } else if atom == wm.atoms.clock_tick {
             wm.update_clock();
+        } else if atom == wm.atoms.network_status {
+            wm.update_network();
         }
         return;
     }

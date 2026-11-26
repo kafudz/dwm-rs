@@ -23,6 +23,7 @@ pub mod keys;
 pub mod layout;
 pub mod menu;
 pub mod monitor;
+pub mod network;
 pub mod rules;
 pub mod status_panel;
 pub mod systray;

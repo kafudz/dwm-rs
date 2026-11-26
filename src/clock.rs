@@ -1,4 +1,5 @@
-//! Bar clock: formatted local time plus a once-a-minute wake-up tick.
+//! Bar clock text, plus the background ticker that wakes the WM once a minute
+//! (clock) and every few seconds (network status).
 //!
 //! The crate has no libc/chrono dependency (and no `unsafe`), so the local
 //! time zone is resolved by `date(1)`. It runs at most once per minute, never
@@ -35,37 +36,81 @@ pub fn date_output(format: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Seconds to sleep so the next wake-up lands on a minute boundary.
-pub fn seconds_to_next_minute(unix_secs: u64) -> u64 {
-    60 - unix_secs % 60
+/// The ticker wakes on every multiple of this many seconds.
+const POLL_SECS: u64 = 5;
+
+/// Seconds to sleep so the next wake-up lands on a [`POLL_SECS`] boundary.
+/// Minute boundaries are such boundaries, so the clock is never late.
+pub fn seconds_to_next_poll(unix_secs: u64) -> u64 {
+    POLL_SECS - unix_secs % POLL_SECS
 }
 
-/// Start a detached thread that touches `atom` on the root window at every
-/// minute boundary. The WM already selects `PropertyChange` on the root, so
-/// the property notification wakes its blocking event loop. The thread owns
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Start a detached thread that drives the bar's periodic updates. It owns
 /// its own X connection and exits quietly if that connection dies.
-pub fn spawn_ticker(root: Window, atom: Atom) {
+///
+/// * Every [`POLL_SECS`] it polls the network status (this may block on
+///   `nmcli`, which is why it does not run on the WM thread) and, when the
+///   label changed, publishes it as a UTF-8 property `network_atom` on the
+///   root window.
+/// * At every minute boundary, and once at start, it touches `tick_atom`.
+///
+/// The WM already selects `PropertyChange` on the root, so either property
+/// notification wakes its blocking event loop.
+pub fn spawn_ticker(root: Window, tick_atom: Atom, network_atom: Atom, utf8_atom: Atom) {
     let spawned = std::thread::Builder::new()
-        .name("dwm-rs-clock".into())
+        .name("dwm-rs-ticker".into())
         .spawn(move || {
             let Ok((conn, _)) = RustConnection::connect(None) else {
                 return;
             };
+            let mut last_network: Option<String> = None;
+            let mut minute_tick = true;
             loop {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                std::thread::sleep(Duration::from_secs(seconds_to_next_minute(now)));
-                let sent = conn
-                    .change_property32(PropMode::REPLACE, root, atom, AtomEnum::CARDINAL, &[0])
-                    .is_ok();
-                if !sent || conn.flush().is_err() {
+                let network = crate::network::status_text();
+                if last_network.as_deref() != Some(network.as_str()) {
+                    let sent = conn
+                        .change_property8(
+                            PropMode::REPLACE,
+                            root,
+                            network_atom,
+                            utf8_atom,
+                            network.as_bytes(),
+                        )
+                        .is_ok();
+                    if !sent {
+                        return;
+                    }
+                    last_network = Some(network);
+                }
+                if minute_tick {
+                    let sent = conn
+                        .change_property32(
+                            PropMode::REPLACE,
+                            root,
+                            tick_atom,
+                            AtomEnum::CARDINAL,
+                            &[0],
+                        )
+                        .is_ok();
+                    if !sent {
+                        return;
+                    }
+                }
+                if conn.flush().is_err() {
                     return;
                 }
+                std::thread::sleep(Duration::from_secs(seconds_to_next_poll(unix_secs())));
+                minute_tick = unix_secs() % 60 < POLL_SECS;
             }
         });
     if let Err(err) = spawned {
-        tracing::warn!("clock ticker not started: {err}");
+        tracing::warn!("ticker thread not started: {err}");
     }
 }
 
@@ -74,12 +119,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn next_minute_is_always_between_one_and_sixty_seconds() {
-        assert_eq!(seconds_to_next_minute(0), 60);
-        assert_eq!(seconds_to_next_minute(59), 1);
-        assert_eq!(seconds_to_next_minute(61), 59);
+    fn next_poll_is_always_between_one_and_five_seconds() {
+        assert_eq!(seconds_to_next_poll(0), 5);
+        assert_eq!(seconds_to_next_poll(4), 1);
+        assert_eq!(seconds_to_next_poll(59), 1);
+        // Every minute boundary is a poll boundary.
+        for minute in 0..5u64 {
+            let now = minute * 60 + 55;
+            assert_eq!((now + seconds_to_next_poll(now)) % 60, 0);
+        }
         for s in 0..300 {
-            assert!((1..=60).contains(&seconds_to_next_minute(s)));
+            assert!((1..=POLL_SECS).contains(&seconds_to_next_poll(s)));
         }
     }
 }

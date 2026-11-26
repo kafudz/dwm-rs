@@ -1,0 +1,750 @@
+//! Network status for the bar and the network popup opened by clicking it.
+//!
+//! Status comes from NetworkManager's `nmcli`, with a `/sys/class/net`
+//! fallback when it is missing. `nmcli` can block (for example while
+//! NetworkManager restarts), so the bar never calls it from the event loop:
+//! the clock/network ticker thread polls it and publishes the label on the
+//! root window (see `clock::spawn_ticker`). The popup is a short-lived child
+//! (`dwm-rs --network ...`), like the menu and the calendar.
+
+use std::fs;
+use std::process::{Command, Stdio};
+
+use anyhow::{anyhow, Result};
+use x11rb::connection::Connection;
+use x11rb::image::Image;
+use x11rb::protocol::xproto::{
+    AtomEnum, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
+    GrabMode, InputFocus, PropMode, StackMode, Window, WindowClass,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+
+use crate::bar::write_pixels;
+use crate::calendar::{parse_args, CalendarInvocation};
+use crate::config::DEFAULT_CONFIG;
+use crate::font::FontSet;
+use crate::keys::KeyMap;
+use crate::menu::{grab_keyboard, keymap, mix};
+use crate::util::Rect;
+
+const NET_WM_CLASS: &[u8] = b"dwm-rs-network\0dwm-rs-network\0";
+const NET_TITLE: &[u8] = b"dwm-rs network";
+
+const XK_ESCAPE: u32 = 0xff1b;
+const ASCII_Q: u32 = 0x0071;
+
+const PAD: u32 = 14;
+const EDGE_GAP: u32 = 4;
+const WIDTH: u32 = 480;
+const FONT_PX: f32 = 15.0;
+const MAX_APS: usize = 8;
+const MAX_BAR_NAME: usize = 16;
+const EDITOR: &str = "nm-connection-editor";
+
+// ------------------------------------------------------------ nmcli parsing
+
+/// One network device from `nmcli device status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    pub name: String,
+    pub kind: String,
+    pub state: String,
+    pub connection: String,
+}
+
+/// One Wi-Fi access point from `nmcli device wifi list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessPoint {
+    pub in_use: bool,
+    pub ssid: String,
+    pub signal: u32,
+    pub security: String,
+}
+
+/// Split one line of `nmcli -t` output: fields are separated by `:` and a
+/// literal `:` or `\` inside a field is escaped with a backslash.
+pub fn split_terse(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            ':' => fields.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+/// Parse `nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status`. Loopback
+/// and Wi-Fi P2P pseudo devices are dropped.
+pub fn parse_devices(text: &str) -> Vec<Device> {
+    text.lines()
+        .filter_map(|line| {
+            let f = split_terse(line);
+            if f.len() < 3 || f[0].is_empty() {
+                return None;
+            }
+            let kind = f[1].clone();
+            if kind == "loopback" || kind == "wifi-p2p" {
+                return None;
+            }
+            Some(Device {
+                name: f[0].clone(),
+                kind,
+                state: f[2].clone(),
+                connection: f.get(3).cloned().unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// Parse `nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY device wifi list`: hidden
+/// networks are dropped, duplicates (several APs per SSID) keep the active or
+/// strongest one, and the result is ordered active first, then by signal.
+pub fn parse_access_points(text: &str) -> Vec<AccessPoint> {
+    let mut aps: Vec<AccessPoint> = text
+        .lines()
+        .filter_map(|line| {
+            let f = split_terse(line);
+            if f.len() < 3 || f[1].is_empty() {
+                return None;
+            }
+            Some(AccessPoint {
+                in_use: f[0].trim() == "*",
+                ssid: f[1].clone(),
+                signal: f[2].trim().parse().unwrap_or(0),
+                security: f.get(3).cloned().unwrap_or_default(),
+            })
+        })
+        .collect();
+    aps.sort_by(|a, b| b.in_use.cmp(&a.in_use).then(b.signal.cmp(&a.signal)));
+    let mut seen = std::collections::HashSet::new();
+    aps.retain(|ap| seen.insert(ap.ssid.clone()));
+    aps.truncate(MAX_APS);
+    aps
+}
+
+/// Shorten `text` to at most `max` characters, ending in `...` when cut.
+pub fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let keep = max.saturating_sub(3);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+/// The short label shown in the bar.
+pub fn summarize(devices: &[Device]) -> String {
+    let relevant = |d: &&Device| d.kind == "wifi" || d.kind == "ethernet";
+    let connected = |d: &&Device| d.state.starts_with("connected");
+    if let Some(d) = devices
+        .iter()
+        .filter(relevant)
+        .find(|d| connected(d) && d.kind == "wifi")
+    {
+        return if d.connection.is_empty() || d.connection == "--" {
+            "Wi-Fi".to_owned()
+        } else {
+            format!("Wi-Fi {}", truncate(&d.connection, MAX_BAR_NAME))
+        };
+    }
+    if devices
+        .iter()
+        .filter(relevant)
+        .any(|d| connected(&d) && d.kind == "ethernet")
+    {
+        return "Wired".to_owned();
+    }
+    if devices
+        .iter()
+        .filter(relevant)
+        .any(|d| d.state.starts_with("connecting"))
+    {
+        return "Connecting".to_owned();
+    }
+    "Offline".to_owned()
+}
+
+fn nmcli(args: &[&str]) -> Option<String> {
+    Command::new("nmcli")
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+}
+
+/// Label used when `nmcli` is not installed: look at the kernel's view.
+fn sysfs_summary() -> String {
+    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+        return "Offline".to_owned();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == "lo" {
+            continue;
+        }
+        let path = entry.path();
+        let up = fs::read_to_string(path.join("operstate"))
+            .map(|s| s.trim() == "up")
+            .unwrap_or(false);
+        if up {
+            return if path.join("wireless").exists() {
+                "Wi-Fi".to_owned()
+            } else {
+                "Wired".to_owned()
+            };
+        }
+    }
+    "Offline".to_owned()
+}
+
+/// Current network label for the bar. May block: call it off the WM thread.
+pub fn status_text() -> String {
+    match nmcli(&[
+        "-t",
+        "-f",
+        "DEVICE,TYPE,STATE,CONNECTION",
+        "device",
+        "status",
+    ]) {
+        Some(text) => summarize(&parse_devices(&text)),
+        None => sysfs_summary(),
+    }
+}
+
+// ------------------------------------------------------------------ popup
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Title,
+    Heading,
+    Normal,
+    Active,
+    Dim,
+    Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Line {
+    text: String,
+    kind: Kind,
+}
+
+fn line(kind: Kind, text: impl Into<String>) -> Line {
+    Line {
+        text: text.into(),
+        kind,
+    }
+}
+
+/// Build the popup text. `devices` is `None` when `nmcli` is unavailable.
+fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint]) -> Vec<Line> {
+    let mut lines = vec![line(Kind::Title, "Network")];
+    match devices {
+        None => lines.push(line(Kind::Dim, "nmcli (NetworkManager) is not available")),
+        Some(devices) => {
+            lines.push(line(Kind::Heading, "Devices"));
+            if devices.is_empty() {
+                lines.push(line(Kind::Dim, "No network devices"));
+            }
+            for d in devices {
+                let connection = if d.connection == "--" {
+                    ""
+                } else {
+                    &d.connection
+                };
+                let text = format!(
+                    "{:<10} {:<9} {:<13} {}",
+                    truncate(&d.name, 10),
+                    truncate(&d.kind, 9),
+                    truncate(&d.state, 13),
+                    truncate(connection, 24),
+                );
+                let kind = if d.state.starts_with("connected") {
+                    Kind::Active
+                } else {
+                    Kind::Normal
+                };
+                lines.push(line(kind, text.trim_end()));
+            }
+            if !aps.is_empty() {
+                lines.push(line(Kind::Heading, "Wi-Fi networks"));
+                for ap in aps {
+                    let text = format!(
+                        "{} {:<24} {:>3}%  {}",
+                        if ap.in_use { '*' } else { ' ' },
+                        truncate(&ap.ssid, 24),
+                        ap.signal,
+                        if ap.security.is_empty() || ap.security == "--" {
+                            "open"
+                        } else {
+                            &ap.security
+                        },
+                    );
+                    let kind = if ap.in_use {
+                        Kind::Active
+                    } else {
+                        Kind::Normal
+                    };
+                    lines.push(line(kind, text));
+                }
+            }
+        }
+    }
+    lines.push(line(Kind::Action, "> Edit connections..."));
+    lines
+}
+
+struct Metrics {
+    width: u32,
+    height: u32,
+    row_h: u32,
+}
+
+impl Metrics {
+    fn new(font: &FontSet, rows: usize) -> Self {
+        let row_h = font.height + 8;
+        Self {
+            width: WIDTH,
+            height: PAD * 2 + row_h * rows as u32,
+            row_h,
+        }
+    }
+
+    /// Row index under a y coordinate inside the popup.
+    fn row_at(&self, y: i32) -> Option<usize> {
+        let top = PAD as i32;
+        (y >= top).then(|| ((y - top) as u32 / self.row_h) as usize)
+    }
+
+    fn contains(&self, x: i32, y: i32) -> bool {
+        x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32
+    }
+}
+
+/// Top-left corner: under the bar's left end for a top bar, above it for a
+/// bottom bar, always kept on screen.
+fn popup_origin(area: Rect, bottom: bool, m: &Metrics, screen_w: u32, screen_h: u32) -> (i16, i16) {
+    let x = area.x.saturating_add(EDGE_GAP as i32);
+    let y = if bottom {
+        area.y
+            .saturating_add(area.h as i32)
+            .saturating_sub((m.height + EDGE_GAP) as i32)
+    } else {
+        area.y.saturating_add(EDGE_GAP as i32)
+    };
+    let max_x = screen_w.saturating_sub(m.width) as i32;
+    let max_y = screen_h.saturating_sub(m.height) as i32;
+    (
+        x.clamp(0, max_x).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        y.clamp(0, max_y).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+    )
+}
+
+fn draw(
+    conn: &RustConnection,
+    gc: Gcontext,
+    window: Window,
+    font: &FontSet,
+    m: &Metrics,
+    lines: &[Line],
+    root_depth: u8,
+) -> Result<()> {
+    let colors = DEFAULT_CONFIG.colors;
+    let bg = colors.norm_bg & 0x00ff_ffff;
+    let dim = mix(bg, colors.norm_fg, 0.55);
+    let border = mix(colors.norm_border, colors.sel_bg & 0x00ff_ffff, 0.6);
+    let (w, h) = (m.width, m.height);
+
+    let mut pixels = vec![bg; w as usize * h as usize];
+    FontSet::fill_rect(&mut pixels, w, h, 0, 0, w, 1, border);
+    FontSet::fill_rect(&mut pixels, w, h, 0, h as i32 - 1, w, 1, border);
+    FontSet::fill_rect(&mut pixels, w, h, 0, 0, 1, h, border);
+    FontSet::fill_rect(&mut pixels, w, h, w as i32 - 1, 0, 1, h, border);
+
+    for (i, l) in lines.iter().enumerate() {
+        let fg = match l.kind {
+            Kind::Title | Kind::Active => colors.sel_fg,
+            Kind::Heading | Kind::Dim => dim,
+            Kind::Normal | Kind::Action => colors.norm_fg,
+        };
+        let y = PAD as i32
+            + (i as u32 * m.row_h) as i32
+            + (m.row_h.saturating_sub(font.height) / 2) as i32;
+        font.draw_text_at(
+            &mut pixels,
+            w,
+            h,
+            PAD as i32,
+            y,
+            w - 2 * PAD,
+            0,
+            &l.text,
+            fg,
+        );
+    }
+
+    let mut image = Image::allocate_native(w as u16, h as u16, root_depth, conn.setup())?;
+    write_pixels(&mut image, &pixels);
+    image.put(conn, window, gc, 0, 0)?;
+    Ok(())
+}
+
+/// Returns `true` when the "Edit connections" action was chosen.
+fn popup_loop(
+    conn: &RustConnection,
+    gc: Gcontext,
+    window: Window,
+    font: &FontSet,
+    map: &KeyMap,
+    m: &Metrics,
+    lines: &[Line],
+    root_depth: u8,
+) -> Result<bool> {
+    loop {
+        draw(conn, gc, window, font, m, lines, root_depth)?;
+        conn.flush()?;
+        match conn.wait_for_event()? {
+            Event::KeyPress(e) => {
+                if matches!(map.lookup(e.detail, 0), Some(XK_ESCAPE | ASCII_Q)) {
+                    return Ok(false);
+                }
+            }
+            Event::ButtonPress(e) => {
+                let (x, y) = (i32::from(e.event_x), i32::from(e.event_y));
+                if e.event != window || !m.contains(x, y) {
+                    return Ok(false);
+                }
+                if e.detail == 1 {
+                    if let Some(row) = m.row_at(y) {
+                        if lines.get(row).is_some_and(|l| l.kind == Kind::Action) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parse `--network [--geometry x,y,w,h] [--bottom]`. `None` means the
+/// arguments are not a network-popup invocation.
+pub fn parse_cli(args: &[String]) -> Option<Result<CalendarInvocation>> {
+    if args.first().map(String::as_str) != Some("--network") {
+        return None;
+    }
+    Some(parse_args(&args[1..]))
+}
+
+pub fn run(invocation: CalendarInvocation) -> Result<()> {
+    // Gather the data first (this can take a moment); the window appears only
+    // once there is something to show.
+    let devices_text = nmcli(&[
+        "-t",
+        "-f",
+        "DEVICE,TYPE,STATE,CONNECTION",
+        "device",
+        "status",
+    ]);
+    let devices = devices_text.as_deref().map(parse_devices);
+    let aps = nmcli(&[
+        "-t",
+        "-f",
+        "IN-USE,SSID,SIGNAL,SECURITY",
+        "device",
+        "wifi",
+        "list",
+        "--rescan",
+        "no",
+    ])
+    .map(|text| parse_access_points(&text))
+    .unwrap_or_default();
+    let lines = build_lines(devices.as_deref(), &aps);
+
+    let (conn, screen_num) = RustConnection::connect(None)?;
+    let screen = conn
+        .setup()
+        .roots
+        .get(screen_num)
+        .cloned()
+        .ok_or_else(|| anyhow!("X screen {screen_num} missing from connection setup"))?;
+    let (screen_w, screen_h) = (
+        u32::from(screen.width_in_pixels),
+        u32::from(screen.height_in_pixels),
+    );
+    let area = invocation
+        .geometry
+        .unwrap_or_else(|| Rect::new(0, 0, screen_w, screen_h));
+
+    let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX))?;
+    let m = Metrics::new(&font, lines.len());
+    let (x, y) = popup_origin(area, invocation.bottom, &m, screen_w, screen_h);
+
+    let previous_focus = conn.get_input_focus()?.reply()?;
+    let gc = conn.generate_id()?;
+    conn.create_gc(gc, screen.root, &CreateGCAux::new())?;
+
+    let window = conn.generate_id()?;
+    conn.create_window(
+        screen.root_depth,
+        window,
+        screen.root,
+        x,
+        y,
+        m.width.min(u32::from(u16::MAX)) as u16,
+        m.height.min(u32::from(u16::MAX)) as u16,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(DEFAULT_CONFIG.colors.norm_bg)
+            .override_redirect(1)
+            .event_mask(EventMask::EXPOSURE | EventMask::KEY_PRESS | EventMask::BUTTON_PRESS),
+    )?;
+    conn.change_property(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        8,
+        NET_WM_CLASS.len() as u32,
+        NET_WM_CLASS,
+    )?;
+    conn.change_property(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        8,
+        NET_TITLE.len() as u32,
+        NET_TITLE,
+    )?;
+    conn.map_window(window)?;
+    conn.configure_window(
+        window,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+    )?;
+
+    if !grab_keyboard(&conn, window) {
+        eprintln!("dwm-rs network: could not grab the keyboard; keys may not reach the popup");
+    }
+    conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)?;
+    conn.grab_pointer(
+        true,
+        window,
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+        GrabMode::ASYNC,
+        GrabMode::ASYNC,
+        x11rb::NONE,
+        x11rb::NONE,
+        x11rb::CURRENT_TIME,
+    )
+    .ok();
+    conn.flush()?;
+
+    let result = popup_loop(
+        &conn,
+        gc,
+        window,
+        &font,
+        &keymap(&conn)?,
+        &m,
+        &lines,
+        screen.root_depth,
+    );
+
+    conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+    conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+    conn.set_input_focus(
+        previous_focus.revert_to,
+        previous_focus.focus,
+        x11rb::CURRENT_TIME,
+    )
+    .ok();
+    conn.flush().ok();
+
+    if result? {
+        if let Err(err) = Command::new(EDITOR)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            eprintln!("dwm-rs network: could not start {EDITOR}: {err}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(name: &str, kind: &str, state: &str, conn: &str) -> Device {
+        Device {
+            name: name.into(),
+            kind: kind.into(),
+            state: state.into(),
+            connection: conn.into(),
+        }
+    }
+
+    #[test]
+    fn terse_fields_honour_escapes() {
+        assert_eq!(split_terse("a:b:c"), ["a", "b", "c"]);
+        assert_eq!(
+            split_terse(r"wlan0:wifi:connected:My\:Net"),
+            ["wlan0", "wifi", "connected", "My:Net"]
+        );
+        assert_eq!(split_terse(r"x\\y:z"), [r"x\y", "z"]);
+        assert_eq!(split_terse("a::"), ["a", "", ""]);
+        assert_eq!(split_terse(""), [""]);
+    }
+
+    #[test]
+    fn devices_skip_loopback_and_p2p() {
+        let text = "wlan0:wifi:connected:Home\nlo:loopback:unmanaged:--\np2p-dev-wlan0:wifi-p2p:disconnected:--\neth0:ethernet:unavailable:--\n";
+        let devices = parse_devices(text);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0], dev("wlan0", "wifi", "connected", "Home"));
+        assert_eq!(devices[1].state, "unavailable");
+    }
+
+    #[test]
+    fn summary_prefers_wifi_then_wired_then_connecting() {
+        let wifi = dev("wlan0", "wifi", "connected", "Home");
+        let eth = dev("eth0", "ethernet", "connected", "Wired connection 1");
+        assert_eq!(summarize(&[eth.clone(), wifi.clone()]), "Wi-Fi Home");
+        assert_eq!(summarize(&[eth]), "Wired");
+        assert_eq!(
+            summarize(&[dev(
+                "wlan0",
+                "wifi",
+                "connecting (getting IP configuration)",
+                "Home"
+            )]),
+            "Connecting"
+        );
+        assert_eq!(
+            summarize(&[dev("wlan0", "wifi", "disconnected", "--")]),
+            "Offline"
+        );
+        assert_eq!(summarize(&[]), "Offline");
+        assert_eq!(
+            summarize(&[dev("wlan0", "wifi", "connected", "--")]),
+            "Wi-Fi"
+        );
+        assert_eq!(
+            summarize(&[dev("docker0", "bridge", "connected", "docker0")]),
+            "Offline"
+        );
+    }
+
+    #[test]
+    fn long_names_are_truncated_in_the_bar() {
+        let long = dev(
+            "wlan0",
+            "wifi",
+            "connected",
+            "A very long network name indeed",
+        );
+        let label = summarize(&[long]);
+        assert_eq!(label, "Wi-Fi A very long n...");
+        assert_eq!(truncate("short", 16), "short");
+        assert_eq!(truncate("abcdef", 3), "...");
+    }
+
+    #[test]
+    fn access_points_are_deduplicated_and_sorted() {
+        let text = " :Cafe:40:WPA2\n*:Home:70:WPA2\n :Home:90:WPA2\n :Strong:95:--\n :: 50:WPA2\n";
+        let aps = parse_access_points(text);
+        let names: Vec<&str> = aps.iter().map(|a| a.ssid.as_str()).collect();
+        assert_eq!(names, ["Home", "Strong", "Cafe"]);
+        assert!(aps[0].in_use);
+        assert_eq!(aps[0].signal, 70);
+    }
+
+    #[test]
+    fn access_point_list_is_capped() {
+        let text: String = (0..20).map(|i| format!(" :net{i}:{i}:WPA2\n")).collect();
+        assert_eq!(parse_access_points(&text).len(), MAX_APS);
+    }
+
+    #[test]
+    fn popup_text_covers_all_states() {
+        let lines = build_lines(None, &[]);
+        assert_eq!(lines.first().map(|l| l.kind), Some(Kind::Title));
+        assert!(lines.iter().any(|l| l.text.contains("not available")));
+        assert_eq!(lines.last().map(|l| l.kind), Some(Kind::Action));
+
+        let devices = [dev("wlan0", "wifi", "connected", "Home")];
+        let aps = [AccessPoint {
+            in_use: true,
+            ssid: "Home".into(),
+            signal: 70,
+            security: "WPA2".into(),
+        }];
+        let lines = build_lines(Some(&devices), &aps);
+        assert!(lines
+            .iter()
+            .any(|l| l.kind == Kind::Active && l.text.starts_with("wlan0")));
+        assert!(lines.iter().any(|l| l.text.starts_with("* Home")));
+    }
+
+    #[test]
+    fn click_rows_and_bounds() {
+        let m = Metrics {
+            width: 480,
+            height: 200,
+            row_h: 24,
+        };
+        assert_eq!(m.row_at(PAD as i32 - 1), None);
+        assert_eq!(m.row_at(PAD as i32), Some(0));
+        assert_eq!(m.row_at(PAD as i32 + 24), Some(1));
+        assert!(m.contains(0, 0) && !m.contains(480, 10) && !m.contains(10, -1));
+    }
+
+    #[test]
+    fn popup_sits_at_the_left_edge_and_stays_on_screen() {
+        let m = Metrics {
+            width: 480,
+            height: 200,
+            row_h: 24,
+        };
+        let area = Rect::new(0, 30, 1920, 1050);
+        assert_eq!(popup_origin(area, false, &m, 1920, 1080), (4, 34));
+        assert_eq!(
+            popup_origin(area, true, &m, 1920, 1080),
+            (4, 30 + 1050 - 204)
+        );
+        assert_eq!(
+            popup_origin(Rect::new(0, 0, 300, 100), false, &m, 300, 100),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn parses_cli() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(parse_cli(&args(&["--calendar"])).is_none());
+        let inv = parse_cli(&args(&["--network", "--geometry", "0,30,1920,1050"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.geometry, Some(Rect::new(0, 30, 1920, 1050)));
+        assert!(!inv.bottom);
+    }
+}

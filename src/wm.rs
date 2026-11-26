@@ -90,6 +90,9 @@ pub struct Wm {
     /// Formatted local time drawn in the centre of every bar; refreshed once
     /// a minute by [`Wm::update_clock`].
     pub clock_text: String,
+    /// Network label (`Wi-Fi <name>`, `Wired`, `Offline`) drawn after the layout
+    /// symbol; published by the ticker thread, empty until the first poll.
+    pub network_text: String,
 }
 
 impl Wm {
@@ -245,8 +248,14 @@ impl Wm {
             panel_snapshot: Vec::new(),
             popup_grab: false,
             clock_text: crate::clock::clock_text(),
+            network_text: String::new(),
         };
-        crate::clock::spawn_ticker(root, wm.atoms.clock_tick);
+        crate::clock::spawn_ticker(
+            root,
+            wm.atoms.clock_tick,
+            wm.atoms.network_status,
+            wm.atoms.utf8_string,
+        );
 
         wm.create_bar_windows()?;
         wm.grab_keys()?;
@@ -1651,6 +1660,7 @@ impl Wm {
             status_width,
             is_selected,
             &self.clock_text,
+            &self.network_text,
         );
         // Do not raise the bar here. Raising it on every redraw buried the
         // dwmstatus panel; the panel's restack then fired another event, which
@@ -1983,6 +1993,19 @@ impl Wm {
         self.draw_all_bars();
     }
 
+    /// The ticker thread published a new network label on the root window.
+    pub fn update_network(&mut self) {
+        let text = self
+            .atoms
+            .get_text_opt(&self.conn, self.root, self.atoms.network_status)
+            .unwrap_or_default();
+        if text == self.network_text {
+            return;
+        }
+        self.network_text = text;
+        self.draw_all_bars();
+    }
+
     pub fn update_status(&mut self) {
         if !cfg!(feature = "dwmstatus") {
             return;
@@ -2114,6 +2137,16 @@ impl Wm {
     /// Open the month-calendar popup as a short-lived child process, anchored
     /// to the bar edge of the focused monitor (it is centred, like the clock).
     pub fn spawn_calendar(&mut self) {
+        self.spawn_popup("--calendar");
+    }
+
+    /// Open the network popup, anchored at the left end of the bar.
+    pub fn spawn_network(&mut self) {
+        self.spawn_popup("--network");
+    }
+
+    /// Start `dwm-rs <flag> --geometry <work area> [--bottom]` as a child.
+    fn spawn_popup(&mut self, flag: &str) {
         let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
         let exe = strip_deleted_suffix(exe);
         let area = self
@@ -2123,7 +2156,7 @@ impl Wm {
             .unwrap_or(self.screen_rect);
         let geometry = format!("{},{},{},{}", area.x, area.y, area.w, area.h);
         let mut cmd = Command::new(exe);
-        cmd.args(["--calendar", "--geometry", &geometry]);
+        cmd.args([flag, "--geometry", &geometry]);
         if !self.config.top_bar {
             cmd.arg("--bottom");
         }
@@ -2134,7 +2167,7 @@ impl Wm {
             .spawn()
         {
             Ok(child) => self.children.push(child),
-            Err(e) => tracing::error!("failed to open calendar: {e}"),
+            Err(e) => tracing::error!("failed to open {flag} popup: {e}"),
         }
     }
 
@@ -2171,6 +2204,7 @@ impl Wm {
             Action::Spawn(argv) => self.spawn(argv),
             Action::Menu(mode) => self.spawn_menu(mode),
             Action::Calendar => self.spawn_calendar(),
+            Action::Network => self.spawn_network(),
             Action::ToggleBar => self.toggle_bar(),
             Action::FocusStack(dir) => self.focus_stack(dir),
             Action::IncNmMaster(d) => self.inc_nmaster(d),

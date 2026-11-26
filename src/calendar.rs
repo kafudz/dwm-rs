@@ -87,7 +87,7 @@ pub fn parse_cli(args: &[String]) -> Option<Result<CalendarInvocation>> {
     Some(parse_args(&args[1..]))
 }
 
-fn parse_args(rest: &[String]) -> Result<CalendarInvocation> {
+pub(crate) fn parse_args(rest: &[String]) -> Result<CalendarInvocation> {
     let mut geometry = None;
     let mut bottom = false;
     let mut i = 0;

@@ -168,7 +168,10 @@ impl Bar {
         if text.is_empty() || !cfg!(feature = "text") {
             return None;
         }
-        let w = self.text_width(text).saturating_add(self.lrpad());
+        // Same face and padding as the workspace labels.
+        let w = self
+            .workspace_text_width(text)
+            .saturating_add(self.workspace_lrpad());
         let x = (full_width.saturating_sub(w) / 2) as i32;
         Some((x, w))
     }
@@ -238,6 +241,7 @@ impl Bar {
         status_width: u32,
         is_selected: bool,
         clock_text: &str,
+        network_text: &str,
     ) -> Result<()> {
         if !monitor.showbar {
             return Ok(());
@@ -353,6 +357,23 @@ impl Bar {
         );
         x += sw as i32;
 
+        // Network label, in the workspace font, right after the layout symbol.
+        if !network_text.is_empty() {
+            let nw = self.workspace_text_width(network_text) + wlrpad;
+            text_box(
+                &mut pixels,
+                x,
+                nw,
+                network_text,
+                c.norm_fg,
+                c.norm_bg,
+                false,
+                wfont,
+                wlrpad,
+            );
+            x += nw as i32;
+        }
+
         // No window title: clear everything up to the status slot. The tray is
         // stacked above this area when it is on the left.
         let status_reserved = if is_selected {
@@ -397,14 +418,14 @@ impl Bar {
                 && cx.saturating_add(cw as i32) <= status_x
                 && cx.saturating_add(cw as i32) <= width as i32;
             if fits {
-                self.font.draw_text(
+                wfont.draw_text(
                     &mut pixels,
                     width,
                     height,
                     cx,
                     0,
                     cw,
-                    lrpad / 2,
+                    wlrpad / 2,
                     clock_text,
                     c.sel_fg,
                 );

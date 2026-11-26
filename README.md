@@ -30,6 +30,11 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
 - Clock in the centre of the bar (refreshed once a minute); a left click opens
   a native month-calendar popup (`dwm-rs --calendar`; arrows/PageUp/PageDown
   change month, Up/Down year, Home/`t` today, Escape or a click outside closes)
+- Network status label after the layout symbol (Wi-Fi name, Wired, Connecting
+  or Offline; polled every 5 s off the WM thread); a left click opens a popup
+  with devices, nearby Wi-Fi networks and an "Edit connections" action
+  (`nm-connection-editor`). Needs NetworkManager's `nmcli`; without it the
+  label falls back to `/sys/class/net`
 - Systray/XEmbed: `_NET_SYSTEM_TRAY_S0` ownership, `MANAGER` announcement,
   XEmbed dock requests, icon reparenting/layout, pinning/spacing/icon-size
   options. The tray ends immediately before the volume status icon in the
@@ -144,6 +149,7 @@ Default modifier is Mod1 / Alt, matching upstream `config.h`.
       keys.rs      key/button bindings, keysym map, actions
       layout/      pure tiling algorithms + unit tests
       monitor.rs   per-monitor state, focus stack
+      network.rs   network status label and the network popup
       rules.rs     window rules (WM_CLASS / title matching)
       status_panel.rs  dwmstatus panel/popup geometry helpers
       systray.rs   systray ownership and XEmbed docking

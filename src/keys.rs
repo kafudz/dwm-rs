@@ -116,6 +116,8 @@ pub enum Action {
     Menu(MenuMode),
     /// Open the built-in month-calendar popup.
     Calendar,
+    /// Open the network status popup.
+    Network,
     ToggleBar,
     FocusStack(i32),
     IncNmMaster(i32),
@@ -154,6 +156,8 @@ pub enum Click {
     StatusText,
     /// The clock drawn in the centre of the bar.
     Clock,
+    /// The network status label on the left of the bar.
+    Network,
     WinTitle,
     ClientWin,
     RootWin,
