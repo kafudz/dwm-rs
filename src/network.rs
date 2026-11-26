@@ -1179,7 +1179,7 @@ mod tests {
 
     #[test]
     fn popup_text_covers_all_states() {
-        let lines = build_lines(None, &[], None);
+        let lines = build_lines(None, &[], None, None);
         assert_eq!(lines.first().map(|l| l.kind), Some(Kind::Title));
         assert!(lines.iter().any(|l| l.text.contains("not available")));
         assert_eq!(lines.last().map(|l| l.kind), Some(Kind::Action));
