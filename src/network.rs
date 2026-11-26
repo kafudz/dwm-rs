@@ -276,14 +276,20 @@ fn read_wifi_enabled() -> Option<bool> {
     parse_wifi_radio_state(&nmcli(&["-t", "radio", "wifi"])?)
 }
 
-fn wifi_interface<'a>(devices: Option<&'a [Device]>) -> Option<&'a str> {
-    devices?
+
+/// The active Wi-Fi interface name, if any.
+fn wifi_interface(devices: Option<&[Device]>) -> Option<&str> {
+    let devices = devices?;
+
+    devices
         .iter()
-        .find(|device| device.kind == "wifi" && device.state.starts_with("connected"))
+        .find(|device| {
+            device.kind == "wifi" && device.state.starts_with("connected")
+        })
         .or_else(|| {
-            devices
-                .iter()
-                .find(|device| device.kind == "wifi" && device.state != "unavailable")
+            devices.iter().find(|device| {
+                device.kind == "wifi" && device.state != "unavailable"
+            })
         })
         .map(|device| device.name.as_str())
 }
