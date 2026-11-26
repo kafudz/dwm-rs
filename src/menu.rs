@@ -593,7 +593,7 @@ fn ranked_indices(apps: &[DesktopApp], query: &[char]) -> Vec<usize> {
             Some((score, i))
         })
         .collect();
-        
+
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
             // Zero-allocation tie-breaker using pre-computed lowercase chars
@@ -957,7 +957,7 @@ fn menu_loop(
             conn.configure_window(window, &ConfigureWindowAux::new().height(next_height))?;
             current_height = next_height;
         }
-        
+
         // CRITICAL FIX: Calculate visible_rows dynamically based on current_height,
         // not max_height. Otherwise, scrolling and page-down go out of bounds when
         // the menu window shrinks.
@@ -1052,6 +1052,8 @@ fn menu_loop(
                     _ => {}
                 }
             }
+            Event::UnmapNotify(e) if e.window == window => break,
+            Event::DestroyNotify(e) if e.window == window => break,
             _ => {}
         }
     }
@@ -1071,6 +1073,125 @@ pub(crate) fn grab_keyboard(conn: &RustConnection, window: Window) -> bool {
         std::thread::sleep(Duration::from_millis(25));
     }
     false
+}
+
+/// Own both input grabs for the lifetime of a popup.
+///
+/// A popup that failed to acquire either grab used to enter its blocking event
+/// loop anyway. In that state Escape could be ignored and clicks outside the
+/// window were never delivered to it, leaving an apparently frozen popup on
+/// screen. Acquiring the grabs is now an all-or-nothing operation. The pointer
+/// grab uses `owner_events = false`, so outside clicks are always delivered to
+/// the popup window with coordinates relative to that window.
+pub(crate) struct PopupSession<'a> {
+    conn: &'a RustConnection,
+    previous_revert_to: InputFocus,
+    previous_focus: Window,
+}
+
+impl<'a> PopupSession<'a> {
+    pub(crate) fn acquire(
+        conn: &'a RustConnection,
+        window: Window,
+        pointer_events: EventMask,
+    ) -> Result<Self> {
+        let previous = conn.get_input_focus()?.reply()?;
+
+        if !grab_keyboard(conn, window) {
+            return Err(anyhow!("could not acquire the X11 keyboard grab for popup"));
+        }
+
+        let mut pointer_grabbed = false;
+        for _ in 0..40 {
+            let status = conn
+                .grab_pointer(
+                    false,
+                    window,
+                    pointer_events,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                    x11rb::NONE,
+                    x11rb::NONE,
+                    x11rb::CURRENT_TIME,
+                )
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|reply| reply.status);
+            if status == Some(GrabStatus::SUCCESS) {
+                pointer_grabbed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        if !pointer_grabbed {
+            conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+            conn.set_input_focus(
+                previous.revert_to,
+                previous.focus,
+                x11rb::CURRENT_TIME,
+            )
+            .ok();
+            conn.flush().ok();
+            return Err(anyhow!("could not acquire the X11 pointer grab for popup"));
+        }
+
+        let focus_cookie = match conn.set_input_focus(
+            InputFocus::POINTER_ROOT,
+            window,
+            x11rb::CURRENT_TIME,
+        ) {
+            Ok(cookie) => cookie,
+            Err(error) => {
+                conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+                conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+                conn.set_input_focus(
+                    previous.revert_to,
+                    previous.focus,
+                    x11rb::CURRENT_TIME,
+                )
+                .ok();
+                conn.flush().ok();
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = focus_cookie.check() {
+            conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+            conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+            conn.set_input_focus(
+                previous.revert_to,
+                previous.focus,
+                x11rb::CURRENT_TIME,
+            )
+            .ok();
+            conn.flush().ok();
+            return Err(error.into());
+        }
+
+        let session = Self {
+            conn,
+            previous_revert_to: previous.revert_to,
+            previous_focus: previous.focus,
+        };
+        // If flushing fails, `session` is dropped and releases both grabs.
+        conn.flush()?;
+        Ok(session)
+    }
+}
+
+impl Drop for PopupSession<'_> {
+    fn drop(&mut self) {
+        self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        self.conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+        self.conn
+            .set_input_focus(
+                self.previous_revert_to,
+                self.previous_focus,
+                x11rb::CURRENT_TIME,
+            )
+            .ok();
+        self.conn.flush().ok();
+    }
 }
 
 pub fn run(invocation: MenuInvocation) -> Result<()> {
@@ -1097,7 +1218,6 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
     let input_h = OUTER_PAD * 2 + field_height(&font);
     let initial_height = desired_height(apps.len(), input_h, row_h, max_height);
 
-    let previous_focus = conn.get_input_focus()?.reply()?;
     let gc = conn.generate_id()?;
     conn.create_gc(gc, root, &CreateGCAux::new())?;
 
@@ -1116,25 +1236,18 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
     conn.map_window(window)?;
     conn.configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
 
-    if !grab_keyboard(&conn, window) {
-        eprintln!("dwm-rs menu: could not grab the keyboard; typing may not reach the menu");
-    }
-    conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)?;
-    conn.grab_pointer(
-        true, window, EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
-        GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, x11rb::NONE, x11rb::CURRENT_TIME,
-    ).ok();
-    conn.flush()?;
-
-    let result = menu_loop(
-        &conn, gc, window, &apps, invocation.mode.prompt(), &font, &keymap(&conn)?,
-        width, initial_height, screen.root_depth, input_h, row_h, max_height,
-    );
-
-    conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-    conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
-    conn.set_input_focus(previous_focus.revert_to, previous_focus.focus, x11rb::CURRENT_TIME).ok();
-    conn.flush().ok();
+    let map = keymap(&conn)?;
+    let result = {
+        let _session = PopupSession::acquire(
+            &conn,
+            window,
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+        )?;
+        menu_loop(
+            &conn, gc, window, &apps, invocation.mode.prompt(), &font, &map,
+            width, initial_height, screen.root_depth, input_h, row_h, max_height,
+        )
+    };
     result
 }
 
@@ -1202,11 +1315,11 @@ Terminal=false
         let fir: Vec<char> = "fir".chars().collect();
         let web: Vec<char> = "web".chars().collect();
         let firefox: Vec<char> = "firefox web browser".chars().collect();
-        
+
         let prefix = fuzzy_score(&firefox, &fir).unwrap();
         let middle = fuzzy_score(&firefox, &web).unwrap();
         assert!(prefix > middle);
-        
+
         let zzz: Vec<char> = "zzz".chars().collect();
         assert!(fuzzy_score(&firefox, &zzz).is_none());
     }

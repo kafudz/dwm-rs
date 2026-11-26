@@ -8,14 +8,17 @@
 //! (`dwm-rs --network ...`), like the menu and the calendar.
 
 use std::fs;
-use std::process::{Command, Stdio};
+use std::io::{self, Read};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use x11rb::connection::Connection;
 use x11rb::image::Image;
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
-    GrabMode, InputFocus, PropMode, StackMode, Window, WindowClass,
+    PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -25,7 +28,7 @@ use crate::calendar::{parse_args, CalendarInvocation};
 use crate::config::DEFAULT_CONFIG;
 use crate::font::FontSet;
 use crate::keys::KeyMap;
-use crate::menu::{grab_keyboard, keymap, mix, round_corners};
+use crate::menu::{keymap, mix, round_corners, PopupSession};
 use crate::util::Rect;
 
 const NET_WM_CLASS: &[u8] = b"dwm-rs-network\0dwm-rs-network\0";
@@ -72,6 +75,100 @@ const MAX_APS: usize = 8;
 /// Volume change per mouse-wheel notch, in percent.
 const WHEEL_STEP: i32 = 5;
 const EDITOR: &str = "nm-connection-editor";
+/// Hardware/service queries must not keep a just-opened popup waiting forever.
+const READ_COMMAND_TIMEOUT: Duration = Duration::from_millis(1800);
+/// Explicit user-requested changes get a little longer, but still must finish.
+const ACTION_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Capture a small command's output without allowing a stalled desktop service
+/// (NetworkManager, PulseAudio, etc.) to block a popup indefinitely.
+fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            "command stdout pipe was not created",
+        ));
+    };
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut stdout = stdout;
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = stop_child(&mut child);
+                let _ = reader.join();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("command exceeded {} ms", timeout.as_millis()),
+                ));
+            }
+            Err(error) => {
+                let _ = stop_child(&mut child);
+                let _ = reader.join();
+                return Err(error);
+            }
+        }
+    };
+    let stdout = reader.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
+/// Wait for a quiet command with a hard deadline, killing it if it stalls.
+fn status_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<ExitStatus> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = stop_child(&mut child);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("command exceeded {} ms", timeout.as_millis()),
+                ));
+            }
+            Err(error) => {
+                let _ = stop_child(&mut child);
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn stop_child(child: &mut Child) -> io::Result<()> {
+    match child.kill() {
+        Ok(()) => child.wait().map(|_| ()),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => child.wait().map(|_| ()),
+        Err(error) => Err(error),
+    }
+}
 
 // Bar icons: Nerd Font v3 Material Design network glyphs (nf-md-*).
 /// Connected over Wi-Fi (nf-md-wifi).
@@ -253,11 +350,10 @@ pub fn summarize(devices: &[Device]) -> &'static str {
 }
 
 fn nmcli(args: &[&str]) -> Option<String> {
-    Command::new("nmcli")
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+    output_with_timeout(
+        Command::new("nmcli").args(args),
+        READ_COMMAND_TIMEOUT,
+    )
         .ok()
         .filter(|out| out.status.success())
         .and_then(|out| String::from_utf8(out.stdout).ok())
@@ -276,20 +372,14 @@ fn read_wifi_enabled() -> Option<bool> {
     parse_wifi_radio_state(&nmcli(&["-t", "radio", "wifi"])?)
 }
 
-
-/// The active Wi-Fi interface name, if any.
-fn wifi_interface(devices: Option<&[Device]>) -> Option<&str> {
-    let devices = devices?;
-
-    devices
+fn wifi_interface<'a>(devices: Option<&'a [Device]>) -> Option<&'a str> {
+    devices?
         .iter()
-        .find(|device| {
-            device.kind == "wifi" && device.state.starts_with("connected")
-        })
+        .find(|device| device.kind == "wifi" && device.state.starts_with("connected"))
         .or_else(|| {
-            devices.iter().find(|device| {
-                device.kind == "wifi" && device.state != "unavailable"
-            })
+            devices
+                .iter()
+                .find(|device| device.kind == "wifi" && device.state != "unavailable")
         })
         .map(|device| device.name.as_str())
 }
@@ -351,12 +441,10 @@ pub fn volume_icon(v: Volume) -> &'static str {
 }
 
 fn pactl(args: &[&str]) -> Option<String> {
-    Command::new("pactl")
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+    output_with_timeout(
+        Command::new("pactl").args(args).env("LC_ALL", "C"),
+        READ_COMMAND_TIMEOUT,
+    )
         .ok()
         .filter(|out| out.status.success())
         .and_then(|out| String::from_utf8(out.stdout).ok())
@@ -364,28 +452,31 @@ fn pactl(args: &[&str]) -> Option<String> {
 
 /// Current default-sink volume, or `None` when `pactl` is unavailable.
 pub fn read_volume() -> Option<Volume> {
-    let volume = pactl(&["get-sink-volume", "@DEFAULT_SINK@"])?;
-    let mute = pactl(&["get-sink-mute", "@DEFAULT_SINK@"]).unwrap_or_default();
+    let (volume, mute) = thread::scope(|scope| {
+        let volume = scope.spawn(|| pactl(&["get-sink-volume", "@DEFAULT_SINK@"]));
+        let mute = scope.spawn(|| pactl(&["get-sink-mute", "@DEFAULT_SINK@"]));
+        (
+            volume.join().ok().flatten(),
+            mute.join().ok().flatten().unwrap_or_default(),
+        )
+    });
+    let volume = volume?;
     parse_volume(&volume, &mute)
 }
 
 fn set_volume(percent: u32) {
     let arg = format!("{}%", percent.min(100));
-    let _ = Command::new("pactl")
-        .args(["set-sink-volume", "@DEFAULT_SINK@", &arg])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = status_with_timeout(
+        Command::new("pactl").args(["set-sink-volume", "@DEFAULT_SINK@", &arg]),
+        READ_COMMAND_TIMEOUT,
+    );
 }
 
 fn toggle_mute() {
-    let _ = Command::new("pactl")
-        .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = status_with_timeout(
+        Command::new("pactl").args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"]),
+        READ_COMMAND_TIMEOUT,
+    );
 }
 
 /// Volume for an x coordinate on the slider track, 0..=100.
@@ -470,11 +561,7 @@ pub fn parse_brightness(out: &str) -> Option<u32> {
 /// Backlight level in percent, or `None` when there is no backlight or
 /// `brightnessctl` is not installed.
 pub fn read_brightness() -> Option<u32> {
-    Command::new("brightnessctl")
-        .arg("-m")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+    output_with_timeout(Command::new("brightnessctl").arg("-m"), READ_COMMAND_TIMEOUT)
         .ok()
         .filter(|out| out.status.success())
         .and_then(|out| String::from_utf8(out.stdout).ok())
@@ -483,12 +570,10 @@ pub fn read_brightness() -> Option<u32> {
 
 fn set_brightness(percent: u32) {
     let arg = format!("{percent}%");
-    let _ = Command::new("brightnessctl")
-        .args(["set", &arg])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = status_with_timeout(
+        Command::new("brightnessctl").args(["set", &arg]),
+        READ_COMMAND_TIMEOUT,
+    );
 }
 
 /// Current network icon, then the volume icon, for the bar. One label, one
@@ -629,12 +714,8 @@ fn run_power(action: Power) -> Result<()> {
             cmd
         }
     };
-    let status = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|err| anyhow!("could not start {}: {err}", action.label()))?;
+    let status = status_with_timeout(&mut cmd, ACTION_COMMAND_TIMEOUT)
+        .map_err(|err| anyhow!("{} did not complete: {err}", action.label()))?;
     if status.success() {
         Ok(())
     } else {
@@ -671,13 +752,11 @@ fn wifi_action_for_row(
 }
 
 fn checked_command(program: &str, args: &[&str]) -> Result<()> {
-    let status = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|err| anyhow!("could not start {program}: {err}"))?;
+    let status = status_with_timeout(
+        Command::new(program).args(args),
+        ACTION_COMMAND_TIMEOUT,
+    )
+        .map_err(|err| anyhow!("{program} did not complete: {err}"))?;
     if status.success() {
         Ok(())
     } else {
@@ -702,16 +781,16 @@ fn run_wifi_disconnect(device: Option<&str>, ssid: &str) -> Result<()> {
 fn run_wifi_connect(ssid: &str) -> Result<()> {
     // First try a saved profile or an open network without opening a terminal.
     // If NetworkManager needs a passphrase, retry with --ask in a terminal.
-    match Command::new("nmcli")
-        .args(["device", "wifi", "connect", ssid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
+    match status_with_timeout(
+        Command::new("nmcli").args(["device", "wifi", "connect", ssid]),
+        ACTION_COMMAND_TIMEOUT,
+    ) {
         Ok(status) if status.success() => return Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(anyhow!("nmcli is not installed; Wi-Fi controls require NetworkManager"));
+        }
+        Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+            return Err(anyhow!("NetworkManager did not respond before the Wi-Fi connection timed out"));
         }
         _ => {}
     }
@@ -1515,6 +1594,8 @@ fn popup_loop(
                     _ => {}
                 }
             }
+            Event::UnmapNotify(e) if e.window == window => return Ok(None),
+            Event::DestroyNotify(e) if e.window == window => return Ok(None),
             _ => {}
         }
     }
@@ -1530,37 +1611,56 @@ pub fn parse_cli(args: &[String]) -> Option<Result<CalendarInvocation>> {
 }
 
 pub fn run(invocation: CalendarInvocation) -> Result<()> {
-    // Gather the data first (this can take a moment); the window appears only
-    // once there is something to show.
-    let devices_text = nmcli(&[
-        "-t",
-        "-f",
-        "DEVICE,TYPE,STATE,CONNECTION",
-        "device",
-        "status",
-    ]);
-    let devices = devices_text.as_deref().map(parse_devices);
-    let wifi_enabled = read_wifi_enabled();
-    let aps = if wifi_enabled == Some(false) {
-        Vec::new()
-    } else {
-        nmcli(&[
-            "-t",
-            "-f",
-            "IN-USE,SSID,SIGNAL,SECURITY",
-            "device",
-            "wifi",
-            "list",
-            "--rescan",
-            "no",
-        ])
-        .map(|text| parse_access_points(&text))
-        .unwrap_or_default()
-    };
+    // Query the independent desktop services concurrently. Every process has
+    // a hard timeout, so a wedged NetworkManager or audio daemon cannot make
+    // the system popup appear frozen before its X window is even created.
+    let (devices, wifi_enabled, mut aps, vol, bright, battery) =
+        thread::scope(|scope| {
+            let devices_task = scope.spawn(|| {
+                nmcli(&[
+                    "-t",
+                    "-f",
+                    "DEVICE,TYPE,STATE,CONNECTION",
+                    "device",
+                    "status",
+                ])
+                .map(|text| parse_devices(&text))
+            });
+            let wifi_task = scope.spawn(read_wifi_enabled);
+            let aps_task = scope.spawn(|| {
+                nmcli(&[
+                    "-t",
+                    "-f",
+                    "IN-USE,SSID,SIGNAL,SECURITY",
+                    "device",
+                    "wifi",
+                    "list",
+                    "--rescan",
+                    "no",
+                ])
+                .map(|text| parse_access_points(&text))
+                .unwrap_or_default()
+            });
+            let volume_task = scope.spawn(read_volume);
+            let brightness_task = scope.spawn(read_brightness);
+            let battery_task = scope.spawn(read_battery);
+
+            (
+                devices_task.join().ok().flatten(),
+                wifi_task.join().ok().flatten(),
+                aps_task.join().unwrap_or_default(),
+                volume_task.join().ok().flatten(),
+                brightness_task.join().ok().flatten(),
+                battery_task.join().ok().flatten(),
+            )
+        });
+    if wifi_enabled == Some(false) {
+        aps.clear();
+    }
     let mut panel = Panel {
-        vol: read_volume(),
-        bright: read_brightness(),
-        battery: read_battery(),
+        vol,
+        bright,
+        battery,
         wifi_enabled,
     };
     let (conn, screen_num) = RustConnection::connect(None)?;
@@ -1591,7 +1691,6 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         screen_h,
     );
 
-    let previous_focus = conn.get_input_focus()?.reply()?;
     let gc = conn.generate_id()?;
     conn.create_gc(gc, screen.root, &CreateGCAux::new())?;
 
@@ -1615,7 +1714,8 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
                     | EventMask::KEY_PRESS
                     | EventMask::BUTTON_PRESS
                     | EventMask::BUTTON_RELEASE
-                    | EventMask::BUTTON1_MOTION,
+                    | EventMask::BUTTON1_MOTION
+                    | EventMask::STRUCTURE_NOTIFY,
             ),
     )?;
     conn.change_property(
@@ -1642,46 +1742,27 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
     )?;
 
-    if !grab_keyboard(&conn, window) {
-        eprintln!("dwm-rs network: could not grab the keyboard; keys may not reach the popup");
-    }
-    conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)?;
-    conn.grab_pointer(
-        true,
-        window,
-        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON1_MOTION,
-        GrabMode::ASYNC,
-        GrabMode::ASYNC,
-        x11rb::NONE,
-        x11rb::NONE,
-        x11rb::CURRENT_TIME,
-    )
-    .ok();
-    conn.flush()?;
-
-    let result = popup_loop(
-        &conn,
-        gc,
-        window,
-        &font,
-        &keymap(&conn)?,
-        &m,
-        &lines,
-        &aps,
-        devices.as_deref(),
-        &mut panel,
-        screen.root_depth,
-    );
-
-    conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-    conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
-    conn.set_input_focus(
-        previous_focus.revert_to,
-        previous_focus.focus,
-        x11rb::CURRENT_TIME,
-    )
-    .ok();
-    conn.flush().ok();
+    let map = keymap(&conn)?;
+    let result = {
+        let _session = PopupSession::acquire(
+            &conn,
+            window,
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON1_MOTION,
+        )?;
+        popup_loop(
+            &conn,
+            gc,
+            window,
+            &font,
+            &map,
+            &m,
+            &lines,
+            &aps,
+            devices.as_deref(),
+            &mut panel,
+            screen.root_depth,
+        )
+    };
 
     match result? {
         Some(PopupAction::EditConnections) => {

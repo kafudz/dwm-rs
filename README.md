@@ -30,9 +30,10 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
 - Clock in the centre of the bar (refreshed once a minute); a left click opens
   a native system popup (`dwm-rs --calendar`) with a weather strip above the
   month calendar. Weather comes from `wttr.in` via `curl` (3 s timeout, cached
-  for 15 minutes; the popup still opens with "Weather unavailable" offline).
-  Arrows/PageUp/PageDown change month, Up/Down year, Home/`t` today, Escape or
-  a click outside closes
+  for 15 minutes); the calendar opens from cache immediately and refreshes the
+  weather asynchronously, so a slow network never delays the window. Arrows/
+  PageUp/PageDown change month, Up/Down year, Home/`t` today, Escape or a click
+  outside closes
 - Compact status icons at the right of the 32 px bar, immediately after the
   systray and before the status text: network (Wi-Fi, wired, connecting or
   offline), volume, brightness, battery and a red power button. They are drawn
@@ -40,8 +41,14 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
   network glyph is polled every 5 s off the WM thread; clicking the network or
   power icon opens the same popup with devices,
   nearby Wi-Fi networks and an "Edit connections" action
-  (`nm-connection-editor`). Click the Wi-Fi heading to enable/disable the
-  NetworkManager radio; click an access point to connect, or click the active
+  (`nm-connection-editor`). Only one built-in modal popup (calendar or system)
+  runs at a time: clicking its active bar item toggles it closed, while opening
+  the other popup replaces it. Keyboard and pointer grabs are acquired as one
+  session and released on every exit path. Network/audio/brightness reads run
+  concurrently with bounded timeouts, so a stalled desktop service cannot
+  leave the system popup waiting indefinitely. Click the Wi-Fi heading to
+  enable/disable the NetworkManager radio; click an access point to connect,
+  or click the active
   access point to disconnect. Secured networks use `nmcli --ask` in `st`,
   `x-terminal-emulator` or `xterm` so the passphrase is entered in a terminal,
   not stored in the command line. The bottom of that popup contains Lock

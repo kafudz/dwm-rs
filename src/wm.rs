@@ -47,6 +47,12 @@ fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
         .unwrap_or(path)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupKind {
+    Calendar,
+    System,
+}
+
 pub struct Wm {
     pub conn: RustConnection,
     pub root: Window,
@@ -74,6 +80,8 @@ pub struct Wm {
     randr: bool,
     /// Child processes spawned by key bindings; reaped by the event loop.
     children: Vec<Child>,
+    /// Only one built-in popup may own the keyboard/pointer grabs at a time.
+    popup_child: Option<(PopupKind, Child)>,
     /// Reaping calls `try_wait` for every tracked child, so it is throttled
     /// instead of running on every X event.
     last_reap: Instant,
@@ -244,6 +252,7 @@ impl Wm {
             running: true,
             randr,
             children: Vec::new(),
+            popup_child: None,
             last_reap: Instant::now(),
             deferred_events: VecDeque::new(),
             panel_snapshot: Vec::new(),
@@ -459,8 +468,44 @@ impl Wm {
         self.children.retain_mut(|child| match child.try_wait() {
             Ok(Some(_)) => false,
             Ok(None) => true,
-            Err(_) => false,
+            Err(error) => {
+                tracing::warn!("could not inspect child process state: {error}; stopping it");
+                let _ = child.kill();
+                let _ = child.wait();
+                false
+            }
         });
+        let mut finished = false;
+        if let Some((_, child)) = self.popup_child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(_)) => finished = true,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.popup_child = None;
+        }
+    }
+
+    /// Terminate the active built-in popup and wait for it to release its X11
+    /// connection. This prevents overlapping popup children from fighting for
+    /// the global keyboard/pointer grabs and also makes restart/quit reliable.
+    fn stop_popup_child(&mut self) {
+        let Some((_, mut child)) = self.popup_child.take() else {
+            return;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
     }
 
     // ---------------------------------------------------------- EWMH state
@@ -1812,10 +1857,12 @@ impl Wm {
     }
 
     pub fn quit(&mut self) {
+        self.stop_popup_child();
         self.running = false;
     }
 
     pub fn restart(&mut self) -> Result<()> {
+        self.stop_popup_child();
         let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
         // After a package upgrade the running process still points at the old,
         // replaced file: /proc/self/exe ends in " (deleted)". Exec the installed
@@ -2183,7 +2230,7 @@ impl Wm {
     /// Open the month-calendar popup as a short-lived child process, anchored
     /// to the bar edge of the focused monitor (it is centred, like the clock).
     pub fn spawn_calendar(&mut self) {
-        self.spawn_popup("--calendar", None);
+        self.spawn_popup(PopupKind::Calendar, "--calendar", None);
     }
 
     /// Open the network popup, hanging below the network icon.
@@ -2193,7 +2240,7 @@ impl Wm {
             self.network_span(self.focused_monitor)
                 .map(|(x, w)| mon.full_geometry.x + x + w as i32)
         });
-        self.spawn_popup("--network", anchor);
+        self.spawn_popup(PopupKind::System, "--network", anchor);
     }
 
     /// Open the unified system popup (network controls and power actions),
@@ -2203,11 +2250,39 @@ impl Wm {
             self.power_span(self.focused_monitor)
                 .map(|(x, w)| mon.full_geometry.x + x + w as i32)
         });
-        self.spawn_popup("--network", anchor);
+        self.spawn_popup(PopupKind::System, "--network", anchor);
     }
 
     /// Start `dwm-rs <flag> --geometry <work area> [--bottom]` as a child.
-    fn spawn_popup(&mut self, flag: &str, anchor_right: Option<i32>) {
+    fn spawn_popup(&mut self, kind: PopupKind, flag: &str, anchor_right: Option<i32>) {
+        let mut finished = false;
+        let mut active_kind = None;
+        if let Some((active, child)) = self.popup_child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => active_kind = Some(*active),
+                Ok(Some(_)) => finished = true,
+                Err(error) => {
+                    // Never drop a possibly-live child after a wait error:
+                    // it may still own the global X11 input grabs.
+                    tracing::warn!("could not inspect popup child state: {error}; stopping it");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.popup_child = None;
+        }
+        if let Some(active) = active_kind {
+            // Clicking the same bar item toggles its popup closed. Choosing a
+            // different popup replaces the old one instead of stacking grabs.
+            self.stop_popup_child();
+            if active == kind {
+                return;
+            }
+        }
+
         let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
         let exe = strip_deleted_suffix(exe);
         let area = self
@@ -2230,7 +2305,7 @@ impl Wm {
             .stderr(Stdio::inherit())
             .spawn()
         {
-            Ok(child) => self.children.push(child),
+            Ok(child) => self.popup_child = Some((kind, child)),
             Err(e) => tracing::error!("failed to open {flag} popup: {e}"),
         }
     }
@@ -2824,6 +2899,14 @@ impl Wm {
             reply.keysyms.clone(),
         );
         self.grab_keys()
+    }
+}
+
+impl Drop for Wm {
+    fn drop(&mut self) {
+        // A popup owns a separate X11 connection and its own input grabs, so
+        // dropping the WM connection alone would not close that window.
+        self.stop_popup_child();
     }
 }
 

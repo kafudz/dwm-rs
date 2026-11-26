@@ -14,6 +14,8 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
@@ -21,7 +23,7 @@ use x11rb::connection::Connection;
 use x11rb::image::Image;
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
-    GrabMode, InputFocus, PropMode, StackMode, Window, WindowClass,
+    PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -31,7 +33,7 @@ use crate::clock::date_output;
 use crate::config::DEFAULT_CONFIG;
 use crate::font::FontSet;
 use crate::keys::KeyMap;
-use crate::menu::{grab_keyboard, keymap, mix, parse_rect};
+use crate::menu::{keymap, mix, parse_rect, PopupSession};
 use crate::util::Rect;
 
 const CAL_WM_CLASS: &[u8] = b"dwm-rs-calendar\0dwm-rs-calendar\0";
@@ -231,19 +233,28 @@ fn store_weather(text: &str) {
     let _ = fs::write(path, text);
 }
 
-/// Fresh cache, then wttr.in, then a stale cache, then a friendly fallback.
-/// Blocking, but this runs in the short-lived popup child, never in the WM.
-fn weather_now() -> Weather {
+/// Return cached weather immediately and refresh stale/missing data in the
+/// background. The calendar window must not wait on DNS or wttr.in before it
+/// becomes visible; the result is sent back to the event loop when ready.
+fn initial_weather() -> (Weather, Receiver<Weather>) {
+    let (tx, rx) = mpsc::channel();
     if let Some(weather) = fresh_cached_weather() {
-        return weather;
+        drop(tx);
+        return (weather, rx);
     }
-    if let Some(text) = fetch_weather() {
-        store_weather(&text);
-        if let Some(weather) = parse_weather(&text) {
-            return weather;
-        }
-    }
-    stale_cached_weather().unwrap_or_else(Weather::unavailable)
+
+    let fallback = stale_cached_weather().unwrap_or_else(Weather::unavailable);
+    let _ = thread::Builder::new()
+        .name("dwm-rs-weather".into())
+        .spawn(move || {
+            if let Some(text) = fetch_weather() {
+                if let Some(weather) = parse_weather(&text) {
+                    store_weather(&text);
+                    let _ = tx.send(weather);
+                }
+            }
+        });
+    (fallback, rx)
 }
 
 /// Parsed command line for the calendar child process.
@@ -706,7 +717,8 @@ fn calendar_loop(
     font: &FontSet,
     map: &KeyMap,
     m: &Metrics,
-    weather: &Weather,
+    mut weather: Weather,
+    weather_rx: Receiver<Weather>,
     root_depth: u8,
 ) -> Result<()> {
     let today = today();
@@ -729,12 +741,31 @@ fn calendar_loop(
             m,
             view,
             today,
-            weather,
+            &weather,
             root_depth,
         )?;
         conn.flush()?;
 
-        match conn.wait_for_event()? {
+        // Poll X11 events while a weather refresh is in flight. The timed
+        // receive keeps input latency bounded without busy-spinning. Once the
+        // channel closes, return to a normal blocking X11 wait.
+        let event = loop {
+            if let Some(event) = conn.poll_for_event()? {
+                break Some(event);
+            }
+            match weather_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(updated) => {
+                    weather = updated;
+                    break None;
+                }
+                Err(RecvTimeoutError::Disconnected) => break Some(conn.wait_for_event()?),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        };
+        let Some(event) = event else {
+            continue;
+        };
+        match event {
             Event::KeyPress(e) => {
                 let sym = map.lookup(e.detail, 0).unwrap_or(0);
                 match sym {
@@ -763,6 +794,8 @@ fn calendar_loop(
                     _ => {}
                 }
             }
+            Event::UnmapNotify(e) if e.window == window => break,
+            Event::DestroyNotify(e) if e.window == window => break,
             _ => {}
         }
     }
@@ -785,10 +818,10 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         .geometry
         .unwrap_or_else(|| Rect::new(0, 0, screen_w, screen_h));
 
-    // Fetch weather before creating the window: the popup is a short-lived
-    // child, so blocking here never stalls the WM. The cache makes repeat
-    // opens instant.
-    let weather = weather_now();
+    // Cached weather is shown immediately. A refresh runs in the background
+    // and updates the popup when it completes, so the clock never feels dead
+    // while the network is unavailable or wttr.in is slow.
+    let (weather, weather_rx) = initial_weather();
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX))?;
     let m = Metrics::new(&font);
     let (x, y) = popup_origin(
@@ -800,7 +833,6 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         screen_h,
     );
 
-    let previous_focus = conn.get_input_focus()?.reply()?;
     let gc = conn.generate_id()?;
     conn.create_gc(gc, screen.root, &CreateGCAux::new())?;
 
@@ -820,7 +852,12 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
             .background_pixel(DEFAULT_CONFIG.colors.norm_bg)
             // Override-redirect: the WM never manages or tiles the popup.
             .override_redirect(1)
-            .event_mask(EventMask::EXPOSURE | EventMask::KEY_PRESS | EventMask::BUTTON_PRESS),
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::KEY_PRESS
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::STRUCTURE_NOTIFY,
+            ),
     )?;
     conn.change_property(
         PropMode::REPLACE,
@@ -846,43 +883,25 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
     )?;
 
-    if !grab_keyboard(&conn, window) {
-        eprintln!("dwm-rs calendar: could not grab the keyboard; keys may not reach the popup");
-    }
-    conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)?;
-    conn.grab_pointer(
-        true,
-        window,
-        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
-        GrabMode::ASYNC,
-        GrabMode::ASYNC,
-        x11rb::NONE,
-        x11rb::NONE,
-        x11rb::CURRENT_TIME,
-    )
-    .ok();
-    conn.flush()?;
-
-    let result = calendar_loop(
-        &conn,
-        gc,
-        window,
-        &font,
-        &keymap(&conn)?,
-        &m,
-        &weather,
-        screen.root_depth,
-    );
-
-    conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-    conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
-    conn.set_input_focus(
-        previous_focus.revert_to,
-        previous_focus.focus,
-        x11rb::CURRENT_TIME,
-    )
-    .ok();
-    conn.flush().ok();
+    let map = keymap(&conn)?;
+    let result = {
+        let _session = PopupSession::acquire(
+            &conn,
+            window,
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+        )?;
+        calendar_loop(
+            &conn,
+            gc,
+            window,
+            &font,
+            &map,
+            &m,
+            weather,
+            weather_rx,
+            screen.root_depth,
+        )
+    };
     result
 }
 
