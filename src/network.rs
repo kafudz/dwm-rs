@@ -44,6 +44,10 @@ const EDGE_GAP: u32 = 4;
 const WIDTH: u32 = 320;
 const FONT_PX: f32 = 13.0;
 const MAX_APS: usize = 8;
+/// Room kept at the right of the volume slider for its "100%" label.
+const PCT_COL: u32 = 48;
+/// Volume change per mouse-wheel notch, in percent.
+const WHEEL_STEP: i32 = 5;
 const EDITOR: &str = "nm-connection-editor";
 
 // Bar icons: Nerd Font v3 Material Design network glyphs (nf-md-*).
@@ -55,6 +59,11 @@ pub const ICON_WIRED: &str = "\u{f0200}";
 pub const ICON_CONNECTING: &str = "\u{f16c0}";
 /// No connection (nf-md-wifi_off).
 pub const ICON_OFFLINE: &str = "\u{f05aa}";
+// Volume icons (nf-md-volume_*), shown after the network icon in the bar.
+pub const ICON_VOL_OFF: &str = "\u{f075f}";
+pub const ICON_VOL_LOW: &str = "\u{f057f}";
+pub const ICON_VOL_MID: &str = "\u{f0580}";
+pub const ICON_VOL_HIGH: &str = "\u{f057e}";
 // Popup-only symbols.
 const ICON_GLOBE: &str = "\u{f0ac}";
 const ICON_LOCK: &str = "\u{f023}";
@@ -225,7 +234,87 @@ fn sysfs_summary() -> &'static str {
     ICON_OFFLINE
 }
 
-/// Current network icon for the bar. May block: call it off the WM thread.
+// ------------------------------------------------------------------ volume
+
+/// Default sink volume as reported by PulseAudio / PipeWire (`pactl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Volume {
+    pub percent: u32,
+    pub muted: bool,
+}
+
+/// Parse `pactl get-sink-volume` and `pactl get-sink-mute` output.
+pub fn parse_volume(volume_out: &str, mute_out: &str) -> Option<Volume> {
+    let percent = volume_out
+        .split_whitespace()
+        .find_map(|t| t.strip_suffix('%')?.parse::<u32>().ok())?;
+    let muted = mute_out.split_whitespace().any(|t| t == "yes");
+    Some(Volume { percent, muted })
+}
+
+/// Bar / popup icon for a volume level.
+pub fn volume_icon(v: Volume) -> &'static str {
+    if v.muted || v.percent == 0 {
+        ICON_VOL_OFF
+    } else if v.percent < 34 {
+        ICON_VOL_LOW
+    } else if v.percent < 67 {
+        ICON_VOL_MID
+    } else {
+        ICON_VOL_HIGH
+    }
+}
+
+fn pactl(args: &[&str]) -> Option<String> {
+    Command::new("pactl")
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+}
+
+/// Current default-sink volume, or `None` when `pactl` is unavailable.
+pub fn read_volume() -> Option<Volume> {
+    let volume = pactl(&["get-sink-volume", "@DEFAULT_SINK@"])?;
+    let mute = pactl(&["get-sink-mute", "@DEFAULT_SINK@"]).unwrap_or_default();
+    parse_volume(&volume, &mute)
+}
+
+fn set_volume(percent: u32) {
+    let arg = format!("{}%", percent.min(100));
+    let _ = Command::new("pactl")
+        .args(["set-sink-volume", "@DEFAULT_SINK@", &arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn toggle_mute() {
+    let _ = Command::new("pactl")
+        .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Volume for an x coordinate on the slider track, 0..=100.
+fn slider_percent(x: i32, x0: i32, x1: i32) -> u32 {
+    if x1 <= x0 {
+        return 0;
+    }
+    let span = i64::from(x1 - x0);
+    let pos = i64::from(x - x0).clamp(0, span);
+    (pos * 100 / span) as u32
+}
+
+/// Current network icon, then the volume icon, for the bar. One label, one
+/// click target. May block: call it off the WM thread.
 pub fn status_text() -> String {
     let icon = match nmcli(&[
         "-t",
@@ -237,7 +326,12 @@ pub fn status_text() -> String {
         Some(text) => summarize(&parse_devices(&text)),
         None => sysfs_summary(),
     };
-    icon.to_owned()
+    let mut text = icon.to_owned();
+    if let Some(volume) = read_volume() {
+        text.push_str("  ");
+        text.push_str(volume_icon(volume));
+    }
+    text
 }
 
 // ------------------------------------------------------------------ popup
@@ -251,6 +345,8 @@ enum Kind {
     Active,
     Dim,
     Action,
+    /// The volume slider row.
+    Slider,
 }
 
 /// One popup row: a Nerd Font symbol in a fixed left column, then text, and an
@@ -298,8 +394,15 @@ fn short_state(state: &str) -> &str {
 }
 
 /// Build the popup rows. `devices` is `None` when `nmcli` is unavailable.
-fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint]) -> Vec<Line> {
-    let mut lines = vec![line(Kind::Title, ICON_GLOBE, "Network")];
+fn build_lines(
+    devices: Option<&[Device]>,
+    aps: &[AccessPoint],
+    volume: Option<Volume>,
+) -> Vec<Line> {
+    let mut lines = vec![line(Kind::Title, ICON_GLOBE, "Network & Volume")];
+    if let Some(v) = volume {
+        lines.push(line(Kind::Slider, volume_icon(v), ""));
+    }
     match devices {
         None => lines.push(line(
             Kind::Dim,
@@ -378,6 +481,22 @@ impl Metrics {
     }
 }
 
+/// Left and right x of the volume slider track.
+fn track_bounds(m: &Metrics) -> (i32, i32) {
+    ((PAD + ICON_COL) as i32, (m.width - PAD - PCT_COL) as i32)
+}
+
+/// Apply a new slider value (no-op when unchanged).
+fn apply_percent(vol: &mut Option<Volume>, percent: u32) {
+    if let Some(v) = vol.as_mut() {
+        let percent = percent.min(100);
+        if v.percent != percent {
+            set_volume(percent);
+            v.percent = percent;
+        }
+    }
+}
+
 /// Top-left corner. With an anchor the popup's right edge lines up with the
 /// bar icon's right edge, so it hangs directly below (or, for a bottom bar,
 /// above) the icon; without one it sits at the bar's left end. Always kept on
@@ -416,6 +535,7 @@ fn draw(
     font: &FontSet,
     m: &Metrics,
     lines: &[Line],
+    vol: Option<Volume>,
     root_depth: u8,
 ) -> Result<()> {
     let colors = DEFAULT_CONFIG.colors;
@@ -438,7 +558,7 @@ fn draw(
         let fg = match l.kind {
             Kind::Title | Kind::Active => colors.sel_fg,
             Kind::Heading | Kind::Dim => dim,
-            Kind::Normal | Kind::Action => colors.norm_fg,
+            Kind::Normal | Kind::Action | Kind::Slider => colors.norm_fg,
         };
         if l.kind == Kind::Active {
             let row_w = w - 2 * (PAD / 2);
@@ -461,6 +581,35 @@ fn draw(
             );
         }
         let y = top + (m.row_h.saturating_sub(font.height) / 2) as i32 - 1;
+        if l.kind == Kind::Slider {
+            let v = vol.unwrap_or(Volume {
+                percent: 0,
+                muted: false,
+            });
+            font.draw_text_at(&mut pixels, w, h, PAD as i32, y, ICON_COL, 0, volume_icon(v), fg);
+            let (x0, x1) = track_bounds(m);
+            let mid = top + (m.row_h as i32 - 2) / 2;
+            let track_w = (x1 - x0).max(1) as u32;
+            FontSet::fill_rect(&mut pixels, w, h, x0, mid - 2, track_w, 4, mix(bg, colors.norm_fg, 0.25));
+            let filled = track_w * v.percent.min(100) / 100;
+            let fill = if v.muted {
+                dim
+            } else {
+                mix(accent, colors.sel_fg, 0.5)
+            };
+            FontSet::fill_rect(&mut pixels, w, h, x0, mid - 2, filled, 4, fill);
+            let kx = x0 + filled as i32 - 5;
+            FontSet::fill_rect(&mut pixels, w, h, kx, mid - 5, 10, 10, colors.sel_fg);
+            round_corners(&mut pixels, w, h, kx, mid - 5, 10, 10, bg);
+            let label = if v.muted {
+                "muted".to_owned()
+            } else {
+                format!("{}%", v.percent)
+            };
+            let lw = font.text_width(&label);
+            font.draw_text_at(&mut pixels, w, h, right_edge - lw as i32, y, lw, 0, &label, dim);
+            continue;
+        }
         if !l.icon.is_empty() {
             font.draw_text_at(&mut pixels, w, h, PAD as i32, y, ICON_COL, 0, l.icon, fg);
         }
@@ -519,12 +668,21 @@ fn popup_loop(
     map: &KeyMap,
     m: &Metrics,
     lines: &[Line],
+    vol: &mut Option<Volume>,
     root_depth: u8,
 ) -> Result<bool> {
+    let (tx0, tx1) = track_bounds(m);
+    let mut dragging = false;
     loop {
-        draw(conn, gc, window, font, m, lines, root_depth)?;
+        draw(conn, gc, window, font, m, lines, *vol, root_depth)?;
         conn.flush()?;
         match conn.wait_for_event()? {
+            Event::MotionNotify(e) => {
+                if dragging {
+                    apply_percent(vol, slider_percent(i32::from(e.event_x), tx0, tx1));
+                }
+            }
+            Event::ButtonRelease(_) => dragging = false,
             Event::KeyPress(e) => {
                 if matches!(map.lookup(e.detail, 0), Some(XK_ESCAPE | ASCII_Q)) {
                     return Ok(false);
@@ -535,12 +693,35 @@ fn popup_loop(
                 if e.event != window || !m.contains(x, y) {
                     return Ok(false);
                 }
-                if e.detail == 1 {
-                    if let Some(row) = m.row_at(y) {
-                        if lines.get(row).is_some_and(|l| l.kind == Kind::Action) {
-                            return Ok(true);
+                match e.detail {
+                    1 => {
+                        if let Some(row) = m.row_at(y) {
+                            match lines.get(row).map(|l| l.kind) {
+                                Some(Kind::Action) => return Ok(true),
+                                Some(Kind::Slider) => {
+                                    if x < tx0 - 5 {
+                                        // Click on the speaker symbol: mute.
+                                        if let Some(v) = vol.as_mut() {
+                                            toggle_mute();
+                                            v.muted = !v.muted;
+                                        }
+                                    } else {
+                                        dragging = true;
+                                        apply_percent(vol, slider_percent(x, tx0, tx1));
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
+                    4 | 5 => {
+                        if let Some(v) = vol.as_ref() {
+                            let delta = if e.detail == 4 { WHEEL_STEP } else { -WHEEL_STEP };
+                            let next = (v.percent as i32 + delta).clamp(0, 100) as u32;
+                            apply_percent(vol, next);
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -580,7 +761,8 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
     ])
     .map(|text| parse_access_points(&text))
     .unwrap_or_default();
-    let lines = build_lines(devices.as_deref(), &aps);
+    let mut vol = read_volume();
+    let lines = build_lines(devices.as_deref(), &aps, vol);
 
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn
@@ -627,7 +809,13 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         &CreateWindowAux::new()
             .background_pixel(DEFAULT_CONFIG.colors.norm_bg)
             .override_redirect(1)
-            .event_mask(EventMask::EXPOSURE | EventMask::KEY_PRESS | EventMask::BUTTON_PRESS),
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::KEY_PRESS
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::BUTTON1_MOTION,
+            ),
     )?;
     conn.change_property(
         PropMode::REPLACE,
@@ -660,7 +848,7 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
     conn.grab_pointer(
         true,
         window,
-        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON1_MOTION,
         GrabMode::ASYNC,
         GrabMode::ASYNC,
         x11rb::NONE,
@@ -678,6 +866,7 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         &keymap(&conn)?,
         &m,
         &lines,
+        &mut vol,
         screen.root_depth,
     );
 
@@ -764,13 +953,60 @@ mod tests {
 
     #[test]
     fn icons_are_distinct_single_glyphs() {
-        let icons = [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE];
+        let icons = [
+            ICON_WIFI,
+            ICON_WIRED,
+            ICON_CONNECTING,
+            ICON_OFFLINE,
+            ICON_VOL_OFF,
+            ICON_VOL_LOW,
+            ICON_VOL_MID,
+            ICON_VOL_HIGH,
+        ];
         for (i, a) in icons.iter().enumerate() {
             assert_eq!(a.chars().count(), 1);
             for b in &icons[i + 1..] {
                 assert_ne!(a, b);
             }
         }
+    }
+
+    #[test]
+    fn parses_pactl_volume_and_mute() {
+        let vol = "Volume: front-left: 27525 /  42% / -22.36 dB,   front-right: 27525 /  42% / -22.36 dB\n";
+        assert_eq!(
+            parse_volume(vol, "Mute: no\n"),
+            Some(Volume { percent: 42, muted: false })
+        );
+        assert_eq!(parse_volume(vol, "Mute: yes").map(|v| v.muted), Some(true));
+        assert_eq!(parse_volume("", "Mute: no"), None);
+    }
+
+    #[test]
+    fn volume_icon_follows_level_and_mute() {
+        let v = |percent, muted| Volume { percent, muted };
+        assert_eq!(volume_icon(v(80, true)), ICON_VOL_OFF);
+        assert_eq!(volume_icon(v(0, false)), ICON_VOL_OFF);
+        assert_eq!(volume_icon(v(20, false)), ICON_VOL_LOW);
+        assert_eq!(volume_icon(v(50, false)), ICON_VOL_MID);
+        assert_eq!(volume_icon(v(90, false)), ICON_VOL_HIGH);
+    }
+
+    #[test]
+    fn slider_maps_x_to_percent_and_clamps() {
+        assert_eq!(slider_percent(44, 44, 272), 0);
+        assert_eq!(slider_percent(272, 44, 272), 100);
+        assert_eq!(slider_percent(158, 44, 272), 50);
+        assert_eq!(slider_percent(0, 44, 272), 0);
+        assert_eq!(slider_percent(999, 44, 272), 100);
+        assert_eq!(slider_percent(5, 10, 10), 0);
+    }
+
+    #[test]
+    fn popup_has_a_slider_row_only_with_volume() {
+        let v = Some(Volume { percent: 30, muted: false });
+        assert!(build_lines(None, &[], v).iter().any(|l| l.kind == Kind::Slider));
+        assert!(!build_lines(None, &[], None).iter().any(|l| l.kind == Kind::Slider));
     }
 
     #[test]
@@ -801,7 +1037,7 @@ mod tests {
 
     #[test]
     fn popup_text_covers_all_states() {
-        let lines = build_lines(None, &[]);
+        let lines = build_lines(None, &[], None);
         assert_eq!(lines.first().map(|l| l.kind), Some(Kind::Title));
         assert!(lines.iter().any(|l| l.text.contains("not available")));
         assert_eq!(lines.last().map(|l| l.kind), Some(Kind::Action));
@@ -813,7 +1049,7 @@ mod tests {
             signal: 70,
             security: "WPA2".into(),
         }];
-        let lines = build_lines(Some(&devices), &aps);
+        let lines = build_lines(Some(&devices), &aps, None);
         assert!(lines.iter().any(|l| {
             l.kind == Kind::Active
                 && l.icon == ICON_WIFI
@@ -832,7 +1068,7 @@ mod tests {
             signal: 40,
             security: "--".into(),
         }];
-        let lines = build_lines(Some(&devices), &open);
+        let lines = build_lines(Some(&devices), &open, None);
         assert!(lines
             .iter()
             .any(|l| l.icon == ICON_UNLOCK && l.text == "Cafe" && l.detail == "40%"));
@@ -842,7 +1078,7 @@ mod tests {
             signal: 40,
             security: "WPA2".into(),
         }];
-        assert!(build_lines(Some(&devices), &locked)
+        assert!(build_lines(Some(&devices), &locked, None)
             .iter()
             .any(|l| l.icon == ICON_LOCK));
     }

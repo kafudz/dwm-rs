@@ -27,7 +27,7 @@ pub fn clock_text() -> String {
     if time.is_empty() {
         time
     } else {
-        format!("{CLOCK_ICON} {time}")
+        format!("{CLOCK_ICON}  {time}")
     }
 }
 
