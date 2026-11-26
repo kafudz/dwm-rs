@@ -59,7 +59,7 @@ fn centered_icon_y(bar_height: u32, icon_size: u32) -> i32 {
 /// Keep the adjustment visual-only: the clock span and click target are
 /// unchanged, and short bars clamp the glyph to the top edge.
 fn clock_icon_y(bar_height: u32) -> i32 {
-    centered_icon_y(bar_height, CLOCK_ICON_SIZE).saturating_sub(2)
+    centered_icon_y(bar_height, CLOCK_ICON_SIZE).saturating_sub(2).max(0)
 }
 
 /// Width of `text` rendered as uniform icon cells. Whitespace only separates
@@ -805,6 +805,8 @@ mod tests {
         assert_eq!(clock_icon_y(33), 6);
         assert_eq!(clock_icon_y(31), 5);
         assert_eq!(clock_icon_y(8), 0);
+        assert_eq!(clock_icon_y(1), 0);
+        assert_eq!(clock_icon_y(0), 0);
     }
 
     #[test]
