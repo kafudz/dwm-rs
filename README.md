@@ -33,11 +33,12 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
   for 15 minutes; the popup still opens with "Weather unavailable" offline).
   Arrows/PageUp/PageDown change month, Up/Down year, Home/`t` today, Escape or
   a click outside closes
-- Compact status icons at the right of the bar, left of the tray: network
-  (Wi-Fi, wired, connecting or offline), volume, brightness, battery and a red
-  power button. They are drawn in uniform 14 px square cells with 12 px gaps,
-  so every icon matches. The network glyph is polled every 5 s off the WM
-  thread; clicking the network or power icon opens the same popup with devices,
+- Compact status icons at the right of the 32 px bar, immediately after the
+  systray and before the status text: network (Wi-Fi, wired, connecting or
+  offline), volume, brightness, battery and a red power button. They are drawn
+  in uniform 14 px square cells with 12 px gaps, so every icon matches. The
+  network glyph is polled every 5 s off the WM thread; clicking the network or
+  power icon opens the same popup with devices,
   nearby Wi-Fi networks and an "Edit connections" action
   (`nm-connection-editor`). The bottom of that popup contains Lock (`i3lock`),
   Log out (`loginctl terminate-session`), Reboot (`systemctl reboot`) and Shut
@@ -46,8 +47,8 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
   `/sys/class/net`
 - Systray/XEmbed: `_NET_SYSTEM_TRAY_S0` ownership, `MANAGER` announcement,
   XEmbed dock requests, icon reparenting/layout, pinning/spacing/icon-size
-  options. The tray follows the centred clock, two spacing units to its right;
-  set `systray_after_clock = false` to pin it to the far right instead.
+  options. By default the tray sits immediately before the right-side network
+  icon cluster; set `systray_before_network = false` to pin it to the far right.
 - Multi-monitor via RandR (active-monitor discovery with connected-output/CRTC
   fallback, cloned-output de-duplication, hotplug, per-monitor tags)
 - Mouse move/resize with snap; each drag drains the event queue and applies only

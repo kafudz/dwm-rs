@@ -90,8 +90,9 @@ pub struct Wm {
     /// Formatted local time drawn in the centre of every bar; refreshed once
     /// a minute by [`Wm::update_clock`].
     pub clock_text: String,
-    /// Network status icon drawn at the right of the bar, left of the tray and
-    /// status area; published by the ticker thread, empty until the first poll.
+    /// Network/status icon cluster drawn at the right of the bar, immediately
+    /// right of the systray and left of the status area; published by the ticker
+    /// thread, empty until the first poll.
     pub network_text: String,
 }
 
@@ -1963,9 +1964,8 @@ impl Wm {
     }
 
     /// Box `(x, width)` of the network icon on monitor `mon_idx`: right-aligned
-    /// immediately left of the tray (when it is stacked on the left) and of the
-    /// status area. Mirrors the geometry in `Bar::draw`, which also uses it to
-    /// keep the clock clear of the icon.
+    /// immediately right of the tray and left of the status area. Mirrors the
+    /// geometry in `Bar::draw`, which also uses it to keep the clock clear.
     pub fn network_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
         if self.network_text.is_empty() {
             return None;
@@ -1983,10 +1983,10 @@ impl Wm {
         } else {
             0
         };
-        // The tray either overlays the bar next to the clock (full-width bar) or
-        // sits past the right edge (shorter bar window). Neither case pushes the
-        // status cluster, which always hugs the status text.
-        let width = if self.config.systray_after_clock {
+        // When enabled, the tray occupies the space immediately before the
+        // network cluster inside the full-width bar. Otherwise it is pinned to
+        // the far right, outside the shortened bar window.
+        let width = if self.config.systray_before_network {
             full
         } else {
             full.saturating_sub(tray)
@@ -2511,16 +2511,13 @@ impl Wm {
         let target = self.systray.as_ref().and_then(|tray| {
             tray.target_monitor_index(&self.monitors, self.focused_monitor, self.config)
         });
-        let (status_width, clock_right) =
-            match target.and_then(|idx| self.monitors.get(idx).map(|mon| (idx, mon))) {
-                Some((idx, mon)) => (
-                    self.status_width(idx),
-                    self.bar
-                        .clock_span(mon.bar_width, &self.clock_text)
-                        .map(|(x, w)| x + w as i32),
-                ),
-                None => (self.status_width(self.focused_monitor), None),
-            };
+        let (status_width, network_left) = match target {
+            Some(idx) => (
+                self.status_width(idx),
+                self.network_span(idx).map(|(x, _)| x),
+            ),
+            None => (self.status_width(self.focused_monitor), None),
+        };
         if let Some(tray) = self.systray.as_mut() {
             tray.refresh(
                 &self.conn,
@@ -2529,7 +2526,7 @@ impl Wm {
                 self.config,
                 self.bar.height,
                 status_width,
-                clock_right,
+                network_left,
             )?;
         }
         Ok(())

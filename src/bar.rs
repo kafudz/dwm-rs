@@ -245,8 +245,8 @@ impl Bar {
     }
 
     /// Right-aligned span `(x, width)` of the compact status icon cluster.
-    /// The cluster stays on the right, immediately left of the tray/status
-    /// area. `None` when there is no icon text or it would start left of the
+    /// The cluster stays on the right, immediately right of the tray and left
+    /// of the status area. `None` when there is no icon text or it would start left of the
     /// bar.
     pub fn network_span(&self, right: i32, text: &str) -> Option<(i32, u32)> {
         let w = self.status_icons_width(text);
@@ -398,7 +398,7 @@ impl Bar {
         let tray = systray_width.min(full_width);
         // Upstream's resizebarwin() excludes a right-hand tray from the bar
         // window itself; a left-hand tray is stacked on top of the full bar.
-        let width = if config.systray_after_clock {
+        let width = if config.systray_before_network {
             full_width
         } else {
             full_width.saturating_sub(tray)
@@ -544,22 +544,35 @@ impl Bar {
             );
         }
 
-        // Compact status icons: right-aligned just left of the tray/status
-        // area. Each glyph is scaled into the same square cell, so the icons
+        // Compact status icons: right-aligned immediately to the right of the
+        // tray and just left of the status area. Each glyph is scaled into the same square cell, so the icons
         // all have the same size regardless of their natural ink bounds.
         let mut right_limit = status_x;
-        if let Some((nx, nw)) = network_span.filter(|&(nx, _)| nx >= x) {
-            FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
-            self.draw_status_icons(
-                &mut pixels,
-                width,
-                height,
-                nx,
-                network_text,
-                c.norm_fg,
-                POWER_FG,
-            );
-            right_limit = right_limit.min(nx);
+        let network_left = network_span
+            .filter(|&(nx, _)| nx >= x)
+            .map(|(nx, nw)| {
+                FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
+                self.draw_status_icons(
+                    &mut pixels,
+                    width,
+                    height,
+                    nx,
+                    network_text,
+                    c.norm_fg,
+                    POWER_FG,
+                );
+                right_limit = right_limit.min(nx);
+                nx
+            });
+
+        // The tray sits immediately before the network cluster. Keep the
+        // centred clock to its left so the tray window cannot cover clock text.
+        if config.systray_before_network && tray > 0 {
+            let anchor = network_left.unwrap_or(status_x);
+            let tray_left = anchor
+                .saturating_sub(tray.min(i32::MAX as u32) as i32)
+                .saturating_sub(config.systray_spacing.min(i32::MAX as u32) as i32);
+            right_limit = right_limit.min(tray_left.max(0));
         }
 
         // Clock, centred on the monitor. It is only drawn when it fits between

@@ -37,28 +37,33 @@ pub const XEMBED_MAPPED: u32 = 1;
 const UNMAP_STRIKE_LIMIT: u8 = 3;
 /// Strikes older than this decay, so a legitimate hide much later still works.
 const UNMAP_STRIKE_WINDOW: Duration = Duration::from_secs(2);
-/// Spacing units between the centred clock and the tray when it follows it.
-const CLOCK_TRAY_GAP_SPACES: u32 = 2;
-
-/// Left edge of the tray window in screen coordinates. With
-/// `systray_after_clock`, the tray follows the centred clock by two spacing
-/// units and stays clear of the status panel; otherwise it hugs the right edge
-/// of the monitor.
+/// Left edge of the tray window in screen coordinates. By default the tray
+/// sits immediately before the right-aligned network icon cluster. When that
+/// placement is disabled, the tray is pinned to the far right of the monitor.
 fn tray_x(
     mon: Rect,
     total: u32,
     status_width: u32,
-    clock_right: Option<i32>,
+    network_left: Option<i32>,
     config: &Config,
 ) -> i32 {
     let right = mon.x + mon.w as i32 - total as i32;
-    if !config.systray_after_clock {
+    if !config.systray_before_network {
         return right.max(mon.x);
     }
-    let gap = config.systray_spacing.saturating_mul(CLOCK_TRAY_GAP_SPACES) as i32;
-    let after_clock = clock_right.map_or(right, |clock| mon.x + clock + gap);
-    let limit = right - status_width.min(mon.w) as i32;
-    after_clock.min(limit).max(mon.x)
+    let gap = config.systray_spacing.min(i32::MAX as u32) as i32;
+    let total = total.min(i32::MAX as u32) as i32;
+    let status_width = status_width.min(mon.w) as i32;
+    let status_gap = if status_width > 0 {
+        config.status_gap.min(mon.w) as i32
+    } else {
+        0
+    };
+    let fallback = right - status_width - status_gap - gap;
+    let before_network = network_left
+        .map(|left| mon.x + left - total - gap)
+        .unwrap_or(fallback);
+    before_network.clamp(mon.x, right.max(mon.x))
 }
 
 #[derive(Debug, Clone)]
@@ -524,7 +529,7 @@ impl Systray {
         config: &Config,
         bar_height: u32,
         status_width: u32,
-        clock_right: Option<i32>,
+        network_left: Option<i32>,
     ) -> Result<()> {
         if self.failed {
             // Owns no X resources; issuing requests here would target a
@@ -565,7 +570,7 @@ impl Systray {
             target_idx.unwrap_or(usize::MAX),
             mon,
             status_width,
-            clock_right,
+            network_left,
             self.icons
                 .iter()
                 .map(|i| (i.window, i.width, i.height, i.active))
@@ -576,7 +581,7 @@ impl Systray {
         }
 
         let total = self.width(config).min(mon.w.max(1)).max(1);
-        let x = tray_x(mon, total, status_width, clock_right, config);
+        let x = tray_x(mon, total, status_width, network_left, config);
 
         conn.configure_window(
             self.window,
@@ -692,24 +697,26 @@ mod tests {
     }
 
     #[test]
-    fn tray_follows_the_clock_by_two_spaces() {
+    fn tray_sits_immediately_before_the_network_cluster() {
         let config = &crate::config::DEFAULT_CONFIG;
-        let mon = Rect::new(0, 0, 1920, 30);
-        // Two spacing units after the clock's right edge.
-        let x = tray_x(mon, 64, 40, Some(990), config);
-        assert_eq!(x, 990 + 2 * config.systray_spacing as i32);
-        // Without a clock it falls back to the right edge, clear of the status
-        // panel.
-        assert_eq!(tray_x(mon, 64, 40, None, config), 1920 - 64 - 40);
-        // A clock pushed too far right never overlaps the status panel.
-        assert_eq!(tray_x(mon, 64, 40, Some(2000), config), 1920 - 64 - 40);
+        let mon = Rect::new(0, 0, 1920, 32);
+        let x = tray_x(mon, 64, 40, Some(1200), config);
+        assert_eq!(x, 1200 - 64 - config.systray_spacing as i32);
+        // With no network cluster, place the tray immediately before the
+        // status area instead of leaving it floating beside the clock.
+        assert_eq!(
+            tray_x(mon, 64, 40, None, config),
+            1920 - 64 - 40 - config.status_gap as i32 - config.systray_spacing as i32
+        );
+        // If the requested position would leave the monitor, clamp to its edge.
+        assert_eq!(tray_x(mon, 64, 40, Some(10), config), 0);
     }
 
     #[test]
-    fn tray_stays_at_the_far_right_when_not_following_the_clock() {
+    fn tray_stays_at_the_far_right_when_before_network_is_disabled() {
         let mut config = crate::config::DEFAULT_CONFIG;
-        config.systray_after_clock = false;
-        let mon = Rect::new(100, 0, 1000, 30);
+        config.systray_before_network = false;
+        let mon = Rect::new(100, 0, 1000, 32);
         assert_eq!(tray_x(mon, 50, 30, Some(450), &config), 100 + 1000 - 50);
     }
 

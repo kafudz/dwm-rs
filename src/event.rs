@@ -366,9 +366,9 @@ fn handle_button(
             if x < left_end {
                 region = Click::LayoutSymbol;
             } else {
-                // A right-hand tray shrinks the bar window; a left-hand tray
-                // does not. This mirrors upstream's `buttonpress()`.
-                let tray = if wm.config.systray_after_clock {
+                // A tray before the network cluster overlays the full-width
+                // bar; a far-right tray shrinks the bar window.
+                let tray = if wm.config.systray_before_network {
                     0
                 } else {
                     wm.systray_width_for(idx)
@@ -395,9 +395,19 @@ fn handle_button(
                     // Same free-space rule as the drawing code, so a click on
                     // a tag, the layout symbol or the status never hits it.
                     let cx_end = cx + cw as i32;
+                    let tray_width = wm.systray_width_for(idx) as i32;
+                    let tray_left = if wm.config.systray_before_network && tray_width > 0 {
+                        let anchor = network
+                            .map(|(nx, _)| nx)
+                            .unwrap_or(barw - statusw - gap);
+                        anchor - tray_width - wm.config.systray_spacing as i32
+                    } else {
+                        barw - statusw - gap
+                    };
                     if cx >= left_end
                         && cx_end <= barw - statusw - gap
                         && network.is_none_or(|(nx, _)| cx_end <= nx)
+                        && cx_end <= tray_left
                         && x >= cx
                         && x < cx_end
                     {

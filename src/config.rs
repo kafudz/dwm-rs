@@ -74,10 +74,9 @@ pub struct Config {
     pub show_systray: bool,
     /// `None` means "follow the selected monitor"; `Some(n)` pins to monitor n.
     pub systray_pinning: Option<usize>,
-    /// Place the tray immediately to the right of the centred clock, separated
-    /// by two spacing units. When false, the tray is pinned to the far right
-    /// and the bar window shrinks to make room for it.
-    pub systray_after_clock: bool,
+    /// Place the tray immediately before the right-side network icon cluster.
+    /// When false, pin the tray to the far right and shrink the bar window.
+    pub systray_before_network: bool,
     pub systray_spacing: u32,
     pub systray_icon_size: u32,
     pub systray_pinning_fail_first: bool,
@@ -311,7 +310,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     snap: 32,
     show_bar: true,
     top_bar: true,
-    bar_height: 30,
+    bar_height: 32,
     status_gap: 12,
     font: "JetBrainsMono Nerd Font:size=12",
     workspace_font: "JetBrainsMono Nerd Font:size=14",
@@ -363,7 +362,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     refresh_rate: 60,
     show_systray: true,
     systray_pinning: None,
-    systray_after_clock: true,
+    systray_before_network: true,
     systray_spacing: 8,
     systray_icon_size: 16,
     systray_pinning_fail_first: true,
