@@ -44,8 +44,6 @@ const EDGE_GAP: u32 = 4;
 const WIDTH: u32 = 320;
 const FONT_PX: f32 = 13.0;
 const MAX_APS: usize = 8;
-/// Room kept at the right of the volume slider for its "100%" label.
-const PCT_COL: u32 = 48;
 /// Volume change per mouse-wheel notch, in percent.
 const WHEEL_STEP: i32 = 5;
 const EDITOR: &str = "nm-connection-editor";
@@ -64,6 +62,8 @@ pub const ICON_VOL_OFF: &str = "\u{f075f}";
 pub const ICON_VOL_LOW: &str = "\u{f057f}";
 pub const ICON_VOL_MID: &str = "\u{f0580}";
 pub const ICON_VOL_HIGH: &str = "\u{f057e}";
+/// Brightness (nf-md-white_balance_sunny).
+pub const ICON_BRIGHT: &str = "\u{f05a8}";
 // Battery icons (nf-md-battery_*), shown after the volume icon in the bar.
 const BATTERY_LEVELS: [&str; 10] = [
     "\u{f008e}", // outline (0-9%)
@@ -347,15 +347,25 @@ fn slider_percent(x: i32, x0: i32, x1: i32) -> u32 {
 pub struct Battery {
     pub percent: u32,
     pub charging: bool,
+    /// Human-readable sysfs state, e.g. "Discharging".
+    pub state: &'static str,
 }
 
 /// Parse a sysfs `capacity` value and `status` string.
 pub fn parse_battery(capacity: &str, status: &str) -> Option<Battery> {
     let percent: u32 = capacity.trim().parse().ok()?;
     let status = status.trim();
+    let state = match status {
+        "Charging" => "Charging",
+        "Discharging" => "Discharging",
+        "Full" => "Full",
+        "Not charging" => "Not charging",
+        _ => "Unknown",
+    };
     Some(Battery {
         percent: percent.min(100),
         charging: status == "Charging" || status == "Full",
+        state,
     })
 }
 
@@ -385,6 +395,44 @@ pub fn read_battery() -> Option<Battery> {
     parse_battery(&capacity, &status)
 }
 
+// -------------------------------------------------------------- brightness
+
+/// Parse `brightnessctl -m` output: `name,class,current,percent%,max`.
+pub fn parse_brightness(out: &str) -> Option<u32> {
+    out.lines()
+        .next()?
+        .split(',')
+        .nth(3)?
+        .trim()
+        .strip_suffix('%')?
+        .parse()
+        .ok()
+}
+
+/// Backlight level in percent, or `None` when there is no backlight or
+/// `brightnessctl` is not installed.
+pub fn read_brightness() -> Option<u32> {
+    Command::new("brightnessctl")
+        .arg("-m")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| parse_brightness(&text))
+}
+
+fn set_brightness(percent: u32) {
+    let arg = format!("{percent}%");
+    let _ = Command::new("brightnessctl")
+        .args(["set", &arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Current network icon, then the volume icon, for the bar. One label, one
 /// click target. May block: call it off the WM thread.
 pub fn status_text() -> String {
@@ -403,6 +451,10 @@ pub fn status_text() -> String {
         text.push_str("  ");
         text.push_str(volume_icon(volume));
     }
+    if read_brightness().is_some() {
+        text.push_str("  ");
+        text.push_str(ICON_BRIGHT);
+    }
     if let Some(battery) = read_battery() {
         text.push_str("  ");
         text.push_str(battery_icon(battery));
@@ -414,17 +466,44 @@ pub fn status_text() -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    Title,
-    Heading,
+    /// Section title: symbol, name, and a value at the right edge.
+    Header,
+    /// Header of the volume section (clicking its symbol mutes).
+    VolumeHeader,
+    /// Header of the brightness section.
+    BrightnessHeader,
     Normal,
-    /// Connected device or the Wi-Fi network in use: highlighted row.
+    /// Connected Wi-Fi network: highlighted row.
     Active,
     Dim,
     Action,
-    /// The volume slider row.
-    Slider,
-    /// The battery level bar (read-only).
-    Battery,
+    VolumeSlider,
+    BrightnessSlider,
+    /// Read-only battery level bar.
+    BatteryBar,
+}
+
+/// Live values shown in the popup's top sections. `None` hides a section.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Panel {
+    vol: Option<Volume>,
+    bright: Option<u32>,
+    battery: Option<Battery>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Volume,
+    Brightness,
+}
+
+/// Which slider a row belongs to (for clicks, drags and the mouse wheel).
+fn slider_target(kind: Kind) -> Option<Target> {
+    match kind {
+        Kind::VolumeHeader | Kind::VolumeSlider => Some(Target::Volume),
+        Kind::BrightnessHeader | Kind::BrightnessSlider => Some(Target::Brightness),
+        _ => None,
+    }
 }
 
 /// One popup row: a Nerd Font symbol in a fixed left column, then text, and an
@@ -458,68 +537,86 @@ fn line_detail(
     }
 }
 
-fn device_icon(kind: &str) -> &'static str {
-    match kind {
-        "wifi" => ICON_WIFI,
-        "ethernet" => ICON_WIRED,
-        _ => ICON_GLOBE,
-    }
-}
-
 /// `nmcli` states carry detail in parentheses; the popup shows the first word.
 fn short_state(state: &str) -> &str {
     state.split(' ').next().unwrap_or(state)
 }
 
-/// Build the popup rows. `devices` is `None` when `nmcli` is unavailable.
-fn build_lines(
-    devices: Option<&[Device]>,
-    aps: &[AccessPoint],
-    volume: Option<Volume>,
-    battery: Option<Battery>,
-) -> Vec<Line> {
-    let mut lines = vec![line(Kind::Title, ICON_GLOBE, "Network, Volume & Battery")];
-    if let Some(v) = volume {
-        lines.push(line(Kind::Slider, volume_icon(v), ""));
+/// Build the popup rows, one section after another: volume, brightness,
+/// battery, network, Wi-Fi. `devices` is `None` when `nmcli` is unavailable.
+fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) -> Vec<Line> {
+    let mut lines = Vec::new();
+    if let Some(v) = panel.vol {
+        let detail = if v.muted {
+            "Muted".to_owned()
+        } else {
+            format!("{}%", v.percent)
+        };
+        lines.push(line_detail(
+            Kind::VolumeHeader,
+            volume_icon(v),
+            "Volume",
+            detail,
+        ));
+        lines.push(line(Kind::VolumeSlider, "", ""));
     }
-    if let Some(b) = battery {
-        lines.push(line(Kind::Battery, battery_icon(b), ""));
+    if let Some(p) = panel.bright {
+        lines.push(line_detail(
+            Kind::BrightnessHeader,
+            ICON_BRIGHT,
+            "Brightness",
+            format!("{p}%"),
+        ));
+        lines.push(line(Kind::BrightnessSlider, "", ""));
     }
+    if let Some(b) = panel.battery {
+        lines.push(line_detail(
+            Kind::Header,
+            battery_icon(b),
+            "Battery",
+            format!("{}% \u{b7} {}", b.percent, b.state),
+        ));
+        lines.push(line(Kind::BatteryBar, "", ""));
+    }
+    lines.push(line(Kind::Header, ICON_GLOBE, "Network"));
     match devices {
         None => lines.push(line(
             Kind::Dim,
-            ICON_OFFLINE,
+            "",
             "nmcli (NetworkManager) is not available",
         )),
         Some(devices) => {
-            lines.push(line(Kind::Heading, "", "DEVICES"));
-            if devices.is_empty() {
-                lines.push(line(Kind::Dim, ICON_OFFLINE, "No network devices"));
-            }
+            let mut any = false;
             for d in devices {
                 let connected = d.state.starts_with("connected");
+                if !connected && !d.state.starts_with("connecting") {
+                    continue;
+                }
                 let named = !d.connection.is_empty() && d.connection != "--";
-                // Left: what you are connected to (or the device when idle).
-                // Right: the device name when connected, else the state.
-                let text = if connected && named {
-                    truncate(&d.connection, 20)
+                let what = if connected && named {
+                    truncate(&d.connection, 24)
                 } else {
-                    truncate(&d.name, 20)
+                    short_state(&d.state).to_owned()
                 };
-                let detail = if connected {
-                    truncate(&d.name, 10)
-                } else {
-                    truncate(short_state(&d.state), 12)
-                };
-                let kind = if connected { Kind::Active } else { Kind::Normal };
-                lines.push(line_detail(kind, device_icon(&d.kind), text, detail));
+                lines.push(line(
+                    Kind::Normal,
+                    "",
+                    format!("{} \u{b7} {}", truncate(&d.name, 10), what),
+                ));
+                any = true;
+            }
+            if !any {
+                lines.push(line(Kind::Dim, "", "Not connected"));
             }
             if !aps.is_empty() {
-                lines.push(line(Kind::Heading, "", "WI-FI NETWORKS"));
+                lines.push(line_detail(
+                    Kind::Header,
+                    ICON_WIFI,
+                    "Wi-Fi",
+                    format!("{} networks", aps.len()),
+                ));
                 for ap in aps {
                     let open = ap.security.is_empty() || ap.security == "--";
-                    let text = truncate(&ap.ssid, 22);
-                    let detail = format!("{}%", ap.signal);
                     let (kind, icon) = if ap.in_use {
                         (Kind::Active, ICON_CHECK)
                     } else if open {
@@ -527,7 +624,12 @@ fn build_lines(
                     } else {
                         (Kind::Normal, ICON_LOCK)
                     };
-                    lines.push(line_detail(kind, icon, text, detail));
+                    lines.push(line_detail(
+                        kind,
+                        icon,
+                        truncate(&ap.ssid, 22),
+                        format!("{}%", ap.signal),
+                    ));
                 }
             }
         }
@@ -563,18 +665,39 @@ impl Metrics {
     }
 }
 
-/// Left and right x of the volume slider track.
+/// Left and right x of a slider track (the knob stays inside the popup).
 fn track_bounds(m: &Metrics) -> (i32, i32) {
-    ((PAD + ICON_COL) as i32, (m.width - PAD - PCT_COL) as i32)
+    ((PAD + 7) as i32, (m.width - PAD - 7) as i32)
 }
 
-/// Apply a new slider value (no-op when unchanged).
-fn apply_percent(vol: &mut Option<Volume>, percent: u32) {
-    if let Some(v) = vol.as_mut() {
-        let percent = percent.min(100);
-        if v.percent != percent {
-            set_volume(percent);
-            v.percent = percent;
+fn current_percent(panel: &Panel, target: Target) -> Option<u32> {
+    match target {
+        Target::Volume => panel.vol.map(|v| v.percent),
+        Target::Brightness => panel.bright,
+    }
+}
+
+/// Apply a new slider value (no-op when unchanged or the source is missing).
+fn apply_target(panel: &mut Panel, target: Target, percent: u32) {
+    match target {
+        Target::Volume => {
+            if let Some(v) = panel.vol.as_mut() {
+                let percent = percent.min(100);
+                if v.percent != percent {
+                    set_volume(percent);
+                    v.percent = percent;
+                }
+            }
+        }
+        Target::Brightness => {
+            if let Some(b) = panel.bright.as_mut() {
+                // Never let the slider black out the screen.
+                let percent = percent.clamp(5, 100);
+                if *b != percent {
+                    set_brightness(percent);
+                    *b = percent;
+                }
+            }
         }
     }
 }
@@ -610,6 +733,40 @@ fn popup_origin(
     )
 }
 
+fn fill_circle(pixels: &mut [u32], w: u32, h: u32, cx: i32, cy: i32, r: i32, color: u32) {
+    for dy in -r..=r {
+        let dx = ((r * r - dy * dy) as f32).sqrt().round() as i32;
+        FontSet::fill_rect(pixels, w, h, cx - dx, cy + dy, (2 * dx + 1) as u32, 1, color);
+    }
+}
+
+/// A rounded slider track from `x0` to `x1` centred on `mid`, filled up to
+/// `percent`, with an optional round knob at the end of the fill.
+#[allow(clippy::too_many_arguments)]
+fn draw_track(
+    pixels: &mut [u32],
+    w: u32,
+    h: u32,
+    (x0, x1): (i32, i32),
+    mid: i32,
+    percent: u32,
+    fill: u32,
+    empty: u32,
+    knob: Option<u32>,
+) {
+    let len = (x1 - x0).max(1);
+    FontSet::fill_rect(pixels, w, h, x0, mid - 3, len as u32, 7, empty);
+    fill_circle(pixels, w, h, x0, mid, 3, empty);
+    fill_circle(pixels, w, h, x1, mid, 3, empty);
+    let end = x0 + (i64::from(len) * i64::from(percent.min(100)) / 100) as i32;
+    FontSet::fill_rect(pixels, w, h, x0, mid - 3, (end - x0).max(0) as u32, 7, fill);
+    fill_circle(pixels, w, h, x0, mid, 3, fill);
+    if let Some(color) = knob {
+        fill_circle(pixels, w, h, end, mid, 7, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw(
     conn: &RustConnection,
     gc: Gcontext,
@@ -617,8 +774,7 @@ fn draw(
     font: &FontSet,
     m: &Metrics,
     lines: &[Line],
-    vol: Option<Volume>,
-    battery: Option<Battery>,
+    panel: Panel,
     root_depth: u8,
 ) -> Result<()> {
     let colors = DEFAULT_CONFIG.colors;
@@ -626,6 +782,9 @@ fn draw(
     let dim = mix(bg, colors.norm_fg, 0.55);
     let accent = colors.sel_bg & 0x00ff_ffff;
     let border = mix(colors.norm_border, accent, 0.6);
+    let rule = mix(bg, colors.norm_fg, 0.18);
+    let empty = mix(bg, colors.norm_fg, 0.22);
+    let bright_fill = mix(accent, colors.sel_fg, 0.5);
     let (w, h) = (m.width, m.height);
 
     let mut pixels = vec![bg; w as usize * h as usize];
@@ -636,13 +795,61 @@ fn draw(
 
     let text_x = (PAD + ICON_COL) as i32;
     let right_edge = (w - PAD) as i32;
+    let bounds = track_bounds(m);
     for (i, l) in lines.iter().enumerate() {
         let top = PAD as i32 + (i as u32 * m.row_h) as i32;
+        let mid = top + (m.row_h as i32 - 2) / 2;
         let fg = match l.kind {
-            Kind::Title | Kind::Active => colors.sel_fg,
-            Kind::Heading | Kind::Dim => dim,
-            Kind::Normal | Kind::Action | Kind::Slider | Kind::Battery => colors.norm_fg,
+            Kind::Header | Kind::VolumeHeader | Kind::BrightnessHeader | Kind::Active => {
+                colors.sel_fg
+            }
+            Kind::Dim => dim,
+            _ => colors.norm_fg,
         };
+        // A hairline separates sections.
+        if i > 0
+            && matches!(
+                l.kind,
+                Kind::Header | Kind::VolumeHeader | Kind::BrightnessHeader | Kind::Action
+            )
+        {
+            FontSet::fill_rect(&mut pixels, w, h, PAD as i32, top, w - 2 * PAD, 1, rule);
+        }
+
+        let track = match l.kind {
+            Kind::VolumeSlider => {
+                let v = panel.vol.unwrap_or(Volume {
+                    percent: 0,
+                    muted: false,
+                });
+                let fill = if v.muted { dim } else { bright_fill };
+                Some((v.percent, fill, true))
+            }
+            Kind::BrightnessSlider => Some((panel.bright.unwrap_or(0), bright_fill, true)),
+            Kind::BatteryBar => {
+                let b = panel.battery.unwrap_or(Battery {
+                    percent: 0,
+                    charging: false,
+                    state: "",
+                });
+                // Charging: green. Low and discharging: red.
+                let fill = if b.charging {
+                    0x0050_b070
+                } else if b.percent <= 15 {
+                    0x00d0_5050
+                } else {
+                    bright_fill
+                };
+                Some((b.percent, fill, false))
+            }
+            _ => None,
+        };
+        if let Some((percent, fill, knob)) = track {
+            let knob = knob.then_some(colors.sel_fg);
+            draw_track(&mut pixels, w, h, bounds, mid, percent, fill, empty, knob);
+            continue;
+        }
+
         if l.kind == Kind::Active {
             let row_w = w - 2 * (PAD / 2);
             let row_h = m.row_h - 2;
@@ -650,79 +857,16 @@ fn draw(
             FontSet::fill_rect(&mut pixels, w, h, rx, top, row_w, row_h, accent);
             round_corners(&mut pixels, w, h, rx, top, row_w, row_h, bg);
         }
-        if l.kind == Kind::Title {
-            // Hairline under the title row.
-            FontSet::fill_rect(
-                &mut pixels,
-                w,
-                h,
-                PAD as i32,
-                top + m.row_h as i32 - 2,
-                w - 2 * PAD,
-                1,
-                border,
-            );
-        }
         let y = top + (m.row_h.saturating_sub(font.height) / 2) as i32 - 1;
-        if l.kind == Kind::Slider {
-            let v = vol.unwrap_or(Volume {
-                percent: 0,
-                muted: false,
-            });
-            font.draw_text_at(&mut pixels, w, h, PAD as i32, y, ICON_COL, 0, volume_icon(v), fg);
-            let (x0, x1) = track_bounds(m);
-            let mid = top + (m.row_h as i32 - 2) / 2;
-            let track_w = (x1 - x0).max(1) as u32;
-            FontSet::fill_rect(&mut pixels, w, h, x0, mid - 2, track_w, 4, mix(bg, colors.norm_fg, 0.25));
-            let filled = track_w * v.percent.min(100) / 100;
-            let fill = if v.muted {
-                dim
-            } else {
-                mix(accent, colors.sel_fg, 0.5)
-            };
-            FontSet::fill_rect(&mut pixels, w, h, x0, mid - 2, filled, 4, fill);
-            let kx = x0 + filled as i32 - 5;
-            FontSet::fill_rect(&mut pixels, w, h, kx, mid - 5, 10, 10, colors.sel_fg);
-            round_corners(&mut pixels, w, h, kx, mid - 5, 10, 10, bg);
-            let label = if v.muted {
-                "muted".to_owned()
-            } else {
-                format!("{}%", v.percent)
-            };
-            let lw = font.text_width(&label);
-            font.draw_text_at(&mut pixels, w, h, right_edge - lw as i32, y, lw, 0, &label, dim);
-            continue;
-        }
-        if l.kind == Kind::Battery {
-            let b = battery.unwrap_or(Battery {
-                percent: 0,
-                charging: false,
-            });
-            font.draw_text_at(&mut pixels, w, h, PAD as i32, y, ICON_COL, 0, battery_icon(b), fg);
-            let (x0, x1) = track_bounds(m);
-            let mid = top + (m.row_h as i32 - 2) / 2;
-            let track_w = (x1 - x0).max(1) as u32;
-            FontSet::fill_rect(&mut pixels, w, h, x0, mid - 2, track_w, 4, mix(bg, colors.norm_fg, 0.25));
-            let filled = track_w * b.percent.min(100) / 100;
-            // Low and discharging: warn in red; charging: green.
-            let fill = if b.charging {
-                0x0050_b070
-            } else if b.percent <= 15 {
-                0x00d0_5050
-            } else {
-                mix(accent, colors.sel_fg, 0.5)
-            };
-            FontSet::fill_rect(&mut pixels, w, h, x0, mid - 2, filled, 4, fill);
-            let label = format!("{}%", b.percent);
-            let lw = font.text_width(&label);
-            font.draw_text_at(&mut pixels, w, h, right_edge - lw as i32, y, lw, 0, &label, dim);
-            continue;
-        }
         if !l.icon.is_empty() {
             font.draw_text_at(&mut pixels, w, h, PAD as i32, y, ICON_COL, 0, l.icon, fg);
         }
-        // Headings and icon-less rows line up with the other rows' text.
-        let x = text_x;
+        // Icon-less rows (text under a header) start at the left edge.
+        let x = if l.icon.is_empty() {
+            PAD as i32
+        } else {
+            text_x
+        };
         let detail_w = if l.detail.is_empty() {
             0
         } else {
@@ -741,7 +885,7 @@ fn draw(
             fg,
         );
         if !l.detail.is_empty() {
-            let dx = right_edge - font.text_width(&l.detail) as i32;
+            let dw = font.text_width(&l.detail);
             let detail_fg = if l.kind == Kind::Active {
                 mix(accent, colors.sel_fg, 0.75)
             } else {
@@ -751,9 +895,9 @@ fn draw(
                 &mut pixels,
                 w,
                 h,
-                dx,
+                right_edge - dw as i32,
                 y,
-                font.text_width(&l.detail),
+                dw,
                 0,
                 &l.detail,
                 detail_fg,
@@ -768,6 +912,7 @@ fn draw(
 }
 
 /// Returns `true` when the "Edit connections" action was chosen.
+#[allow(clippy::too_many_arguments)]
 fn popup_loop(
     conn: &RustConnection,
     gc: Gcontext,
@@ -776,22 +921,22 @@ fn popup_loop(
     map: &KeyMap,
     m: &Metrics,
     lines: &[Line],
-    vol: &mut Option<Volume>,
-    battery: Option<Battery>,
+    panel: &mut Panel,
     root_depth: u8,
 ) -> Result<bool> {
     let (tx0, tx1) = track_bounds(m);
-    let mut dragging = false;
+    let icon_edge = (PAD + ICON_COL) as i32;
+    let mut dragging: Option<Target> = None;
     loop {
-        draw(conn, gc, window, font, m, lines, *vol, battery, root_depth)?;
+        draw(conn, gc, window, font, m, lines, *panel, root_depth)?;
         conn.flush()?;
         match conn.wait_for_event()? {
             Event::MotionNotify(e) => {
-                if dragging {
-                    apply_percent(vol, slider_percent(i32::from(e.event_x), tx0, tx1));
+                if let Some(target) = dragging {
+                    apply_target(panel, target, slider_percent(i32::from(e.event_x), tx0, tx1));
                 }
             }
-            Event::ButtonRelease(_) => dragging = false,
+            Event::ButtonRelease(_) => dragging = None,
             Event::KeyPress(e) => {
                 if matches!(map.lookup(e.detail, 0), Some(XK_ESCAPE | ASCII_Q)) {
                     return Ok(false);
@@ -802,32 +947,32 @@ fn popup_loop(
                 if e.event != window || !m.contains(x, y) {
                     return Ok(false);
                 }
+                let kind = m.row_at(y).and_then(|row| lines.get(row)).map(|l| l.kind);
                 match e.detail {
-                    1 => {
-                        if let Some(row) = m.row_at(y) {
-                            match lines.get(row).map(|l| l.kind) {
-                                Some(Kind::Action) => return Ok(true),
-                                Some(Kind::Slider) => {
-                                    if x < tx0 - 5 {
-                                        // Click on the speaker symbol: mute.
-                                        if let Some(v) = vol.as_mut() {
-                                            toggle_mute();
-                                            v.muted = !v.muted;
-                                        }
-                                    } else {
-                                        dragging = true;
-                                        apply_percent(vol, slider_percent(x, tx0, tx1));
-                                    }
-                                }
-                                _ => {}
+                    1 => match kind {
+                        Some(Kind::Action) => return Ok(true),
+                        Some(Kind::VolumeHeader) if x < icon_edge => {
+                            // Click on the speaker symbol: mute.
+                            if let Some(v) = panel.vol.as_mut() {
+                                toggle_mute();
+                                v.muted = !v.muted;
                             }
                         }
-                    }
+                        Some(k @ (Kind::VolumeSlider | Kind::BrightnessSlider)) => {
+                            if let Some(target) = slider_target(k) {
+                                dragging = Some(target);
+                                apply_target(panel, target, slider_percent(x, tx0, tx1));
+                            }
+                        }
+                        _ => {}
+                    },
                     4 | 5 => {
-                        if let Some(v) = vol.as_ref() {
-                            let delta = if e.detail == 4 { WHEEL_STEP } else { -WHEEL_STEP };
-                            let next = (v.percent as i32 + delta).clamp(0, 100) as u32;
-                            apply_percent(vol, next);
+                        if let Some(target) = kind.and_then(slider_target) {
+                            if let Some(now) = current_percent(panel, target) {
+                                let delta = if e.detail == 4 { WHEEL_STEP } else { -WHEEL_STEP };
+                                let next = (now as i32 + delta).clamp(0, 100) as u32;
+                                apply_target(panel, target, next);
+                            }
                         }
                     }
                     _ => {}
@@ -870,9 +1015,12 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
     ])
     .map(|text| parse_access_points(&text))
     .unwrap_or_default();
-    let mut vol = read_volume();
-    let battery = read_battery();
-    let lines = build_lines(devices.as_deref(), &aps, vol, battery);
+    let mut panel = Panel {
+        vol: read_volume(),
+        bright: read_brightness(),
+        battery: read_battery(),
+    };
+    let lines = build_lines(devices.as_deref(), &aps, panel);
 
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn
@@ -976,8 +1124,7 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         &keymap(&conn)?,
         &m,
         &lines,
-        &mut vol,
-        battery,
+        &mut panel,
         screen.root_depth,
     );
 
@@ -1075,6 +1222,7 @@ mod tests {
             ICON_VOL_HIGH,
             BATTERY_FULL,
             BATTERY_CHARGING_FULL,
+            ICON_BRIGHT,
         ];
         for (i, a) in icons.iter().enumerate() {
             assert_eq!(a.chars().count(), 1);
@@ -1109,8 +1257,13 @@ mod tests {
     fn parses_sysfs_battery() {
         assert_eq!(
             parse_battery("87\n", "Discharging\n"),
-            Some(Battery { percent: 87, charging: false })
+            Some(Battery {
+                percent: 87,
+                charging: false,
+                state: "Discharging"
+            })
         );
+        assert_eq!(parse_battery("5", "weird").map(|b| b.state), Some("Unknown"));
         assert_eq!(parse_battery("100", "Full").map(|b| b.charging), Some(true));
         assert_eq!(parse_battery("55", "Charging").map(|b| b.charging), Some(true));
         assert_eq!(parse_battery("x", "Charging"), None);
@@ -1118,7 +1271,11 @@ mod tests {
 
     #[test]
     fn battery_icon_follows_level_and_charging() {
-        let b = |percent, charging| Battery { percent, charging };
+        let b = |percent, charging| Battery {
+            percent,
+            charging,
+            state: "",
+        };
         assert_eq!(battery_icon(b(5, false)), BATTERY_LEVELS[0]);
         assert_eq!(battery_icon(b(55, false)), BATTERY_LEVELS[5]);
         assert_eq!(battery_icon(b(99, false)), BATTERY_LEVELS[9]);
@@ -1129,9 +1286,18 @@ mod tests {
 
     #[test]
     fn popup_has_a_battery_row_only_with_a_battery() {
-        let b = Some(Battery { percent: 50, charging: false });
-        assert!(build_lines(None, &[], None, b).iter().any(|l| l.kind == Kind::Battery));
-        assert!(!build_lines(None, &[], None, None).iter().any(|l| l.kind == Kind::Battery));
+        let battery = Some(Battery {
+            percent: 50,
+            charging: false,
+            state: "Discharging",
+        });
+        let with = build_lines(None, &[], Panel { battery, ..Panel::default() });
+        assert!(with.iter().any(|l| l.kind == Kind::BatteryBar));
+        assert!(with
+            .iter()
+            .any(|l| l.text == "Battery" && l.detail == "50% \u{b7} Discharging"));
+        let without = build_lines(None, &[], Panel::default());
+        assert!(!without.iter().any(|l| l.kind == Kind::BatteryBar));
     }
 
     #[test]
@@ -1146,9 +1312,52 @@ mod tests {
 
     #[test]
     fn popup_has_a_slider_row_only_with_volume() {
-        let v = Some(Volume { percent: 30, muted: false });
-        assert!(build_lines(None, &[], v, None).iter().any(|l| l.kind == Kind::Slider));
-        assert!(!build_lines(None, &[], None, None).iter().any(|l| l.kind == Kind::Slider));
+        let vol = Some(Volume {
+            percent: 30,
+            muted: false,
+        });
+        let with = build_lines(None, &[], Panel { vol, ..Panel::default() });
+        assert!(with.iter().any(|l| l.kind == Kind::VolumeSlider));
+        assert!(with.iter().any(|l| l.kind == Kind::VolumeHeader && l.detail == "30%"));
+        let without = build_lines(None, &[], Panel::default());
+        assert!(!without.iter().any(|l| l.kind == Kind::VolumeSlider));
+    }
+
+    #[test]
+    fn parses_brightnessctl_machine_output() {
+        assert_eq!(
+            parse_brightness("intel_backlight,backlight,26880,70%,38400\n"),
+            Some(70)
+        );
+        assert_eq!(parse_brightness(""), None);
+        assert_eq!(parse_brightness("a,b,c"), None);
+    }
+
+    #[test]
+    fn popup_has_a_brightness_section_only_with_a_backlight() {
+        let with = build_lines(
+            None,
+            &[],
+            Panel {
+                bright: Some(70),
+                ..Panel::default()
+            },
+        );
+        assert!(with
+            .iter()
+            .any(|l| l.kind == Kind::BrightnessHeader && l.detail == "70%"));
+        assert!(with.iter().any(|l| l.kind == Kind::BrightnessSlider));
+        let without = build_lines(None, &[], Panel::default());
+        assert!(!without.iter().any(|l| l.kind == Kind::BrightnessSlider));
+    }
+
+    #[test]
+    fn sliders_map_rows_to_targets() {
+        assert_eq!(slider_target(Kind::VolumeHeader), Some(Target::Volume));
+        assert_eq!(slider_target(Kind::VolumeSlider), Some(Target::Volume));
+        assert_eq!(slider_target(Kind::BrightnessSlider), Some(Target::Brightness));
+        assert_eq!(slider_target(Kind::Header), None);
+        assert_eq!(slider_target(Kind::BatteryBar), None);
     }
 
     #[test]
@@ -1179,8 +1388,8 @@ mod tests {
 
     #[test]
     fn popup_text_covers_all_states() {
-        let lines = build_lines(None, &[], None, None);
-        assert_eq!(lines.first().map(|l| l.kind), Some(Kind::Title));
+        let lines = build_lines(None, &[], Panel::default());
+        assert_eq!(lines.first().map(|l| l.kind), Some(Kind::Header));
         assert!(lines.iter().any(|l| l.text.contains("not available")));
         assert_eq!(lines.last().map(|l| l.kind), Some(Kind::Action));
 
@@ -1191,13 +1400,11 @@ mod tests {
             signal: 70,
             security: "WPA2".into(),
         }];
-        let lines = build_lines(Some(&devices), &aps, None, None);
-        assert!(lines.iter().any(|l| {
-            l.kind == Kind::Active
-                && l.icon == ICON_WIFI
-                && l.text == "Home"
-                && l.detail == "wlan0"
-        }));
+        let lines = build_lines(Some(&devices), &aps, Panel::default());
+        assert!(lines.iter().any(|l| l.text == "wlan0 \u{b7} Home"));
+        assert!(lines
+            .iter()
+            .any(|l| l.kind == Kind::Header && l.icon == ICON_WIFI && l.text == "Wi-Fi"));
         assert!(lines.iter().any(|l| {
             l.kind == Kind::Active
                 && l.icon == ICON_CHECK
@@ -1210,7 +1417,7 @@ mod tests {
             signal: 40,
             security: "--".into(),
         }];
-        let lines = build_lines(Some(&devices), &open, None, None);
+        let lines = build_lines(Some(&devices), &open, Panel::default());
         assert!(lines
             .iter()
             .any(|l| l.icon == ICON_UNLOCK && l.text == "Cafe" && l.detail == "40%"));
@@ -1220,7 +1427,7 @@ mod tests {
             signal: 40,
             security: "WPA2".into(),
         }];
-        assert!(build_lines(Some(&devices), &locked, None, None)
+        assert!(build_lines(Some(&devices), &locked, Panel::default())
             .iter()
             .any(|l| l.icon == ICON_LOCK));
     }
