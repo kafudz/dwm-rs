@@ -76,6 +76,9 @@ pub struct CalendarInvocation {
     pub geometry: Option<Rect>,
     /// Anchor to the bottom edge of the area (bar at the bottom of the screen).
     pub bottom: bool,
+    /// Absolute x of the right edge of the bar item the popup belongs to
+    /// (`--anchor-right N`). Used by the network popup; ignored by the calendar.
+    pub anchor_right: Option<i32>,
 }
 
 /// Parse `--calendar [--geometry x,y,w,h] [--bottom]`. `None` means the
@@ -90,6 +93,7 @@ pub fn parse_cli(args: &[String]) -> Option<Result<CalendarInvocation>> {
 pub(crate) fn parse_args(rest: &[String]) -> Result<CalendarInvocation> {
     let mut geometry = None;
     let mut bottom = false;
+    let mut anchor_right = None;
     let mut i = 0;
     while i < rest.len() {
         let arg = rest[i].as_str();
@@ -102,6 +106,12 @@ pub(crate) fn parse_args(rest: &[String]) -> Result<CalendarInvocation> {
         } else if let Some(value) = arg.strip_prefix("--geometry=") {
             geometry = Some(parse_rect(value)?);
             i += 1;
+        } else if arg == "--anchor-right" {
+            let value = rest
+                .get(i + 1)
+                .ok_or_else(|| anyhow!("--anchor-right needs a pixel position"))?;
+            anchor_right = Some(value.parse()?);
+            i += 2;
         } else if arg == "--bottom" {
             bottom = true;
             i += 1;
@@ -109,7 +119,11 @@ pub(crate) fn parse_args(rest: &[String]) -> Result<CalendarInvocation> {
             return Err(anyhow!("unknown calendar argument: {arg}"));
         }
     }
-    Ok(CalendarInvocation { geometry, bottom })
+    Ok(CalendarInvocation {
+        geometry,
+        bottom,
+        anchor_right,
+    })
 }
 
 // ------------------------------------------------------------- date maths

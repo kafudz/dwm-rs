@@ -2166,16 +2166,21 @@ impl Wm {
     /// Open the month-calendar popup as a short-lived child process, anchored
     /// to the bar edge of the focused monitor (it is centred, like the clock).
     pub fn spawn_calendar(&mut self) {
-        self.spawn_popup("--calendar");
+        self.spawn_popup("--calendar", None);
     }
 
-    /// Open the network popup, anchored at the left end of the bar.
+    /// Open the network popup, hanging below the network icon.
     pub fn spawn_network(&mut self) {
-        self.spawn_popup("--network");
+        // The popup hangs below the icon: align its right edge with the icon's.
+        let anchor = self.monitors.get(self.focused_monitor).and_then(|mon| {
+            self.network_span(self.focused_monitor)
+                .map(|(x, w)| mon.full_geometry.x + x + w as i32)
+        });
+        self.spawn_popup("--network", anchor);
     }
 
     /// Start `dwm-rs <flag> --geometry <work area> [--bottom]` as a child.
-    fn spawn_popup(&mut self, flag: &str) {
+    fn spawn_popup(&mut self, flag: &str, anchor_right: Option<i32>) {
         let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
         let exe = strip_deleted_suffix(exe);
         let area = self
@@ -2188,6 +2193,9 @@ impl Wm {
         cmd.args([flag, "--geometry", &geometry]);
         if !self.config.top_bar {
             cmd.arg("--bottom");
+        }
+        if let Some(right) = anchor_right {
+            cmd.arg("--anchor-right").arg(right.to_string());
         }
         match cmd
             .stdin(Stdio::null())

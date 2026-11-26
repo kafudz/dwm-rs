@@ -35,6 +35,8 @@ const XK_ESCAPE: u32 = 0xff1b;
 const ASCII_Q: u32 = 0x0071;
 
 const PAD: u32 = 14;
+/// Width of the symbol column at the left of every popup row.
+const ICON_COL: u32 = 28;
 const EDGE_GAP: u32 = 4;
 const WIDTH: u32 = 480;
 const FONT_PX: f32 = 15.0;
@@ -50,6 +52,12 @@ pub const ICON_WIRED: &str = "\u{f1e6}";
 pub const ICON_CONNECTING: &str = "\u{f021}";
 /// No connection.
 pub const ICON_OFFLINE: &str = "\u{f05e}";
+// Popup-only symbols.
+const ICON_GLOBE: &str = "\u{f0ac}";
+const ICON_LOCK: &str = "\u{f023}";
+const ICON_UNLOCK: &str = "\u{f09c}";
+const ICON_CHECK: &str = "\u{f00c}";
+const ICON_COG: &str = "\u{f013}";
 
 // ------------------------------------------------------------ nmcli parsing
 
@@ -236,79 +244,97 @@ enum Kind {
     Title,
     Heading,
     Normal,
+    /// Connected device or the Wi-Fi network in use: highlighted row.
     Active,
     Dim,
     Action,
 }
 
+/// One popup row: a Nerd Font symbol in a fixed left column, then text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Line {
+    icon: &'static str,
     text: String,
     kind: Kind,
 }
 
-fn line(kind: Kind, text: impl Into<String>) -> Line {
+fn line(kind: Kind, icon: &'static str, text: impl Into<String>) -> Line {
     Line {
+        icon,
         text: text.into(),
         kind,
     }
 }
 
-/// Build the popup text. `devices` is `None` when `nmcli` is unavailable.
+fn device_icon(kind: &str) -> &'static str {
+    match kind {
+        "wifi" => ICON_WIFI,
+        "ethernet" => ICON_WIRED,
+        _ => ICON_GLOBE,
+    }
+}
+
+/// `nmcli` states carry detail in parentheses; the popup shows the first word.
+fn short_state(state: &str) -> &str {
+    state.split(' ').next().unwrap_or(state)
+}
+
+/// Build the popup rows. `devices` is `None` when `nmcli` is unavailable.
 fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint]) -> Vec<Line> {
-    let mut lines = vec![line(Kind::Title, "Network")];
+    let mut lines = vec![line(Kind::Title, ICON_GLOBE, "Network")];
     match devices {
-        None => lines.push(line(Kind::Dim, "nmcli (NetworkManager) is not available")),
+        None => lines.push(line(
+            Kind::Dim,
+            ICON_OFFLINE,
+            "nmcli (NetworkManager) is not available",
+        )),
         Some(devices) => {
-            lines.push(line(Kind::Heading, "Devices"));
+            lines.push(line(Kind::Heading, "", "DEVICES"));
             if devices.is_empty() {
-                lines.push(line(Kind::Dim, "No network devices"));
+                lines.push(line(Kind::Dim, ICON_OFFLINE, "No network devices"));
             }
             for d in devices {
                 let connection = if d.connection == "--" {
                     ""
                 } else {
-                    &d.connection
+                    d.connection.as_str()
                 };
                 let text = format!(
-                    "{:<10} {:<9} {:<13} {}",
+                    "{:<10} {:<12} {}",
                     truncate(&d.name, 10),
-                    truncate(&d.kind, 9),
-                    truncate(&d.state, 13),
-                    truncate(connection, 24),
+                    truncate(short_state(&d.state), 12),
+                    truncate(connection, 22),
                 );
                 let kind = if d.state.starts_with("connected") {
                     Kind::Active
                 } else {
                     Kind::Normal
                 };
-                lines.push(line(kind, text.trim_end()));
+                lines.push(line(kind, device_icon(&d.kind), text.trim_end()));
             }
             if !aps.is_empty() {
-                lines.push(line(Kind::Heading, "Wi-Fi networks"));
+                lines.push(line(Kind::Heading, "", "WI-FI NETWORKS"));
                 for ap in aps {
+                    let open = ap.security.is_empty() || ap.security == "--";
                     let text = format!(
-                        "{} {:<24} {:>3}%  {}",
-                        if ap.in_use { '*' } else { ' ' },
+                        "{:<24} {:>3}%  {}",
                         truncate(&ap.ssid, 24),
                         ap.signal,
-                        if ap.security.is_empty() || ap.security == "--" {
-                            "open"
-                        } else {
-                            &ap.security
-                        },
+                        if open { "open" } else { ap.security.as_str() },
                     );
-                    let kind = if ap.in_use {
-                        Kind::Active
+                    let (kind, icon) = if ap.in_use {
+                        (Kind::Active, ICON_CHECK)
+                    } else if open {
+                        (Kind::Normal, ICON_UNLOCK)
                     } else {
-                        Kind::Normal
+                        (Kind::Normal, ICON_LOCK)
                     };
-                    lines.push(line(kind, text));
+                    lines.push(line(kind, icon, text));
                 }
             }
         }
     }
-    lines.push(line(Kind::Action, "> Edit connections..."));
+    lines.push(line(Kind::Action, ICON_COG, "Edit connections..."));
     lines
 }
 
@@ -320,7 +346,7 @@ struct Metrics {
 
 impl Metrics {
     fn new(font: &FontSet, rows: usize) -> Self {
-        let row_h = font.height + 8;
+        let row_h = font.height + 10;
         Self {
             width: WIDTH,
             height: PAD * 2 + row_h * rows as u32,
@@ -339,10 +365,22 @@ impl Metrics {
     }
 }
 
-/// Top-left corner: under the bar's left end for a top bar, above it for a
-/// bottom bar, always kept on screen.
-fn popup_origin(area: Rect, bottom: bool, m: &Metrics, screen_w: u32, screen_h: u32) -> (i16, i16) {
-    let x = area.x.saturating_add(EDGE_GAP as i32);
+/// Top-left corner. With an anchor the popup's right edge lines up with the
+/// bar icon's right edge, so it hangs directly below (or, for a bottom bar,
+/// above) the icon; without one it sits at the bar's left end. Always kept on
+/// screen.
+fn popup_origin(
+    area: Rect,
+    bottom: bool,
+    anchor_right: Option<i32>,
+    m: &Metrics,
+    screen_w: u32,
+    screen_h: u32,
+) -> (i16, i16) {
+    let x = match anchor_right {
+        Some(right) => right.saturating_sub(m.width as i32),
+        None => area.x.saturating_add(EDGE_GAP as i32),
+    };
     let y = if bottom {
         area.y
             .saturating_add(area.h as i32)
@@ -370,7 +408,8 @@ fn draw(
     let colors = DEFAULT_CONFIG.colors;
     let bg = colors.norm_bg & 0x00ff_ffff;
     let dim = mix(bg, colors.norm_fg, 0.55);
-    let border = mix(colors.norm_border, colors.sel_bg & 0x00ff_ffff, 0.6);
+    let accent = colors.sel_bg & 0x00ff_ffff;
+    let border = mix(colors.norm_border, accent, 0.6);
     let (w, h) = (m.width, m.height);
 
     let mut pixels = vec![bg; w as usize * h as usize];
@@ -379,26 +418,37 @@ fn draw(
     FontSet::fill_rect(&mut pixels, w, h, 0, 0, 1, h, border);
     FontSet::fill_rect(&mut pixels, w, h, w as i32 - 1, 0, 1, h, border);
 
+    let text_x = (PAD + ICON_COL) as i32;
     for (i, l) in lines.iter().enumerate() {
+        let top = PAD as i32 + (i as u32 * m.row_h) as i32;
         let fg = match l.kind {
             Kind::Title | Kind::Active => colors.sel_fg,
             Kind::Heading | Kind::Dim => dim,
             Kind::Normal | Kind::Action => colors.norm_fg,
         };
-        let y = PAD as i32
-            + (i as u32 * m.row_h) as i32
-            + (m.row_h.saturating_sub(font.height) / 2) as i32;
-        font.draw_text_at(
-            &mut pixels,
-            w,
-            h,
-            PAD as i32,
-            y,
-            w - 2 * PAD,
-            0,
-            &l.text,
-            fg,
-        );
+        if l.kind == Kind::Active {
+            let row_w = w - 2 * (PAD / 2);
+            FontSet::fill_rect(
+                &mut pixels,
+                w,
+                h,
+                (PAD / 2) as i32,
+                top,
+                row_w,
+                m.row_h - 2,
+                accent,
+            );
+        }
+        let y = top + (m.row_h.saturating_sub(font.height) / 2) as i32 - 1;
+        if !l.icon.is_empty() {
+            font.draw_text_at(&mut pixels, w, h, PAD as i32, y, ICON_COL, 0, l.icon, fg);
+        }
+        let x = if l.icon.is_empty() {
+            PAD as i32
+        } else {
+            text_x
+        };
+        font.draw_text_at(&mut pixels, w, h, x, y, w - PAD - x as u32, 0, &l.text, fg);
     }
 
     let mut image = Image::allocate_native(w as u16, h as u16, root_depth, conn.setup())?;
@@ -496,7 +546,14 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
 
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX))?;
     let m = Metrics::new(&font, lines.len());
-    let (x, y) = popup_origin(area, invocation.bottom, &m, screen_w, screen_h);
+    let (x, y) = popup_origin(
+        area,
+        invocation.bottom,
+        invocation.anchor_right,
+        &m,
+        screen_w,
+        screen_h,
+    );
 
     let previous_focus = conn.get_input_focus()?.reply()?;
     let gc = conn.generate_id()?;
@@ -724,20 +781,43 @@ mod tests {
     }
 
     #[test]
-    fn popup_sits_at_the_left_edge_and_stays_on_screen() {
+    fn states_are_shortened_to_their_first_word() {
+        assert_eq!(short_state("connected (externally)"), "connected");
+        assert_eq!(
+            short_state("connecting (getting IP configuration)"),
+            "connecting"
+        );
+        assert_eq!(short_state("unavailable"), "unavailable");
+    }
+
+    #[test]
+    fn popup_hangs_below_the_icon_and_stays_on_screen() {
         let m = Metrics {
             width: 480,
             height: 200,
             row_h: 24,
         };
         let area = Rect::new(0, 30, 1920, 1050);
-        assert_eq!(popup_origin(area, false, &m, 1920, 1080), (4, 34));
+        // Right edge aligned with the icon's right edge, just under the bar.
         assert_eq!(
-            popup_origin(area, true, &m, 1920, 1080),
-            (4, 30 + 1050 - 204)
+            popup_origin(area, false, Some(1900), &m, 1920, 1080),
+            (1420, 34)
+        );
+        // No anchor: left end of the bar.
+        assert_eq!(popup_origin(area, false, None, &m, 1920, 1080), (4, 34));
+        // Bottom bar: above it.
+        assert_eq!(
+            popup_origin(area, true, Some(1900), &m, 1920, 1080),
+            (1420, 30 + 1050 - 204)
+        );
+        // An anchor near the left or beyond the right edge is clamped.
+        assert_eq!(popup_origin(area, false, Some(100), &m, 1920, 1080).0, 0);
+        assert_eq!(
+            popup_origin(area, false, Some(5000), &m, 1920, 1080).0,
+            1440
         );
         assert_eq!(
-            popup_origin(Rect::new(0, 0, 300, 100), false, &m, 300, 100),
+            popup_origin(Rect::new(0, 0, 300, 100), false, None, &m, 300, 100),
             (0, 0)
         );
     }
@@ -751,5 +831,14 @@ mod tests {
             .unwrap();
         assert_eq!(inv.geometry, Some(Rect::new(0, 30, 1920, 1050)));
         assert!(!inv.bottom);
+        assert_eq!(inv.anchor_right, None);
+        let inv = parse_cli(&args(&["--network", "--anchor-right", "1900", "--bottom"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.anchor_right, Some(1900));
+        assert!(inv.bottom);
+        assert!(parse_cli(&args(&["--network", "--anchor-right", "x"]))
+            .unwrap()
+            .is_err());
     }
 }
