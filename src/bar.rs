@@ -55,11 +55,16 @@ fn centered_icon_y(bar_height: u32, icon_size: u32) -> i32 {
     (bar_height.saturating_sub(icon_size) / 2) as i32
 }
 
-/// Lift the clock glyph slightly above the geometric centre of its cell.
-/// Keep the adjustment visual-only: the clock span and click target are
-/// unchanged, and short bars clamp the glyph to the top edge.
+/// Lift a bar icon slightly above the geometric centre of its cell.
+/// The offset is visual-only and clamps at the top edge for short bars, so
+/// no icon can acquire a negative drawing coordinate.
+fn bar_icon_y(bar_height: u32, icon_size: u32) -> i32 {
+    centered_icon_y(bar_height, icon_size).saturating_sub(2).max(0)
+}
+
+/// Clock glyph uses the same vertical alignment as the other bar icons.
 fn clock_icon_y(bar_height: u32) -> i32 {
-    centered_icon_y(bar_height, CLOCK_ICON_SIZE).saturating_sub(2).max(0)
+    bar_icon_y(bar_height, CLOCK_ICON_SIZE)
 }
 
 /// Width of `text` rendered as uniform icon cells. Whitespace only separates
@@ -288,7 +293,7 @@ impl Bar {
         )
     }
 
-    /// Draw the compact status icons in uniform cells, vertically centred. The
+    /// Draw the compact status icons in uniform cells, raised 2 px and clamped. The
     /// final icon (power) is tinted with `power_fg`.
     #[allow(clippy::too_many_arguments)]
     fn draw_status_icons(
@@ -304,7 +309,7 @@ impl Bar {
         let box_w = self.status_icon_box();
         let gap = self.status_icon_gap();
         let count = text.chars().filter(|c| !c.is_whitespace()).count();
-        let y = (height.saturating_sub(box_w) / 2) as i32;
+        let y = bar_icon_y(height, box_w);
         let mut cx = x.saturating_add(self.status_icon_left_pad() as i32);
         let mut first = true;
         let mut index = 0usize;
@@ -797,16 +802,18 @@ mod tests {
     }
 
     #[test]
-    fn clock_icon_is_lifted_two_pixels_from_vertical_center() {
-        // For a 32 px bar, the 16 px clock glyph starts 2 px above the
-        // mathematically centred position. The offset is clamped for short bars.
+    fn all_bar_icons_are_lifted_two_pixels_and_clamped() {
+        // For a 32 px bar, 16 px glyphs start 2 px above the mathematical
+        // centre. Clock, network, volume, brightness, battery, and power icons
+        // share this calculation. Short bars clamp the offset to zero.
         assert_eq!(centered_icon_y(32, 16), 8);
+        assert_eq!(bar_icon_y(32, 16), 6);
         assert_eq!(clock_icon_y(32), 6);
-        assert_eq!(clock_icon_y(33), 6);
-        assert_eq!(clock_icon_y(31), 5);
-        assert_eq!(clock_icon_y(8), 0);
-        assert_eq!(clock_icon_y(1), 0);
-        assert_eq!(clock_icon_y(0), 0);
+        assert_eq!(bar_icon_y(33, 16), 6);
+        assert_eq!(bar_icon_y(31, 16), 5);
+        assert_eq!(bar_icon_y(8, 8), 0);
+        assert_eq!(bar_icon_y(1, 1), 0);
+        assert_eq!(bar_icon_y(0, 1), 0);
     }
 
     #[test]

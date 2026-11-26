@@ -153,6 +153,14 @@ fn compute_icon_size(geom_w: u16, geom_h: u16, max_size: u32) -> (u32, u32) {
     (w, h)
 }
 
+/// Vertically place an embedded tray icon 2 px above centre in the bar.
+/// Clamp at the top edge for short bars so the child window never gets a
+/// negative Y coordinate.
+fn tray_icon_y(bar_height: u32, icon_height: u32) -> i32 {
+    ((bar_height.saturating_sub(icon_height) / 2).saturating_sub(2))
+        .min(i32::MAX as u32) as i32
+}
+
 impl Systray {
     /// A tray that owns nothing and will never touch the X server.
     fn failed() -> Self {
@@ -605,7 +613,7 @@ impl Systray {
                 icon.window,
                 &ConfigureWindowAux::new()
                     .x(cursor - x)
-                    .y((mon.h as i32 - h as i32) / 2)
+                    .y(tray_icon_y(mon.h, h))
                     .width(w)
                     .height(h),
             ) {
@@ -725,6 +733,16 @@ mod tests {
         config.systray_before_network = false;
         let mon = Rect::new(100, 0, 1000, 32);
         assert_eq!(tray_x(mon, 50, 30, Some(450), &config), 100 + 1000 - 50);
+    }
+
+    #[test]
+    fn tray_icons_are_lifted_two_pixels_and_clamped() {
+        assert_eq!(tray_icon_y(32, 16), 6);
+        assert_eq!(tray_icon_y(33, 16), 6);
+        assert_eq!(tray_icon_y(31, 16), 5);
+        assert_eq!(tray_icon_y(8, 8), 0);
+        assert_eq!(tray_icon_y(1, 1), 0);
+        assert_eq!(tray_icon_y(0, 1), 0);
     }
 
     #[test]
