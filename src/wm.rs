@@ -1956,6 +1956,9 @@ impl Wm {
         } else {
             0
         };
+        if panel == 0 && text.trim().is_empty() {
+            return 0;
+        }
         status_panel::effective_status_width(self.bar.text_width(text), self.bar.lrpad(), panel)
     }
 
@@ -1975,7 +1978,11 @@ impl Wm {
         } else {
             0
         };
-        let gap = self.config.status_gap.min(full) as i32;
+        let gap = if reserved > 0 {
+            self.config.status_gap.min(full) as i32
+        } else {
+            0
+        };
         // The tray either overlays the bar next to the clock (full-width bar) or
         // sits past the right edge (shorter bar window). Neither case pushes the
         // status cluster, which always hugs the status text.

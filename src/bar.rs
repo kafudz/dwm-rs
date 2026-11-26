@@ -221,9 +221,10 @@ impl Bar {
         12
     }
 
-    /// Horizontal padding around the compact status icon cluster, also doubled
-    /// so the cluster is not cramped against the tray or the clock.
-    fn status_icon_pad(&self) -> u32 {
+    /// Leading inset before the compact status icon cluster. There is
+    /// deliberately no trailing inset: the final icon is flush with the
+    /// cluster's right edge so the bar has no artificial right-side padding.
+    fn status_icon_left_pad(&self) -> u32 {
         (self.status_icon_box() / 8).max(2).saturating_mul(2)
     }
 
@@ -237,7 +238,9 @@ impl Bar {
         if content == 0 {
             0
         } else {
-            content.saturating_add(self.status_icon_pad().saturating_mul(2))
+            // Only the leading edge is padded. draw_status_icons() uses the
+            // same inset, leaving the last glyph flush with the right edge.
+            content.saturating_add(self.status_icon_left_pad())
         }
     }
 
@@ -263,7 +266,7 @@ impl Bar {
             text,
             self.status_icon_box(),
             self.status_icon_gap(),
-            self.status_icon_pad(),
+            self.status_icon_left_pad(),
         )
     }
 
@@ -284,7 +287,7 @@ impl Bar {
         let gap = self.status_icon_gap();
         let count = text.chars().filter(|c| !c.is_whitespace()).count();
         let y = (height.saturating_sub(box_w) / 2) as i32;
-        let mut cx = x.saturating_add(self.status_icon_pad() as i32);
+        let mut cx = x.saturating_add(self.status_icon_left_pad() as i32);
         let mut first = true;
         let mut index = 0usize;
         for c in text.chars() {
@@ -507,7 +510,11 @@ impl Bar {
         } else {
             0
         };
-        let gap = config.status_gap.min(width) as i32;
+        let gap = if status_reserved > 0 {
+            config.status_gap.min(width) as i32
+        } else {
+            0
+        };
         let status_x = (width as i32 - status_reserved as i32 - gap).max(x);
 
         if status_x > x {
@@ -730,10 +737,13 @@ mod tests {
 
     #[test]
     fn power_button_is_the_last_cell() {
-        // Four icons in 14 px cells with 12 px gaps and 4 px cluster padding:
-        // the last cell starts after three cells plus three gaps.
-        let (x, w) = power_span_for((100, 100), "A B C D", 14, 12, 4).expect("power span");
+        // Four icons in 14 px cells with 12 px gaps and a 4 px leading inset.
+        // The final cell ends exactly at the cluster's right edge.
+        let content = status_icons_width_for("A B C D", 14, 12);
+        let span = (100, content + 4);
+        let (x, w) = power_span_for(span, "A B C D", 14, 12, 4).expect("power span");
         assert_eq!((x, w), (100 + 4 + 3 * 26, 14));
+        assert_eq!(x + w as i32, span.0 + span.1 as i32);
         assert!(power_span_for((100, 0), "   ", 14, 12, 4).is_none());
     }
 

@@ -374,8 +374,12 @@ fn handle_button(
                     wm.systray_width_for(idx)
                 };
                 let barw = wm.monitors[idx].bar_width.saturating_sub(tray) as i32;
-                let gap = crate::bar::STATUS_GAP as i32;
                 let statusw = wm.status_width(idx) as i32;
+                let gap = if statusw > 0 {
+                    wm.config.status_gap.min(wm.monitors[idx].bar_width) as i32
+                } else {
+                    0
+                };
                 let network = wm.network_span(idx).filter(|&(nx, _)| nx >= left_end);
                 let power = wm.power_span(idx);
                 if x > barw - statusw - gap && x < barw - gap {

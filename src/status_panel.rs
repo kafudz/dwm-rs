@@ -63,10 +63,16 @@ pub fn panel_width(bar_y: i32, bar_height: u32, panels: &[PanelWindow]) -> u32 {
 ///
 /// Upstream `statuswidth()` returns the panel width when present, otherwise
 /// `TEXTW(stext) - lrpad / 2 + 2`. Since `TEXTW` is text width plus `lrpad`,
-/// this is `text_width + lrpad / 2 + 2` for a proportional or fixed font.
+/// this is `text_width + lrpad / 2 + 2` for visible text. An empty status
+/// string reserves no slot, avoiding a blank gutter at the bar's right edge.
 pub fn effective_status_width(text_width: u32, lrpad: u32, panel_width: u32) -> u32 {
     if panel_width > 0 {
         return panel_width;
+    }
+    // An empty status string has no visible slot to reserve. Returning a font
+    // padding width here leaves an unexplained blank gutter at the bar's right.
+    if text_width == 0 {
+        return 0;
     }
     text_width.saturating_add(lrpad / 2).saturating_add(2)
 }
@@ -144,6 +150,8 @@ mod tests {
     fn panel_width_wins_over_text_width() {
         assert_eq!(effective_status_width(400, 16, 260), 260);
         assert_eq!(effective_status_width(400, 16, 0), 410);
+        assert_eq!(effective_status_width(0, 16, 0), 0);
+        assert_eq!(effective_status_width(0, 16, 260), 260);
     }
 
     #[test]

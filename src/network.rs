@@ -62,7 +62,11 @@ const ICON_COL: u32 = 34;
 /// Space kept between the left-hand text and the right-aligned detail.
 const DETAIL_GAP: u32 = 12;
 const EDGE_GAP: u32 = 4;
-const WIDTH: u32 = 320;
+/// Popup width follows its content, bounded so it stays visually compact.
+const MIN_WIDTH: u32 = 240;
+const MAX_WIDTH: u32 = 520;
+const TRACK_MIN_WIDTH: u32 = 240;
+const POWER_BUTTON_HORIZONTAL_INSET: u32 = 12;
 const FONT_PX: f32 = 13.0;
 const MAX_APS: usize = 8;
 /// Volume change per mouse-wheel notch, in percent.
@@ -646,9 +650,10 @@ fn short_state(state: &str) -> &str {
     state.split(' ').next().unwrap_or(state)
 }
 
-/// Build the popup rows, one section after another: volume, brightness,
-/// battery, network, Wi-Fi, connection editor, and power actions. `devices`
-/// is `None` when `nmcli` is unavailable.
+/// Build the popup rows in a predictable hierarchy: optional device controls,
+/// Network status, Wi-Fi scan results, Options, then session actions. The
+/// Wi-Fi heading remains visible even when a scan returns no access points.
+/// `devices` is `None` when `nmcli` is unavailable.
 fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) -> Vec<Line> {
     let mut lines = Vec::new();
     if let Some(v) = panel.vol {
@@ -683,6 +688,9 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) ->
         ));
         lines.push(line(Kind::BatteryBar, "", ""));
     }
+
+    // Network status is the parent section. Device rows describe the active
+    // link, and the Wi-Fi subsection always follows it.
     lines.push(line(Kind::Header, ICON_GLOBE, "Network"));
     match devices {
         None => lines.push(line(
@@ -699,47 +707,58 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) ->
                 }
                 let named = !d.connection.is_empty() && d.connection != "--";
                 let what = if connected && named {
-                    truncate(&d.connection, 24)
+                    d.connection.clone()
                 } else {
                     short_state(&d.state).to_owned()
                 };
                 lines.push(line(
                     Kind::Normal,
                     "",
-                    format!("{} \u{b7} {}", truncate(&d.name, 10), what),
+                    format!("{} \u{b7} {}", d.name, what),
                 ));
                 any = true;
             }
             if !any {
                 lines.push(line(Kind::Dim, "", "Not connected"));
             }
-            if !aps.is_empty() {
-                lines.push(line_detail(
-                    Kind::Header,
-                    ICON_WIFI,
-                    "Wi-Fi",
-                    format!("{} networks", aps.len()),
-                ));
-                for ap in aps {
-                    let open = ap.security.is_empty() || ap.security == "--";
-                    let (kind, icon) = if ap.in_use {
-                        (Kind::Active, ICON_CHECK)
-                    } else if open {
-                        (Kind::Normal, ICON_UNLOCK)
-                    } else {
-                        (Kind::Normal, ICON_LOCK)
-                    };
-                    lines.push(line_detail(
-                        kind,
-                        icon,
-                        truncate(&ap.ssid, 22),
-                        format!("{}%", ap.signal),
-                    ));
-                }
-            }
         }
     }
-    lines.push(line(Kind::Action, ICON_COG, "Edit connections"));
+
+    lines.push(line_detail(
+        Kind::Header,
+        ICON_WIFI,
+        "Wi-Fi",
+        format!("{} networks", aps.len()),
+    ));
+    if aps.is_empty() {
+        let message = if devices.is_some() {
+            "No Wi-Fi networks found"
+        } else {
+            "Wi-Fi scan unavailable"
+        };
+        lines.push(line(Kind::Dim, "", message));
+    } else {
+        for ap in aps {
+            let open = ap.security.is_empty() || ap.security == "--";
+            let (kind, icon) = if ap.in_use {
+                (Kind::Active, ICON_CHECK)
+            } else if open {
+                (Kind::Normal, ICON_UNLOCK)
+            } else {
+                (Kind::Normal, ICON_LOCK)
+            };
+            lines.push(line_detail(
+                kind,
+                icon,
+                ap.ssid.clone(),
+                format!("{}%", ap.signal),
+            ));
+        }
+    }
+
+    // Connection management sits underneath the Network/Wi-Fi hierarchy.
+    lines.push(line(Kind::Header, ICON_COG, "Options"));
+    lines.push(line(Kind::Action, "", "Edit connections"));
     lines.push(line(Kind::PowerHeader, ICON_POWER, "Power"));
     lines.push(line(Kind::PowerButtons, "", ""));
     lines
@@ -758,15 +777,14 @@ struct RowSpan {
     height: u32,
 }
 
-/// Rows that begin a new section (or the footer action) get space above them
-/// and a separator line.
+/// Section headings get space above them and a separator line. The action
+/// button sits directly under its Options heading.
 fn is_section_start(kind: Kind) -> bool {
     matches!(
         kind,
         Kind::Header
             | Kind::VolumeHeader
             | Kind::BrightnessHeader
-            | Kind::Action
             | Kind::PowerHeader
     )
 }
@@ -780,7 +798,7 @@ fn is_track(kind: Kind) -> bool {
 }
 
 impl Metrics {
-    fn new(font: &FontSet, lines: &[Line]) -> Self {
+    fn new(font: &FontSet, lines: &[Line], available_width: u32) -> Self {
         let base = font.height + ROW_VERTICAL_PADDING * 2;
         let mut rows = Vec::with_capacity(lines.len());
         let mut y = PAD_Y;
@@ -803,11 +821,51 @@ impl Metrics {
             y = y.saturating_add(height);
         }
         let height = if rows.is_empty() { PAD_Y * 2 } else { y + PAD_Y };
+        let width = Self::content_width(font, lines)
+            .max(MIN_WIDTH)
+            .min(MAX_WIDTH)
+            .min(available_width.max(1));
         Self {
-            width: WIDTH,
+            width,
             height,
             rows,
         }
+    }
+
+    /// Calculate the width required by the widest text/detail row and by the
+    /// two-column power controls. This makes the window content-driven rather
+    /// than leaving a fixed-width blank gutter on short system configurations.
+    fn content_width(font: &FontSet, lines: &[Line]) -> u32 {
+        let row_width = lines.iter().fold(0u32, |widest, l| {
+            let text_x = if l.icon.is_empty() {
+                PAD
+            } else {
+                PAD.saturating_add(ICON_COL)
+            };
+            let detail_width = if l.detail.is_empty() {
+                0
+            } else {
+                font.text_width(&l.detail).saturating_add(DETAIL_GAP)
+            };
+            let required = text_x
+                .saturating_add(font.text_width(&l.text))
+                .saturating_add(detail_width)
+                .saturating_add(PAD);
+            widest.max(required)
+        });
+        let power_label = Power::ALL.iter().fold(0u32, |widest, action| {
+            let width = font
+                .text_width(action.icon())
+                .saturating_add(POWER_BUTTON_TEXT_GAP)
+                .saturating_add(font.text_width(action.label()));
+            widest.max(width)
+        });
+        let button_grid = power_label
+            .saturating_add(POWER_BUTTON_HORIZONTAL_INSET.saturating_mul(2))
+            .saturating_mul(POWER_BUTTON_COLS)
+            .saturating_add(POWER_BUTTON_GAP * (POWER_BUTTON_COLS - 1))
+            .saturating_add(PAD * 2);
+        row_width.max(button_grid).max(TRACK_MIN_WIDTH)
     }
 
     /// Row index under a y coordinate inside the popup. Gaps between sections
@@ -1316,8 +1374,6 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         bright: read_brightness(),
         battery: read_battery(),
     };
-    let lines = build_lines(devices.as_deref(), &aps, panel);
-
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn
         .setup()
@@ -1334,7 +1390,9 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         .unwrap_or_else(|| Rect::new(0, 0, screen_w, screen_h));
 
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX))?;
-    let m = Metrics::new(&font, &lines);
+    let lines = build_lines(devices.as_deref(), &aps, panel);
+    let available_width = area.w.saturating_sub(EDGE_GAP.saturating_mul(2));
+    let m = Metrics::new(&font, &lines, available_width);
     let (x, y) = popup_origin(
         area,
         invocation.bottom,
@@ -1756,6 +1814,28 @@ mod tests {
     }
 
     #[test]
+    fn wifi_section_is_kept_below_network_when_scan_is_empty() {
+        let lines = build_lines(Some(&[]), &[], Panel::default());
+        let network = lines
+            .iter()
+            .position(|l| l.kind == Kind::Header && l.text == "Network")
+            .unwrap();
+        let wifi = lines
+            .iter()
+            .position(|l| l.kind == Kind::Header && l.text == "Wi-Fi")
+            .unwrap();
+        let empty = lines
+            .iter()
+            .position(|l| l.text == "No Wi-Fi networks found")
+            .unwrap();
+        let options = lines
+            .iter()
+            .position(|l| l.kind == Kind::Header && l.text == "Options")
+            .unwrap();
+        assert!(network < wifi && wifi < empty && empty < options);
+    }
+
+    #[test]
     fn power_actions_have_distinct_labels_and_icons() {
         let mut labels = Vec::new();
         for action in Power::ALL {
@@ -1779,21 +1859,35 @@ mod tests {
             security: "WPA2".into(),
         }];
         let lines = build_lines(Some(&devices), &aps, Panel::default());
+        let network = lines
+            .iter()
+            .position(|l| l.kind == Kind::Header && l.text == "Network")
+            .unwrap();
         let wifi = lines
             .iter()
             .position(|l| l.kind == Kind::Header && l.text == "Wi-Fi")
             .unwrap();
+        let options = lines
+            .iter()
+            .position(|l| l.kind == Kind::Header && l.text == "Options")
+            .unwrap();
         let edit = lines.iter().position(|l| l.kind == Kind::Action).unwrap();
         let power = lines.iter().position(|l| l.kind == Kind::PowerHeader).unwrap();
         let buttons = lines.iter().position(|l| l.kind == Kind::PowerButtons).unwrap();
-        assert!(wifi < edit && edit < power && power < buttons);
+        assert!(
+            network < wifi
+                && wifi < options
+                && options < edit
+                && edit < power
+                && power < buttons
+        );
         assert_eq!(lines[buttons].text, "");
     }
 
     #[test]
     fn power_buttons_are_hit_tested_in_a_two_by_two_grid() {
         let m = Metrics {
-            width: WIDTH,
+            width: 320,
             height: 120,
             rows: vec![RowSpan { top: PAD_Y, height: 88 }],
         };
@@ -1848,7 +1942,7 @@ mod tests {
             Ok(font) => font,
             Err(_) => return,
         };
-        let m = Metrics::new(&font, &lines);
+        let m = Metrics::new(&font, &lines, MAX_WIDTH);
         assert_eq!(m.rows.len(), lines.len());
         // The first section starts at the outer padding and regular rows include
         // the expanded top/bottom text padding.
@@ -1863,7 +1957,7 @@ mod tests {
         );
         // Gaps between sections are not clickable rows.
         assert_eq!(m.row_at(m.rows[2].top as i32 - 1), None);
-        // The footer action gets its own extra height.
+        // The Edit connections action gets its own button-like row height.
         let action = m.rows.last().expect("action row");
         assert!(action.height > font.height + 8);
         // The popup ends with the outer padding.
@@ -1878,6 +1972,26 @@ mod tests {
             "connecting"
         );
         assert_eq!(short_state("unavailable"), "unavailable");
+    }
+
+    #[test]
+    fn popup_width_tracks_content_and_respects_available_screen_width() {
+        let font = match FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX)) {
+            Ok(font) => font,
+            Err(_) => return,
+        };
+        let short = vec![line(Kind::Header, ICON_GLOBE, "Network")];
+        let long = vec![line(
+            Kind::Normal,
+            "",
+            "A very long saved wireless network name that needs more room",
+        )];
+        let compact = Metrics::new(&font, &short, MAX_WIDTH);
+        let wider = Metrics::new(&font, &long, MAX_WIDTH);
+        let constrained = Metrics::new(&font, &long, 300);
+        assert!(wider.width > compact.width);
+        assert_eq!(constrained.width, 300);
+        assert!(compact.width >= MIN_WIDTH && compact.width <= MAX_WIDTH);
     }
 
     #[test]
