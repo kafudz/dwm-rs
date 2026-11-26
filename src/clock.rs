@@ -19,6 +19,8 @@ const CLOCK_FORMAT: &str = "+%H:%M";
 
 /// Nerd Font clock symbol (nf-fa-clock_o) shown before the time.
 pub const CLOCK_ICON: &str = "\u{f017}";
+/// Fixed pixel size of the clock glyph in the bar.
+pub const CLOCK_ICON_SIZE: u32 = 16;
 
 /// Current local time as bar text, e.g. ` 16:51`. Empty when `date` is
 /// unavailable, in which case the bar simply shows no clock.
@@ -128,8 +130,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clock_icon_is_a_single_glyph() {
+    fn clock_icon_is_a_single_glyph_rendered_at_sixteen_pixels() {
         assert_eq!(CLOCK_ICON.chars().count(), 1);
+        assert_eq!(CLOCK_ICON_SIZE, 16);
         assert_eq!(CLOCK_FORMAT, "+%H:%M");
     }
 

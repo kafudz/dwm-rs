@@ -26,6 +26,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
+use crate::clock::{CLOCK_ICON, CLOCK_ICON_SIZE};
 use crate::config::Config;
 use crate::font::FontSet;
 use crate::monitor::Monitor;
@@ -40,7 +41,7 @@ pub const STATUS_GAP: u32 = 6;
 /// status glyph is rendered at exactly the same size.
 const STATUS_ICON_BOX: u32 = 16;
 /// Compact spacing between adjacent status/system icon cells.
-const STATUS_ICON_GAP: u32 = 10;
+const STATUS_ICON_GAP: u32 = 14;
 /// Small leading inset before the status/system icon cluster.
 const STATUS_ICON_LEFT_PAD: u32 = 2;
 
@@ -311,15 +312,18 @@ impl Bar {
 
     /// Horizontal span `(x, width)` of the clock box, centred on a bar of
     /// `full_width` pixels. `None` when there is no clock text. The box is the
-    /// text plus `lrpad`, like every other bar label.
+    /// rendered clock content plus `lrpad`, like every other bar label.
     pub fn clock_span(&self, full_width: u32, text: &str) -> Option<(i32, u32)> {
         if text.is_empty() || !cfg!(feature = "text") {
             return None;
         }
-        // Same face and padding as the workspace labels.
-        let w = self
-            .workspace_text_width(text)
-            .saturating_add(self.workspace_lrpad());
+        // The clock glyph is rendered in its own fixed 16 px cell; the time
+        // and its existing separator keep the workspace font's configured size.
+        let content_width = text.strip_prefix(CLOCK_ICON).map_or_else(
+            || self.workspace_text_width(text),
+            |tail| CLOCK_ICON_SIZE.saturating_add(self.workspace_text_width(tail)),
+        );
+        let w = content_width.saturating_add(self.workspace_lrpad());
         let x = (full_width.saturating_sub(w) / 2) as i32;
         Some((x, w))
     }
@@ -586,17 +590,53 @@ impl Bar {
                 && cx.saturating_add(cw as i32) <= right_limit
                 && cx.saturating_add(cw as i32) <= width as i32;
             if fits {
-                wfont.draw_text(
-                    &mut pixels,
-                    width,
-                    height,
-                    cx,
-                    0,
-                    cw,
-                    wlrpad / 2,
-                    clock_text,
-                    c.sel_fg,
-                );
+                let left_pad = wlrpad / 2;
+                if let Some(tail) = clock_text.strip_prefix(CLOCK_ICON) {
+                    // Keep the clock glyph visually 16x16 even when the
+                    // workspace font is configured smaller. The separator
+                    // and time remain normal text, and clock_span() measures
+                    // this same layout for click hit-testing.
+                    let icon_x = cx.saturating_add(left_pad as i32);
+                    let icon_y = (height.saturating_sub(CLOCK_ICON_SIZE) / 2) as i32;
+                    if let Some(icon) = CLOCK_ICON.chars().next() {
+                        self.workspace_font().draw_icon_fitted(
+                            &mut pixels,
+                            width,
+                            height,
+                            icon_x,
+                            icon_y,
+                            CLOCK_ICON_SIZE,
+                            CLOCK_ICON_SIZE,
+                            icon,
+                            c.sel_fg,
+                        );
+                    }
+                    let text_x = icon_x.saturating_add(CLOCK_ICON_SIZE as i32);
+                    let text_width = cw.saturating_sub(left_pad.saturating_add(CLOCK_ICON_SIZE));
+                    wfont.draw_text(
+                        &mut pixels,
+                        width,
+                        height,
+                        text_x,
+                        0,
+                        text_width,
+                        0,
+                        tail,
+                        c.sel_fg,
+                    );
+                } else {
+                    wfont.draw_text(
+                        &mut pixels,
+                        width,
+                        height,
+                        cx,
+                        0,
+                        cw,
+                        left_pad,
+                        clock_text,
+                        c.sel_fg,
+                    );
+                }
             }
         }
 
@@ -743,7 +783,7 @@ mod tests {
     #[test]
     fn status_icon_geometry_matches_compact_bar_spec() {
         assert_eq!(STATUS_ICON_BOX, 16);
-        assert_eq!(STATUS_ICON_GAP, 10);
+        assert_eq!(STATUS_ICON_GAP, 14);
         assert_eq!(STATUS_ICON_LEFT_PAD, 2);
     }
 
@@ -760,14 +800,14 @@ mod tests {
 
     #[test]
     fn power_button_is_the_last_cell() {
-        // Four icons in 16 px cells with 6 px gaps and a 2 px leading inset.
+        // Four icons in 16 px cells with 14 px gaps and a 2 px leading inset.
         // The final cell ends exactly at the cluster's right edge.
-        let content = status_icons_width_for("A B C D", 16, 6);
+        let content = status_icons_width_for("A B C D", 16, 14);
         let span = (100, content + 2);
-        let (x, w) = power_span_for(span, "A B C D", 16, 6, 2).expect("power span");
-        assert_eq!((x, w), (100 + 2 + 3 * 22, 16));
+        let (x, w) = power_span_for(span, "A B C D", 16, 14, 2).expect("power span");
+        assert_eq!((x, w), (100 + 2 + 3 * 30, 16));
         assert_eq!(x + w as i32, span.0 + span.1 as i32);
-        assert!(power_span_for((100, 0), "   ", 16, 6, 2).is_none());
+        assert!(power_span_for((100, 0), "   ", 16, 14, 2).is_none());
     }
 
     #[test]
