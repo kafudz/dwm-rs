@@ -5,7 +5,6 @@
 //! the results with `x11rb` + `fontdue`. It uses no GTK, Cairo, C helper or
 //! `unsafe` code; launching an app is a direct `Command::spawn`, not `sh -c`.
 
-use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -332,7 +331,7 @@ fn desktop_names() -> Vec<String> {
 
 fn locale_candidates() -> Vec<String> {
     let raw = env::var("LC_MESSAGES")
-        .or_else(|| env::var("LANG"))
+        .or_else(|_| env::var("LANG"))
         .unwrap_or_default();
     let locale = raw.split('.').next().unwrap_or("").replace('-', "");
     let mut out = Vec::new();

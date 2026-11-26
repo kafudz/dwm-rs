@@ -313,23 +313,23 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                 wm.on_status_window_change(e.window);
             }
         }
-        Event::MappingNotify() => {
+        Event::MappingNotify(_) => {
             if let Err(err) = wm.reload_keymap() {
                 tracing::warn!("failed to reload keymap: {err}");
             }
         }
         // x11rb exposes CRTC changes as fields of `ScreenChangeNotify`; there
         // is no separate `RandrCrtcChangeNotify` event variant.
-        Event::RandrScreenChangeNotify() => {
+        Event::RandrScreenChangeNotify(_) => {
             if let Err(err) = wm.update_geometry() {
                 tracing::warn!("failed to update monitor geometry: {err}");
             }
             wm.draw_all_bars();
         }
-        Event::MotionNotify()
-        | Event::ButtonRelease()
-        | Event::FocusIn()
-        | Event::FocusOut() => {}
+        Event::MotionNotify(_)
+        | Event::ButtonRelease(_)
+        | Event::FocusIn(_)
+        | Event::FocusOut(_) => {}
         _ => {}
     }
 }
