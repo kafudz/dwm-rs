@@ -161,6 +161,18 @@ impl Bar {
         self.layout_font().text_width(text)
     }
 
+    /// Horizontal span `(x, width)` of the clock box, centred on a bar of
+    /// `full_width` pixels. `None` when there is no clock text. The box is the
+    /// text plus `lrpad`, like every other bar label.
+    pub fn clock_span(&self, full_width: u32, text: &str) -> Option<(i32, u32)> {
+        if text.is_empty() || !cfg!(feature = "text") {
+            return None;
+        }
+        let w = self.text_width(text).saturating_add(self.lrpad());
+        let x = (full_width.saturating_sub(w) / 2) as i32;
+        Some((x, w))
+    }
+
     pub fn create_window(
         &self,
         conn: &RustConnection,
@@ -225,6 +237,7 @@ impl Bar {
         systray_width: u32,
         status_width: u32,
         is_selected: bool,
+        clock_text: &str,
     ) -> Result<()> {
         if !monitor.showbar {
             return Ok(());
@@ -374,6 +387,28 @@ impl Bar {
                 &monitor.status_text,
                 c.norm_fg,
             );
+        }
+
+        // Clock, centred on the monitor. It is only drawn when it fits between
+        // the layout symbol and the status area; the click hit-test in
+        // `event.rs` applies the same rule.
+        if let Some((cx, cw)) = self.clock_span(full_width, clock_text) {
+            let fits = cx >= x
+                && cx.saturating_add(cw as i32) <= status_x
+                && cx.saturating_add(cw as i32) <= width as i32;
+            if fits {
+                self.font.draw_text(
+                    &mut pixels,
+                    width,
+                    height,
+                    cx,
+                    0,
+                    cw,
+                    lrpad / 2,
+                    clock_text,
+                    c.sel_fg,
+                );
+            }
         }
 
         let mut image = self.image.borrow_mut();

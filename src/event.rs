@@ -14,10 +14,9 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
         }
         Event::ResizeRequest(e) => {
             let config = wm.config;
-            let resized = wm
-                .systray
-                .as_mut()
-                .is_some_and(|tray| tray.handle_resize_request(e.window, e.width, e.height, config));
+            let resized = wm.systray.as_mut().is_some_and(|tray| {
+                tray.handle_resize_request(e.window, e.width, e.height, config)
+            });
             if resized {
                 let _ = wm.refresh_systray();
                 wm.draw_all_bars();
@@ -378,6 +377,20 @@ fn handle_button(
                 let statusw = wm.status_width(idx) as i32;
                 if x > barw - statusw - gap && x < barw - gap {
                     region = Click::StatusText;
+                } else if let Some((cx, cw)) = wm
+                    .bar
+                    .clock_span(wm.monitors[idx].bar_width, &wm.clock_text)
+                {
+                    // Same free-space rule as the drawing code, so a click on
+                    // a tag, the layout symbol or the status never hits it.
+                    let cx_end = cx + cw as i32;
+                    if cx >= cursor + sw as i32
+                        && cx_end <= barw - statusw - gap
+                        && x >= cx
+                        && x < cx_end
+                    {
+                        region = Click::Clock;
+                    }
                 }
             }
         }
@@ -429,6 +442,8 @@ fn handle_property(wm: &mut Wm, window: Window, atom: Atom, state: Property) {
     if window == wm.root {
         if atom == wm.atoms.wm_name || atom == wm.atoms.net_wm_name {
             wm.update_status_if_changed();
+        } else if atom == wm.atoms.clock_tick {
+            wm.update_clock();
         }
         return;
     }

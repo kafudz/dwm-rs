@@ -13,7 +13,9 @@
 
 pub mod atom;
 pub mod bar;
+pub mod calendar;
 pub mod client;
+pub mod clock;
 pub mod config;
 pub mod event;
 pub mod font;

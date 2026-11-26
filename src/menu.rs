@@ -129,7 +129,7 @@ fn parse_menu_args(args: &[String]) -> Result<MenuInvocation> {
     Ok(MenuInvocation { mode, geometry })
 }
 
-fn parse_rect(value: &str) -> Result<Rect> {
+pub(crate) fn parse_rect(value: &str) -> Result<Rect> {
     let parts: Vec<&str> = value.split(',').map(str::trim).collect();
     let parse = |index: usize, label: &str| -> Result<String> {
         parts
@@ -746,7 +746,7 @@ fn keysym_to_char(sym: u32) -> Option<char> {
     None
 }
 
-fn keymap(conn: &RustConnection) -> Result<KeyMap> {
+pub(crate) fn keymap(conn: &RustConnection) -> Result<KeyMap> {
     let setup = conn.setup();
     let reply = conn
         .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?
@@ -783,7 +783,7 @@ fn desired_height(result_count: usize, input_h: u32, row_h: u32, max_height: u32
     needed.clamp(minimum.min(max_height), max_height)
 }
 
-fn mix(base: u32, over: u32, t: f32) -> u32 {
+pub(crate) fn mix(base: u32, over: u32, t: f32) -> u32 {
     let channel = |shift: u32| {
         let a = ((base >> shift) & 0xff) as f32;
         let b = ((over >> shift) & 0xff) as f32;
@@ -1058,7 +1058,7 @@ fn menu_loop(
     Ok(())
 }
 
-fn grab_keyboard(conn: &RustConnection, window: Window) -> bool {
+pub(crate) fn grab_keyboard(conn: &RustConnection, window: Window) -> bool {
     for _ in 0..40 {
         let status = conn
             .grab_keyboard(false, window, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)

@@ -11,7 +11,8 @@ use x11rb::connection::Connection;
 use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, NotifyMask as RandrNotifyMask};
 use x11rb::protocol::xproto::{
     ButtonIndex, ChangeWindowAttributesAux, ConfigureNotifyEvent, ConfigureWindowAux,
-    ConnectionExt, EventMask, GrabMode, GrabStatus, InputFocus, MapState, ModMask, StackMode, Window,
+    ConnectionExt, EventMask, GrabMode, GrabStatus, InputFocus, MapState, ModMask, StackMode,
+    Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -86,6 +87,9 @@ pub struct Wm {
     /// A root-window click grab is installed while a dismissible popup is
     /// mapped, so a click outside it can close it.
     popup_grab: bool,
+    /// Formatted local time drawn in the centre of every bar; refreshed once
+    /// a minute by [`Wm::update_clock`].
+    pub clock_text: String,
 }
 
 impl Wm {
@@ -240,7 +244,9 @@ impl Wm {
             deferred_events: VecDeque::new(),
             panel_snapshot: Vec::new(),
             popup_grab: false,
+            clock_text: crate::clock::clock_text(),
         };
+        crate::clock::spawn_ticker(root, wm.atoms.clock_tick);
 
         wm.create_bar_windows()?;
         wm.grab_keys()?;
@@ -643,7 +649,9 @@ impl Wm {
             }
         }
 
-        let key = self.clients.insert(Client::new(window, mon_idx, tags, rect));
+        let key = self
+            .clients
+            .insert(Client::new(window, mon_idx, tags, rect));
         self.client_index.insert(window, key);
 
         let client = &mut self.clients[key];
@@ -927,7 +935,9 @@ impl Wm {
         // `scan()` and tag switches the stack has already changed before this
         // call; deriving it from the stack left visible clients without their
         // click-to-focus grab.
-        let previous_key = self.focused.filter(|&k| k != key && self.clients.contains(k));
+        let previous_key = self
+            .focused
+            .filter(|&k| k != key && self.clients.contains(k));
         let previous = previous_key.and_then(|k| self.clients.get(k).map(|c| c.window));
         let (window, never_focus, was_urgent) = match self.clients.get(key) {
             Some(c) => (c.window, c.never_focus, c.is_urgent),
@@ -1640,6 +1650,7 @@ impl Wm {
             systray_width,
             status_width,
             is_selected,
+            &self.clock_text,
         );
         // Do not raise the bar here. Raising it on every redraw buried the
         // dwmstatus panel; the panel's restack then fired another event, which
@@ -1944,8 +1955,9 @@ impl Wm {
         let net_wm_name = self
             .atoms
             .get_text_opt(&self.conn, self.root, self.atoms.net_wm_name);
-        let fallback = format!("dwm-rs {}", env!("CARGO_PKG_VERSION"));
-        status_panel::resolve_status_text(wm_name.as_deref(), net_wm_name.as_deref(), &fallback)
+        // No built-in "dwm-rs <version>" label: with no status program the
+        // right-hand status area stays empty.
+        status_panel::resolve_status_text(wm_name.as_deref(), net_wm_name.as_deref(), "")
     }
 
     /// Root-name change from `dwmstatus`: redraw only when the text really
@@ -1959,6 +1971,16 @@ impl Wm {
             return;
         }
         self.apply_status_text(text);
+    }
+
+    /// Minute tick: re-read the local time and redraw only when it changed.
+    pub fn update_clock(&mut self) {
+        let text = crate::clock::clock_text();
+        if text == self.clock_text {
+            return;
+        }
+        self.clock_text = text;
+        self.draw_all_bars();
     }
 
     pub fn update_status(&mut self) {
@@ -2089,6 +2111,33 @@ impl Wm {
         }
     }
 
+    /// Open the month-calendar popup as a short-lived child process, anchored
+    /// to the bar edge of the focused monitor (it is centred, like the clock).
+    pub fn spawn_calendar(&mut self) {
+        let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
+        let exe = strip_deleted_suffix(exe);
+        let area = self
+            .monitors
+            .get(self.focused_monitor)
+            .map(|mon| mon.geometry)
+            .unwrap_or(self.screen_rect);
+        let geometry = format!("{},{},{},{}", area.x, area.y, area.w, area.h);
+        let mut cmd = Command::new(exe);
+        cmd.args(["--calendar", "--geometry", &geometry]);
+        if !self.config.top_bar {
+            cmd.arg("--bottom");
+        }
+        match cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Ok(child) => self.children.push(child),
+            Err(e) => tracing::error!("failed to open calendar: {e}"),
+        }
+    }
+
     /// Launch the built-in menu as a short-lived child process. Reusing the
     /// current executable avoids depending on an external `dmenu` binary while
     /// keeping the WM event loop responsive while the menu owns the keyboard.
@@ -2121,6 +2170,7 @@ impl Wm {
         match action {
             Action::Spawn(argv) => self.spawn(argv),
             Action::Menu(mode) => self.spawn_menu(mode),
+            Action::Calendar => self.spawn_calendar(),
             Action::ToggleBar => self.toggle_bar(),
             Action::FocusStack(dir) => self.focus_stack(dir),
             Action::IncNmMaster(d) => self.inc_nmaster(d),
@@ -2632,10 +2682,7 @@ impl Wm {
                 c.remember_floating_geom();
             }
             self.conn
-                .configure_window(
-                    win,
-                    &ConfigureWindowAux::new().width(rect.w).height(rect.h),
-                )
+                .configure_window(win, &ConfigureWindowAux::new().width(rect.w).height(rect.h))
                 .ok();
             let _ = self.conn.flush();
         }

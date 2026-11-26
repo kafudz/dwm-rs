@@ -114,6 +114,8 @@ pub enum Action {
     Spawn(&'static [&'static str]),
     /// Open the built-in Rust application menu.
     Menu(MenuMode),
+    /// Open the built-in month-calendar popup.
+    Calendar,
     ToggleBar,
     FocusStack(i32),
     IncNmMaster(i32),
@@ -150,6 +152,8 @@ pub enum Click {
     TagBar,
     LayoutSymbol,
     StatusText,
+    /// The clock drawn in the centre of the bar.
+    Clock,
     WinTitle,
     ClientWin,
     RootWin,

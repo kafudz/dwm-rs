@@ -3,7 +3,7 @@
 use std::env;
 
 use anyhow::Result;
-use dwm_rs::{config::DEFAULT_CONFIG, menu, wm::Wm};
+use dwm_rs::{calendar, config::DEFAULT_CONFIG, menu, wm::Wm};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<()> {
@@ -13,6 +13,10 @@ fn main() -> Result<()> {
     // stays pure Rust and needs no external dmenu binary.
     if let Some(invocation) = menu::parse_cli(&args) {
         return menu::run(invocation?);
+    }
+    // Same idea for the clock's month-calendar popup.
+    if let Some(invocation) = calendar::parse_cli(&args) {
+        return calendar::run(invocation?);
     }
     if !args.is_empty() {
         eprintln!("ignoring unknown dwm-rs arguments: {}", args.join(" "));

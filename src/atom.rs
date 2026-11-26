@@ -47,6 +47,9 @@ pub struct Atoms {
     pub window: Atom,
     pub atom: Atom,
     pub string: Atom,
+    /// Private property the clock ticker thread touches on the root window
+    /// once a minute to wake the event loop for a clock redraw.
+    pub clock_tick: Atom,
 }
 
 impl Atoms {
@@ -92,6 +95,7 @@ impl Atoms {
             window: AtomEnum::WINDOW.into(),
             atom: AtomEnum::ATOM.into(),
             string: AtomEnum::STRING.into(),
+            clock_tick: intern(conn, b"_DWM_RS_CLOCK_TICK")?,
         })
     }
 

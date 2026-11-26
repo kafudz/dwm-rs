@@ -27,6 +27,9 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
 - Fullscreen with EWMH state and geometry restore, floating toggle, kill client
 - Bar: clickable tag blocks with occupancy/urgency indicators, layout symbol,
   root-window status text, top/bottom toggle, systray area reservation
+- Clock in the centre of the bar (refreshed once a minute); a left click opens
+  a native month-calendar popup (`dwm-rs --calendar`; arrows/PageUp/PageDown
+  change month, Up/Down year, Home/`t` today, Escape or a click outside closes)
 - Systray/XEmbed: `_NET_SYSTEM_TRAY_S0` ownership, `MANAGER` announcement,
   XEmbed dock requests, icon reparenting/layout, pinning/spacing/icon-size
   options. The tray ends immediately before the volume status icon in the
@@ -133,6 +136,8 @@ Default modifier is Mod1 / Alt, matching upstream `config.h`.
       atom.rs      atom interning + typed X11 property access
       bar.rs       bar geometry and Xft-equivalent bar drawing
       client.rs    client state, size-hint application
+      calendar.rs  month-calendar popup child process
+      clock.rs     bar clock text and the once-a-minute tick
       config.rs    compile-time configuration (mirrors config.h)
       event.rs     event routing
       font.rs      pure-Rust font discovery, measurement and rasterisation

@@ -224,6 +224,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     buttons: &[
         ButtonBinding { click: Click::LayoutSymbol, mods: 0, button: 1, action: Action::NextLayout },
         ButtonBinding { click: Click::LayoutSymbol, mods: 0, button: 3, action: Action::SetLayout(2) },
+        ButtonBinding { click: Click::Clock, mods: 0, button: 1, action: Action::Calendar },
         ButtonBinding { click: Click::WinTitle, mods: 0, button: 2, action: Action::Zoom },
         ButtonBinding { click: Click::ClientWin, mods: MODKEY, button: 1, action: Action::MoveMouse },
         ButtonBinding { click: Click::ClientWin, mods: MODKEY, button: 2, action: Action::ToggleFloating },
@@ -265,6 +266,13 @@ mod tests {
             assert!(!argv.is_empty());
             assert!(!argv[0].starts_with(' ') && !argv[0].ends_with(' '));
         }
+    }
+
+    #[test]
+    fn clicking_the_clock_opens_the_calendar() {
+        assert!(DEFAULT_CONFIG.buttons.iter().any(|b| {
+            b.click == Click::Clock && b.button == 1 && b.mods == 0 && b.action == Action::Calendar
+        }));
     }
 
     #[test]
