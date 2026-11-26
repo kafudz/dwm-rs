@@ -263,6 +263,31 @@ fn nmcli(args: &[&str]) -> Option<String> {
         .and_then(|out| String::from_utf8(out.stdout).ok())
 }
 
+/// NetworkManager's software Wi-Fi radio state (`enabled` or `disabled`).
+fn parse_wifi_radio_state(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "enabled" | "yes" | "on" => Some(true),
+        "disabled" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn read_wifi_enabled() -> Option<bool> {
+    parse_wifi_radio_state(&nmcli(&["-t", "radio", "wifi"])?)
+}
+
+fn wifi_interface<'a>(devices: Option<&'a [Device]>) -> Option<&'a str> {
+    devices?
+        .iter()
+        .find(|device| device.kind == "wifi" && device.state.starts_with("connected"))
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|device| device.kind == "wifi" && device.state != "unavailable")
+        })
+        .map(|device| device.name.as_str())
+}
+
 /// Icon used when `nmcli` is not installed: look at the kernel's view.
 fn sysfs_summary() -> &'static str {
     let Ok(entries) = fs::read_dir("/sys/class/net") else {
@@ -499,6 +524,8 @@ pub fn status_text() -> String {
 enum Kind {
     /// Section title: symbol, name, and a value at the right edge.
     Header,
+    /// Wi-Fi radio heading; clicking it toggles the NetworkManager radio.
+    WifiHeader,
     /// Power/session section title.
     PowerHeader,
     /// Container row for the two-by-two power button grid.
@@ -508,8 +535,10 @@ enum Kind {
     /// Header of the brightness section.
     BrightnessHeader,
     Normal,
-    /// Connected Wi-Fi network: highlighted row.
+    /// Connected Wi-Fi network: highlighted, clickable row.
     Active,
+    /// Available Wi-Fi network: clickable row.
+    WifiAccessPoint,
     Dim,
     Action,
     VolumeSlider,
@@ -555,10 +584,20 @@ impl Power {
     }
 }
 
-/// Spawn the selected action. The popup closes immediately afterwards.
-fn run_power(action: Power) {
+/// Run a session action after the popup has released its X11 grabs.
+fn run_power(action: Power) -> Result<()> {
+    if action == Power::Lock {
+        return Command::new("i3lock")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| anyhow!("could not start i3lock: {err}"));
+    }
+
     let mut cmd = match action {
-        Power::Lock => Command::new("i3lock"),
+        Power::Lock => unreachable!("Lock is handled above"),
         Power::Logout => {
             let mut cmd = Command::new("loginctl");
             match std::env::var("XDG_SESSION_ID") {
@@ -566,7 +605,7 @@ fn run_power(action: Power) {
                 _ => {
                     let user = std::env::var("USER").unwrap_or_default();
                     if user.is_empty() {
-                        return;
+                        return Err(anyhow!("USER is not set; cannot determine which session to log out"));
                     }
                     cmd.args(["terminate-user", &user])
                 }
@@ -584,11 +623,121 @@ fn run_power(action: Power) {
             cmd
         }
     };
-    let _ = cmd
+    let status = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .status()
+        .map_err(|err| anyhow!("could not start {}: {err}", action.label()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(anyhow!("{} failed with status {status}", action.label()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PopupAction {
+    EditConnections,
+    ToggleWifi(bool),
+    ConnectWifi(String),
+    DisconnectWifi { device: Option<String>, ssid: String },
+    Power(Power),
+}
+
+fn wifi_action_for_row(
+    row: &Line,
+    access_points: &[AccessPoint],
+    devices: Option<&[Device]>,
+) -> Option<PopupAction> {
+    if !matches!(row.kind, Kind::WifiAccessPoint | Kind::Active) {
+        return None;
+    }
+    let ap = access_points.iter().find(|ap| ap.ssid == row.text)?;
+    if ap.in_use {
+        Some(PopupAction::DisconnectWifi {
+            device: wifi_interface(devices).map(str::to_owned),
+            ssid: ap.ssid.clone(),
+        })
+    } else {
+        Some(PopupAction::ConnectWifi(ap.ssid.clone()))
+    }
+}
+
+fn checked_command(program: &str, args: &[&str]) -> Result<()> {
+    let status = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|err| anyhow!("could not start {program}: {err}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(anyhow!("{program} exited with status {status}"))
+    }
+}
+
+fn run_wifi_toggle(enabled: bool) -> Result<()> {
+    checked_command("nmcli", &["radio", "wifi", if enabled { "on" } else { "off" }])
+}
+
+fn run_wifi_disconnect(device: Option<&str>, ssid: &str) -> Result<()> {
+    if let Some(device) = device {
+        checked_command("nmcli", &["device", "disconnect", device])
+    } else {
+        checked_command("nmcli", &["connection", "down", "id", ssid])
+    }
+}
+
+/// Start the Wi-Fi connection flow in a terminal so `nmcli --ask` can request
+/// a passphrase for secured networks without putting credentials in argv.
+fn run_wifi_connect(ssid: &str) -> Result<()> {
+    // First try a saved profile or an open network without opening a terminal.
+    // If NetworkManager needs a passphrase, retry with --ask in a terminal.
+    match Command::new("nmcli")
+        .args(["device", "wifi", "connect", ssid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(anyhow!("nmcli is not installed; Wi-Fi controls require NetworkManager"));
+        }
+        _ => {}
+    }
+
+    let command = ["nmcli", "--ask", "device", "wifi", "connect", ssid];
+    for terminal in ["st", "x-terminal-emulator", "xterm"] {
+        match Command::new(terminal)
+            .arg("-e")
+            .args(command)
+            .stdin(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(anyhow!("could not start {terminal}: {err}")),
+        }
+    }
+    Err(anyhow!("no supported terminal found; install st or xterm to enter Wi-Fi passwords"))
+}
+
+fn report_action_error(action: &str, error: anyhow::Error) {
+    let message = error.to_string();
+    if Command::new("notify-send")
+        .args(["-a", "dwm-rs", action, message.as_str()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_err()
+    {
+        eprintln!("dwm-rs: {action}: {message}");
+    }
 }
 
 /// Live values shown in the popup's top sections. `None` hides a section.
@@ -597,6 +746,8 @@ struct Panel {
     vol: Option<Volume>,
     bright: Option<u32>,
     battery: Option<Battery>,
+    /// `None` means NetworkManager could not report the radio state.
+    wifi_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -724,13 +875,22 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) ->
         }
     }
 
-    lines.push(line_detail(
-        Kind::Header,
-        ICON_WIFI,
-        "Wi-Fi",
-        format!("{} networks", aps.len()),
-    ));
-    if aps.is_empty() {
+    let (wifi_icon, wifi_detail) = match panel.wifi_enabled {
+        Some(true) => (
+            ICON_WIFI,
+            format!(
+                "On \u{b7} {} {} \u{b7} click to disable",
+                aps.len(),
+                if aps.len() == 1 { "network" } else { "networks" }
+            ),
+        ),
+        Some(false) => (ICON_OFFLINE, "Off \u{b7} click to enable".to_owned()),
+        None => (ICON_WIFI, format!("{} networks", aps.len())),
+    };
+    lines.push(line_detail(Kind::WifiHeader, wifi_icon, "Wi-Fi", wifi_detail));
+    if panel.wifi_enabled == Some(false) {
+        lines.push(line(Kind::Dim, "", "Wi-Fi is disabled"));
+    } else if aps.is_empty() {
         let message = if devices.is_some() {
             "No Wi-Fi networks found"
         } else {
@@ -740,18 +900,18 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) ->
     } else {
         for ap in aps {
             let open = ap.security.is_empty() || ap.security == "--";
-            let (kind, icon) = if ap.in_use {
-                (Kind::Active, ICON_CHECK)
+            let (kind, icon, action) = if ap.in_use {
+                (Kind::Active, ICON_CHECK, "Disconnect")
             } else if open {
-                (Kind::Normal, ICON_UNLOCK)
+                (Kind::WifiAccessPoint, ICON_UNLOCK, "Connect")
             } else {
-                (Kind::Normal, ICON_LOCK)
+                (Kind::WifiAccessPoint, ICON_LOCK, "Connect")
             };
             lines.push(line_detail(
                 kind,
                 icon,
                 ap.ssid.clone(),
-                format!("{}%", ap.signal),
+                format!("{action} \u{b7} {}%", ap.signal),
             ));
         }
     }
@@ -783,6 +943,7 @@ fn is_section_start(kind: Kind) -> bool {
     matches!(
         kind,
         Kind::Header
+            | Kind::WifiHeader
             | Kind::VolumeHeader
             | Kind::BrightnessHeader
             | Kind::PowerHeader
@@ -1071,6 +1232,7 @@ fn draw(
         let mid = top + row_h as i32 / 2;
         let fg = match l.kind {
             Kind::Header
+            | Kind::WifiHeader
             | Kind::PowerHeader
             | Kind::VolumeHeader
             | Kind::BrightnessHeader
@@ -1166,8 +1328,9 @@ fn draw(
             let rx = (PAD / 2) as i32;
             FontSet::fill_rect(&mut pixels, w, h, rx, top, row_w, rh, accent);
             round_corners(&mut pixels, w, h, rx, top, row_w, rh, bg);
-        } else if l.kind == Kind::Action {
-            // Soft rounded button behind the footer action.
+        } else if l.kind == Kind::Action || l.kind == Kind::WifiAccessPoint {
+            // Soft rounded backgrounds make the editor and Wi-Fi rows read as
+            // controls rather than decorative status text.
             let row_w = w - 2 * (PAD / 2);
             let rh = row_h.saturating_sub(6);
             let rx = (PAD / 2) as i32;
@@ -1229,7 +1392,7 @@ fn draw(
     Ok(())
 }
 
-/// Returns `true` when the "Edit connections" action was chosen.
+/// Return the selected control action; commands run after X11 grabs are released.
 #[allow(clippy::too_many_arguments)]
 fn popup_loop(
     conn: &RustConnection,
@@ -1239,9 +1402,11 @@ fn popup_loop(
     map: &KeyMap,
     m: &Metrics,
     lines: &[Line],
+    access_points: &[AccessPoint],
+    devices: Option<&[Device]>,
     panel: &mut Panel,
     root_depth: u8,
-) -> Result<bool> {
+) -> Result<Option<PopupAction>> {
     let (tx0, tx1) = track_bounds(m);
     let icon_edge = (PAD + ICON_COL) as i32;
     let mut dragging: Option<Target> = None;
@@ -1272,26 +1437,38 @@ fn popup_loop(
             Event::ButtonRelease(_) => dragging = None,
             Event::KeyPress(e) => {
                 if matches!(map.lookup(e.detail, 0), Some(XK_ESCAPE | ASCII_Q)) {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             Event::ButtonPress(e) => {
                 let (x, y) = (i32::from(e.event_x), i32::from(e.event_y));
                 if e.event != window || !m.contains(x, y) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let row_index = m.row_at(y).filter(|&row| row < lines.len());
                 let kind = row_index.and_then(|row| lines.get(row)).map(|l| l.kind);
                 match e.detail {
                     1 => match kind {
-                        Some(Kind::Action) => return Ok(true),
+                        Some(Kind::Action) => return Ok(Some(PopupAction::EditConnections)),
+                        Some(Kind::WifiHeader) => {
+                            if let Some(enabled) = panel.wifi_enabled {
+                                return Ok(Some(PopupAction::ToggleWifi(!enabled)));
+                            }
+                        }
+                        Some(Kind::WifiAccessPoint | Kind::Active) => {
+                            if let Some(action) = row_index
+                                .and_then(|row| lines.get(row))
+                                .and_then(|line| wifi_action_for_row(line, access_points, devices))
+                            {
+                                return Ok(Some(action));
+                            }
+                        }
                         Some(Kind::PowerButtons) => {
                             if let Some(action) = row_index.and_then(|row| {
                                 power_action_at(m, row, x, y, font.height)
                             }) {
                                 if !action.destructive() || pending_power == Some(action) {
-                                    run_power(action);
-                                    return Ok(false);
+                                    return Ok(Some(PopupAction::Power(action)));
                                 }
                                 pending_power = Some(action);
                             } else {
@@ -1357,22 +1534,28 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         "status",
     ]);
     let devices = devices_text.as_deref().map(parse_devices);
-    let aps = nmcli(&[
-        "-t",
-        "-f",
-        "IN-USE,SSID,SIGNAL,SECURITY",
-        "device",
-        "wifi",
-        "list",
-        "--rescan",
-        "no",
-    ])
-    .map(|text| parse_access_points(&text))
-    .unwrap_or_default();
+    let wifi_enabled = read_wifi_enabled();
+    let aps = if wifi_enabled == Some(false) {
+        Vec::new()
+    } else {
+        nmcli(&[
+            "-t",
+            "-f",
+            "IN-USE,SSID,SIGNAL,SECURITY",
+            "device",
+            "wifi",
+            "list",
+            "--rescan",
+            "no",
+        ])
+        .map(|text| parse_access_points(&text))
+        .unwrap_or_default()
+    };
     let mut panel = Panel {
         vol: read_volume(),
         bright: read_brightness(),
         battery: read_battery(),
+        wifi_enabled,
     };
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn
@@ -1478,6 +1661,8 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         &keymap(&conn)?,
         &m,
         &lines,
+        &aps,
+        devices.as_deref(),
         &mut panel,
         screen.root_depth,
     );
@@ -1492,15 +1677,38 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
     .ok();
     conn.flush().ok();
 
-    if result? {
-        if let Err(err) = Command::new(EDITOR)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            eprintln!("dwm-rs network: could not start {EDITOR}: {err}");
+    match result? {
+        Some(PopupAction::EditConnections) => {
+            if let Err(err) = Command::new(EDITOR)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                report_action_error("Edit connections", anyhow!("could not start {EDITOR}: {err}"));
+            }
         }
+        Some(PopupAction::ToggleWifi(enabled)) => {
+            if let Err(err) = run_wifi_toggle(enabled) {
+                report_action_error("Wi-Fi", err);
+            }
+        }
+        Some(PopupAction::ConnectWifi(ssid)) => {
+            if let Err(err) = run_wifi_connect(&ssid) {
+                report_action_error("Connect to Wi-Fi", err);
+            }
+        }
+        Some(PopupAction::DisconnectWifi { device, ssid }) => {
+            if let Err(err) = run_wifi_disconnect(device.as_deref(), &ssid) {
+                report_action_error("Disconnect Wi-Fi", err);
+            }
+        }
+        Some(PopupAction::Power(action)) => {
+            if let Err(err) = run_power(action) {
+                report_action_error(action.label(), err);
+            }
+        }
+        None => {}
     }
     Ok(())
 }
@@ -1516,6 +1724,98 @@ mod tests {
             state: state.into(),
             connection: conn.into(),
         }
+    }
+
+    #[test]
+    fn wifi_radio_state_parser_handles_nmcli_values() {
+        assert_eq!(parse_wifi_radio_state("enabled\n"), Some(true));
+        assert_eq!(parse_wifi_radio_state("disabled"), Some(false));
+        assert_eq!(parse_wifi_radio_state("yes"), Some(true));
+        assert_eq!(parse_wifi_radio_state("unknown"), None);
+    }
+
+    #[test]
+    fn wifi_interface_prefers_connected_device() {
+        let devices = [
+            dev("wlan0", "wifi", "disconnected", "--"),
+            dev("wlp2s0", "wifi", "connected", "Home"),
+        ];
+        assert_eq!(wifi_interface(Some(&devices)), Some("wlp2s0"));
+        assert_eq!(wifi_interface(Some(&devices[..1])), Some("wlan0"));
+        assert_eq!(wifi_interface(None), None);
+    }
+
+    #[test]
+    fn clicking_available_and_active_wifi_rows_routes_connect_and_disconnect() {
+        let devices = [dev("wlan0", "wifi", "connected", "Home")];
+        let aps = [
+            AccessPoint {
+                in_use: true,
+                ssid: "Home".into(),
+                signal: 80,
+                security: "WPA2".into(),
+            },
+            AccessPoint {
+                in_use: false,
+                ssid: "Cafe".into(),
+                signal: 60,
+                security: "WPA2".into(),
+            },
+        ];
+        let lines = build_lines(Some(&devices), &aps, Panel::default());
+        let active = lines.iter().find(|line| line.text == "Home").unwrap();
+        let available = lines.iter().find(|line| line.text == "Cafe").unwrap();
+        assert_eq!(
+            wifi_action_for_row(active, &aps, Some(&devices)),
+            Some(PopupAction::DisconnectWifi {
+                device: Some("wlan0".into()),
+                ssid: "Home".into(),
+            })
+        );
+        assert_eq!(
+            wifi_action_for_row(available, &aps, Some(&devices)),
+            Some(PopupAction::ConnectWifi("Cafe".into()))
+        );
+        assert_eq!(wifi_action_for_row(&lines[0], &aps, Some(&devices)), None);
+    }
+
+    #[test]
+    fn wifi_header_exposes_a_toggle_and_access_points_are_clickable_rows() {
+        let aps = [AccessPoint {
+            in_use: false,
+            ssid: "Cafe".into(),
+            signal: 65,
+            security: "WPA2".into(),
+        }];
+        let lines = build_lines(
+            Some(&[]),
+            &aps,
+            Panel {
+                wifi_enabled: Some(true),
+                ..Panel::default()
+            },
+        );
+        assert!(lines.iter().any(|line| {
+            line.kind == Kind::WifiHeader
+                && line.detail == "On \u{b7} 1 network \u{b7} click to disable"
+                && line.icon == ICON_WIFI
+        }));
+        assert!(lines.iter().any(|line| {
+            line.kind == Kind::WifiAccessPoint && line.text == "Cafe" && line.detail == "Connect \u{b7} 65%"
+        }));
+
+        let disabled = build_lines(
+            Some(&[]),
+            &[],
+            Panel {
+                wifi_enabled: Some(false),
+                ..Panel::default()
+            },
+        );
+        assert!(disabled.iter().any(|line| {
+            line.kind == Kind::WifiHeader && line.detail == "Off \u{b7} click to enable"
+        }));
+        assert!(disabled.iter().any(|line| line.text == "Wi-Fi is disabled"));
     }
 
     #[test]
@@ -1788,9 +2088,10 @@ mod tests {
         assert!(lines.iter().any(|l| l.text == "wlan0 \u{b7} Home"));
         assert!(lines
             .iter()
-            .any(|l| l.kind == Kind::Header && l.icon == ICON_WIFI && l.text == "Wi-Fi"));
+            .any(|l| l.kind == Kind::WifiHeader && l.icon == ICON_WIFI && l.text == "Wi-Fi"));
         assert!(lines.iter().any(|l| {
-            l.kind == Kind::Active && l.icon == ICON_CHECK && l.text == "Home" && l.detail == "70%"
+            l.kind == Kind::Active && l.icon == ICON_CHECK && l.text == "Home"
+                && l.detail == "Disconnect \u{b7} 70%"
         }));
         let open = [AccessPoint {
             in_use: false,
@@ -1801,7 +2102,8 @@ mod tests {
         let lines = build_lines(Some(&devices), &open, Panel::default());
         assert!(lines
             .iter()
-            .any(|l| l.icon == ICON_UNLOCK && l.text == "Cafe" && l.detail == "40%"));
+            .any(|l| l.kind == Kind::WifiAccessPoint && l.icon == ICON_UNLOCK
+                && l.text == "Cafe" && l.detail == "Connect \u{b7} 40%"));
         let locked = [AccessPoint {
             in_use: false,
             ssid: "Lab".into(),
@@ -1810,7 +2112,7 @@ mod tests {
         }];
         assert!(build_lines(Some(&devices), &locked, Panel::default())
             .iter()
-            .any(|l| l.icon == ICON_LOCK));
+            .any(|l| l.kind == Kind::WifiAccessPoint && l.icon == ICON_LOCK));
     }
 
     #[test]
@@ -1822,7 +2124,7 @@ mod tests {
             .unwrap();
         let wifi = lines
             .iter()
-            .position(|l| l.kind == Kind::Header && l.text == "Wi-Fi")
+            .position(|l| l.kind == Kind::WifiHeader && l.text == "Wi-Fi")
             .unwrap();
         let empty = lines
             .iter()
@@ -1865,7 +2167,7 @@ mod tests {
             .unwrap();
         let wifi = lines
             .iter()
-            .position(|l| l.kind == Kind::Header && l.text == "Wi-Fi")
+            .position(|l| l.kind == Kind::WifiHeader && l.text == "Wi-Fi")
             .unwrap();
         let options = lines
             .iter()

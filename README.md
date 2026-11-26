@@ -40,11 +40,16 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
   network glyph is polled every 5 s off the WM thread; clicking the network or
   power icon opens the same popup with devices,
   nearby Wi-Fi networks and an "Edit connections" action
-  (`nm-connection-editor`). The bottom of that popup contains Lock (`i3lock`),
-  Log out (`loginctl terminate-session`), Reboot (`systemctl reboot`) and Shut
-  down (`systemctl poweroff`); destructive actions require a second click to
-  confirm. Needs NetworkManager's `nmcli`; without it the label falls back to
-  `/sys/class/net`
+  (`nm-connection-editor`). Click the Wi-Fi heading to enable/disable the
+  NetworkManager radio; click an access point to connect, or click the active
+  access point to disconnect. Secured networks use `nmcli --ask` in `st`,
+  `x-terminal-emulator` or `xterm` so the passphrase is entered in a terminal,
+  not stored in the command line. The bottom of that popup contains Lock
+  (`i3lock`), Log out (`loginctl terminate-session`), Reboot (`systemctl reboot`)
+  and Shut down (`systemctl poweroff`); destructive actions require a second
+  click to confirm. Action failures are reported with `notify-send` when
+  available. Needs NetworkManager's `nmcli`; without it the label falls back
+  to `/sys/class/net`
 - Systray/XEmbed: `_NET_SYSTEM_TRAY_S0` ownership, `MANAGER` announcement,
   XEmbed dock requests, icon reparenting/layout, pinning/spacing/icon-size
   options. By default the tray sits immediately before the right-side network
