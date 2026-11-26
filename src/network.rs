@@ -25,7 +25,7 @@ use crate::calendar::{parse_args, CalendarInvocation};
 use crate::config::DEFAULT_CONFIG;
 use crate::font::FontSet;
 use crate::keys::KeyMap;
-use crate::menu::{grab_keyboard, keymap, mix};
+use crate::menu::{grab_keyboard, keymap, mix, round_corners};
 use crate::util::Rect;
 
 const NET_WM_CLASS: &[u8] = b"dwm-rs-network\0dwm-rs-network\0";
@@ -34,12 +34,15 @@ const NET_TITLE: &[u8] = b"dwm-rs network";
 const XK_ESCAPE: u32 = 0xff1b;
 const ASCII_Q: u32 = 0x0071;
 
-const PAD: u32 = 14;
-/// Width of the symbol column at the left of every popup row.
-const ICON_COL: u32 = 28;
+const PAD: u32 = 10;
+/// Width of the symbol column at the left of every popup row. It is wider than
+/// the glyphs on purpose: the slack is the gap between symbol and text.
+const ICON_COL: u32 = 34;
+/// Space kept between the left-hand text and the right-aligned detail.
+const DETAIL_GAP: u32 = 12;
 const EDGE_GAP: u32 = 4;
-const WIDTH: u32 = 480;
-const FONT_PX: f32 = 15.0;
+const WIDTH: u32 = 320;
+const FONT_PX: f32 = 13.0;
 const MAX_APS: usize = 8;
 const EDITOR: &str = "nm-connection-editor";
 
@@ -250,11 +253,13 @@ enum Kind {
     Action,
 }
 
-/// One popup row: a Nerd Font symbol in a fixed left column, then text.
+/// One popup row: a Nerd Font symbol in a fixed left column, then text, and an
+/// optional dimmed detail aligned to the right edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Line {
     icon: &'static str,
     text: String,
+    detail: String,
     kind: Kind,
 }
 
@@ -262,7 +267,20 @@ fn line(kind: Kind, icon: &'static str, text: impl Into<String>) -> Line {
     Line {
         icon,
         text: text.into(),
+        detail: String::new(),
         kind,
+    }
+}
+
+fn line_detail(
+    kind: Kind,
+    icon: &'static str,
+    text: impl Into<String>,
+    detail: impl Into<String>,
+) -> Line {
+    Line {
+        detail: detail.into(),
+        ..line(kind, icon, text)
     }
 }
 
@@ -294,34 +312,29 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint]) -> Vec<Line> {
                 lines.push(line(Kind::Dim, ICON_OFFLINE, "No network devices"));
             }
             for d in devices {
-                let connection = if d.connection == "--" {
-                    ""
+                let connected = d.state.starts_with("connected");
+                let named = !d.connection.is_empty() && d.connection != "--";
+                // Left: what you are connected to (or the device when idle).
+                // Right: the device name when connected, else the state.
+                let text = if connected && named {
+                    truncate(&d.connection, 20)
                 } else {
-                    d.connection.as_str()
+                    truncate(&d.name, 20)
                 };
-                let text = format!(
-                    "{:<10} {:<12} {}",
-                    truncate(&d.name, 10),
-                    truncate(short_state(&d.state), 12),
-                    truncate(connection, 22),
-                );
-                let kind = if d.state.starts_with("connected") {
-                    Kind::Active
+                let detail = if connected {
+                    truncate(&d.name, 10)
                 } else {
-                    Kind::Normal
+                    truncate(short_state(&d.state), 12)
                 };
-                lines.push(line(kind, device_icon(&d.kind), text.trim_end()));
+                let kind = if connected { Kind::Active } else { Kind::Normal };
+                lines.push(line_detail(kind, device_icon(&d.kind), text, detail));
             }
             if !aps.is_empty() {
                 lines.push(line(Kind::Heading, "", "WI-FI NETWORKS"));
                 for ap in aps {
                     let open = ap.security.is_empty() || ap.security == "--";
-                    let text = format!(
-                        "{:<24} {:>3}%  {}",
-                        truncate(&ap.ssid, 24),
-                        ap.signal,
-                        if open { "open" } else { ap.security.as_str() },
-                    );
+                    let text = truncate(&ap.ssid, 22);
+                    let detail = format!("{}%", ap.signal);
                     let (kind, icon) = if ap.in_use {
                         (Kind::Active, ICON_CHECK)
                     } else if open {
@@ -329,12 +342,12 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint]) -> Vec<Line> {
                     } else {
                         (Kind::Normal, ICON_LOCK)
                     };
-                    lines.push(line(kind, icon, text));
+                    lines.push(line_detail(kind, icon, text, detail));
                 }
             }
         }
     }
-    lines.push(line(Kind::Action, ICON_COG, "Edit connections..."));
+    lines.push(line(Kind::Action, ICON_COG, "Edit connections"));
     lines
 }
 
@@ -346,7 +359,7 @@ struct Metrics {
 
 impl Metrics {
     fn new(font: &FontSet, rows: usize) -> Self {
-        let row_h = font.height + 10;
+        let row_h = font.height + 8;
         Self {
             width: WIDTH,
             height: PAD * 2 + row_h * rows as u32,
@@ -419,6 +432,7 @@ fn draw(
     FontSet::fill_rect(&mut pixels, w, h, w as i32 - 1, 0, 1, h, border);
 
     let text_x = (PAD + ICON_COL) as i32;
+    let right_edge = (w - PAD) as i32;
     for (i, l) in lines.iter().enumerate() {
         let top = PAD as i32 + (i as u32 * m.row_h) as i32;
         let fg = match l.kind {
@@ -428,27 +442,66 @@ fn draw(
         };
         if l.kind == Kind::Active {
             let row_w = w - 2 * (PAD / 2);
+            let row_h = m.row_h - 2;
+            let rx = (PAD / 2) as i32;
+            FontSet::fill_rect(&mut pixels, w, h, rx, top, row_w, row_h, accent);
+            round_corners(&mut pixels, w, h, rx, top, row_w, row_h, bg);
+        }
+        if l.kind == Kind::Title {
+            // Hairline under the title row.
             FontSet::fill_rect(
                 &mut pixels,
                 w,
                 h,
-                (PAD / 2) as i32,
-                top,
-                row_w,
-                m.row_h - 2,
-                accent,
+                PAD as i32,
+                top + m.row_h as i32 - 2,
+                w - 2 * PAD,
+                1,
+                border,
             );
         }
         let y = top + (m.row_h.saturating_sub(font.height) / 2) as i32 - 1;
         if !l.icon.is_empty() {
             font.draw_text_at(&mut pixels, w, h, PAD as i32, y, ICON_COL, 0, l.icon, fg);
         }
-        let x = if l.icon.is_empty() {
-            PAD as i32
+        // Headings and icon-less rows line up with the other rows' text.
+        let x = text_x;
+        let detail_w = if l.detail.is_empty() {
+            0
         } else {
-            text_x
+            font.text_width(&l.detail) + DETAIL_GAP
         };
-        font.draw_text_at(&mut pixels, w, h, x, y, w - PAD - x as u32, 0, &l.text, fg);
+        let text_w = (right_edge - x).max(0) as u32;
+        font.draw_text_at(
+            &mut pixels,
+            w,
+            h,
+            x,
+            y,
+            text_w.saturating_sub(detail_w),
+            0,
+            &l.text,
+            fg,
+        );
+        if !l.detail.is_empty() {
+            let dx = right_edge - font.text_width(&l.detail) as i32;
+            let detail_fg = if l.kind == Kind::Active {
+                mix(accent, colors.sel_fg, 0.75)
+            } else {
+                dim
+            };
+            font.draw_text_at(
+                &mut pixels,
+                w,
+                h,
+                dx,
+                y,
+                font.text_width(&l.detail),
+                0,
+                &l.detail,
+                detail_fg,
+            );
+        }
     }
 
     let mut image = Image::allocate_native(w as u16, h as u16, root_depth, conn.setup())?;
@@ -762,10 +815,16 @@ mod tests {
         }];
         let lines = build_lines(Some(&devices), &aps);
         assert!(lines.iter().any(|l| {
-            l.kind == Kind::Active && l.icon == ICON_WIFI && l.text.starts_with("wlan0")
+            l.kind == Kind::Active
+                && l.icon == ICON_WIFI
+                && l.text == "Home"
+                && l.detail == "wlan0"
         }));
         assert!(lines.iter().any(|l| {
-            l.kind == Kind::Active && l.icon == ICON_CHECK && l.text.starts_with("Home")
+            l.kind == Kind::Active
+                && l.icon == ICON_CHECK
+                && l.text == "Home"
+                && l.detail == "70%"
         }));
         let open = [AccessPoint {
             in_use: false,
@@ -776,7 +835,7 @@ mod tests {
         let lines = build_lines(Some(&devices), &open);
         assert!(lines
             .iter()
-            .any(|l| l.icon == ICON_UNLOCK && l.text.contains("open")));
+            .any(|l| l.icon == ICON_UNLOCK && l.text == "Cafe" && l.detail == "40%"));
         let locked = [AccessPoint {
             in_use: false,
             ssid: "Lab".into(),
@@ -791,14 +850,14 @@ mod tests {
     #[test]
     fn click_rows_and_bounds() {
         let m = Metrics {
-            width: 480,
+            width: 320,
             height: 200,
             row_h: 24,
         };
         assert_eq!(m.row_at(PAD as i32 - 1), None);
         assert_eq!(m.row_at(PAD as i32), Some(0));
         assert_eq!(m.row_at(PAD as i32 + 24), Some(1));
-        assert!(m.contains(0, 0) && !m.contains(480, 10) && !m.contains(10, -1));
+        assert!(m.contains(0, 0) && !m.contains(320, 10) && !m.contains(10, -1));
     }
 
     #[test]
@@ -814,7 +873,7 @@ mod tests {
     #[test]
     fn popup_hangs_below_the_icon_and_stays_on_screen() {
         let m = Metrics {
-            width: 480,
+            width: 320,
             height: 200,
             row_h: 24,
         };
@@ -822,20 +881,20 @@ mod tests {
         // Right edge aligned with the icon's right edge, just under the bar.
         assert_eq!(
             popup_origin(area, false, Some(1900), &m, 1920, 1080),
-            (1420, 34)
+            (1580, 34)
         );
         // No anchor: left end of the bar.
         assert_eq!(popup_origin(area, false, None, &m, 1920, 1080), (4, 34));
         // Bottom bar: above it.
         assert_eq!(
             popup_origin(area, true, Some(1900), &m, 1920, 1080),
-            (1420, 30 + 1050 - 204)
+            (1580, 30 + 1050 - 204)
         );
         // An anchor near the left or beyond the right edge is clamped.
         assert_eq!(popup_origin(area, false, Some(100), &m, 1920, 1080).0, 0);
         assert_eq!(
             popup_origin(area, false, Some(5000), &m, 1920, 1080).0,
-            1440
+            1600
         );
         assert_eq!(
             popup_origin(Rect::new(0, 0, 300, 100), false, None, &m, 300, 100),

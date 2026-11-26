@@ -796,7 +796,7 @@ fn field_height(font: &FontSet) -> u32 {
     font.height + FIELD_PAD_Y * 2
 }
 
-fn round_corners(
+pub(crate) fn round_corners(
     pixels: &mut [u32],
     img_w: u32,
     img_h: u32,
