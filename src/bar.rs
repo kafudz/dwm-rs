@@ -41,7 +41,7 @@ pub const STATUS_GAP: u32 = 6;
 /// status glyph is rendered at exactly the same size.
 const STATUS_ICON_BOX: u32 = 16;
 /// Compact spacing between adjacent status/system icon cells.
-const STATUS_ICON_GAP: u32 = 14;
+const STATUS_ICON_GAP: u32 = 16;
 /// Small leading inset before the status/system icon cluster.
 const STATUS_ICON_LEFT_PAD: u32 = 2;
 
@@ -783,7 +783,7 @@ mod tests {
     #[test]
     fn status_icon_geometry_matches_compact_bar_spec() {
         assert_eq!(STATUS_ICON_BOX, 16);
-        assert_eq!(STATUS_ICON_GAP, 14);
+        assert_eq!(STATUS_ICON_GAP, 16);
         assert_eq!(STATUS_ICON_LEFT_PAD, 2);
     }
 
@@ -800,14 +800,14 @@ mod tests {
 
     #[test]
     fn power_button_is_the_last_cell() {
-        // Four icons in 16 px cells with 14 px gaps and a 2 px leading inset.
+        // Four icons in 16 px cells with 16 px gaps and a 2 px leading inset.
         // The final cell ends exactly at the cluster's right edge.
-        let content = status_icons_width_for("A B C D", 16, 14);
+        let content = status_icons_width_for("A B C D", 16, 16);
         let span = (100, content + 2);
-        let (x, w) = power_span_for(span, "A B C D", 16, 14, 2).expect("power span");
-        assert_eq!((x, w), (100 + 2 + 3 * 30, 16));
+        let (x, w) = power_span_for(span, "A B C D", 16, 16, 2).expect("power span");
+        assert_eq!((x, w), (100 + 2 + 3 * 32, 16));
         assert_eq!(x + w as i32, span.0 + span.1 as i32);
-        assert!(power_span_for((100, 0), "   ", 16, 14, 2).is_none());
+        assert!(power_span_for((100, 0), "   ", 16, 16, 2).is_none());
     }
 
     #[test]

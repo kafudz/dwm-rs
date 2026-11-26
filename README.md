@@ -37,7 +37,7 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
 - Compact status icons at the right of the 32 px bar, immediately after the
   systray and before the status text: network (Wi-Fi, wired, connecting or
   offline), volume, brightness, battery and a red power button. They are drawn
-  in uniform 16 px square cells with 14 px gaps. The leading inset is 2 px;
+  in uniform 16 px square cells with 16 px gaps. The leading inset is 2 px;
   the systray-to-system-icon gap is 10 px and status-text separation is 6 px.
   Systray icons use 14 px internal/edge spacing. The clock glyph is rendered
   separately at 16 px; the time text retains the configured workspace font.
