@@ -761,10 +761,31 @@ mod tests {
             security: "WPA2".into(),
         }];
         let lines = build_lines(Some(&devices), &aps);
+        assert!(lines.iter().any(|l| {
+            l.kind == Kind::Active && l.icon == ICON_WIFI && l.text.starts_with("wlan0")
+        }));
+        assert!(lines.iter().any(|l| {
+            l.kind == Kind::Active && l.icon == ICON_CHECK && l.text.starts_with("Home")
+        }));
+        let open = [AccessPoint {
+            in_use: false,
+            ssid: "Cafe".into(),
+            signal: 40,
+            security: "--".into(),
+        }];
+        let lines = build_lines(Some(&devices), &open);
         assert!(lines
             .iter()
-            .any(|l| l.kind == Kind::Active && l.text.starts_with("wlan0")));
-        assert!(lines.iter().any(|l| l.text.starts_with("* Home")));
+            .any(|l| l.icon == ICON_UNLOCK && l.text.contains("open")));
+        let locked = [AccessPoint {
+            in_use: false,
+            ssid: "Lab".into(),
+            signal: 40,
+            security: "WPA2".into(),
+        }];
+        assert!(build_lines(Some(&devices), &locked)
+            .iter()
+            .any(|l| l.icon == ICON_LOCK));
     }
 
     #[test]
