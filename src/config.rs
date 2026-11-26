@@ -77,7 +77,10 @@ pub struct Config {
     /// Place the tray immediately before the right-side network icon cluster.
     /// When false, pin the tray to the far right and shrink the bar window.
     pub systray_before_network: bool,
+    /// Internal spacing between tray icons and the tray window edges.
     pub systray_spacing: u32,
+    /// Gap between the systray and the right-side network/system icon cluster.
+    pub systray_network_gap: u32,
     pub systray_icon_size: u32,
     pub systray_pinning_fail_first: bool,
     pub keys: &'static [KeyBinding],
@@ -364,6 +367,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     systray_pinning: None,
     systray_before_network: true,
     systray_spacing: 4,
+    systray_network_gap: 8,
     systray_icon_size: 16,
     systray_pinning_fail_first: true,
     keys: &ALL_KEYS,

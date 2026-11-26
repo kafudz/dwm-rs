@@ -51,7 +51,7 @@ fn tray_x(
     if !config.systray_before_network {
         return right.max(mon.x);
     }
-    let gap = config.systray_spacing.min(i32::MAX as u32) as i32;
+    let gap = config.systray_network_gap.min(i32::MAX as u32) as i32;
     let total = total.min(i32::MAX as u32) as i32;
     let status_width = status_width.min(mon.w) as i32;
     let status_gap = if status_width > 0 {
@@ -697,16 +697,23 @@ mod tests {
     }
 
     #[test]
-    fn tray_sits_immediately_before_the_network_cluster() {
+    fn network_gap_is_independent_of_internal_tray_spacing() {
+        let config = &crate::config::DEFAULT_CONFIG;
+        assert_eq!(config.systray_network_gap, 8);
+        assert_eq!(config.systray_spacing, 4);
+    }
+
+    #[test]
+    fn tray_sits_before_the_network_cluster_with_configured_gap() {
         let config = &crate::config::DEFAULT_CONFIG;
         let mon = Rect::new(0, 0, 1920, 32);
         let x = tray_x(mon, 64, 40, Some(1200), config);
-        assert_eq!(x, 1200 - 64 - config.systray_spacing as i32);
+        assert_eq!(x, 1200 - 64 - config.systray_network_gap as i32);
         // With no network cluster, place the tray immediately before the
         // status area instead of leaving it floating beside the clock.
         assert_eq!(
             tray_x(mon, 64, 40, None, config),
-            1920 - 64 - 40 - config.status_gap as i32 - config.systray_spacing as i32
+            1920 - 64 - 40 - config.status_gap as i32 - config.systray_network_gap as i32
         );
         // If the requested position would leave the monitor, clamp to its edge.
         assert_eq!(tray_x(mon, 64, 40, Some(10), config), 0);

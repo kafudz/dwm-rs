@@ -400,7 +400,7 @@ fn handle_button(
                         let anchor = network
                             .map(|(nx, _)| nx)
                             .unwrap_or(barw - statusw - gap);
-                        anchor - tray_width - wm.config.systray_spacing as i32
+                        anchor - tray_width - wm.config.systray_network_gap as i32
                     } else {
                         barw - statusw - gap
                     };

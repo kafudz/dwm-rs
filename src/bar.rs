@@ -38,7 +38,7 @@ pub const STATUS_GAP: u32 = 6;
 
 /// Side length of one compact status icon cell, in pixels. Fixed so every
 /// status glyph is rendered at exactly the same size.
-const STATUS_ICON_BOX: u32 = 14;
+const STATUS_ICON_BOX: u32 = 16;
 /// Compact spacing between adjacent status/system icon cells.
 const STATUS_ICON_GAP: u32 = 6;
 /// Small leading inset before the status/system icon cluster.
@@ -574,7 +574,7 @@ impl Bar {
             let anchor = network_left.unwrap_or(status_x);
             let tray_left = anchor
                 .saturating_sub(tray.min(i32::MAX as u32) as i32)
-                .saturating_sub(config.systray_spacing.min(i32::MAX as u32) as i32);
+                .saturating_sub(config.systray_network_gap.min(i32::MAX as u32) as i32);
             right_limit = right_limit.min(tray_left.max(0));
         }
 
@@ -741,6 +741,13 @@ mod tests {
     }
 
     #[test]
+    fn status_icon_geometry_matches_compact_bar_spec() {
+        assert_eq!(STATUS_ICON_BOX, 16);
+        assert_eq!(STATUS_ICON_GAP, 6);
+        assert_eq!(STATUS_ICON_LEFT_PAD, 2);
+    }
+
+    #[test]
     fn status_icon_cells_are_uniform_and_compact() {
         assert_eq!(status_icons_width_for("", 20, 5), 0);
         assert_eq!(status_icons_width_for("   ", 20, 5), 0);
@@ -753,14 +760,14 @@ mod tests {
 
     #[test]
     fn power_button_is_the_last_cell() {
-        // Four icons in 14 px cells with 6 px gaps and a 2 px leading inset.
+        // Four icons in 16 px cells with 6 px gaps and a 2 px leading inset.
         // The final cell ends exactly at the cluster's right edge.
-        let content = status_icons_width_for("A B C D", 14, 6);
+        let content = status_icons_width_for("A B C D", 16, 6);
         let span = (100, content + 2);
-        let (x, w) = power_span_for(span, "A B C D", 14, 6, 2).expect("power span");
-        assert_eq!((x, w), (100 + 2 + 3 * 20, 14));
+        let (x, w) = power_span_for(span, "A B C D", 16, 6, 2).expect("power span");
+        assert_eq!((x, w), (100 + 2 + 3 * 22, 16));
         assert_eq!(x + w as i32, span.0 + span.1 as i32);
-        assert!(power_span_for((100, 0), "   ", 14, 6, 2).is_none());
+        assert!(power_span_for((100, 0), "   ", 16, 6, 2).is_none());
     }
 
     #[test]
