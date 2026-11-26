@@ -1,4 +1,16 @@
 //! System tray / XEmbed support, implemented with `x11rb` (no unsafe FFI).
+//!
+//! Stability rules enforced here:
+//! * A tray that failed to acquire the selection owns **no X resources** and
+//!   never issues requests (the old code kept a destroyed window id and
+//!   unmapped it on every refresh).
+//! * Docking is transactional: a failure rolls the icon back out instead of
+//!   leaving a half-docked entry that errors on every layout pass.
+//! * Icons that fight the tray by repeatedly unmapping themselves are
+//!   deactivated after a bounded number of retries, so a misbehaving app
+//!   cannot pin the WM at 100% CPU.
+
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use x11rb::connection::Connection;
@@ -21,6 +33,11 @@ pub const XEMBED_FOCUS_IN: u32 = 4;
 pub const XEMBED_VERSION: u32 = 0;
 pub const XEMBED_MAPPED: u32 = 1;
 
+/// Self-unmap retries before the tray stops re-mapping a fighting icon.
+const UNMAP_STRIKE_LIMIT: u8 = 3;
+/// Strikes older than this decay, so a legitimate hide much later still works.
+const UNMAP_STRIKE_WINDOW: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone)]
 pub struct Icon {
     pub window: Window,
@@ -29,6 +46,10 @@ pub struct Icon {
     /// XEmbed's mapped flag: an inactive icon is kept in the tray window but
     /// is unmapped and excluded from the reserved bar width.
     pub active: bool,
+    /// Consecutive self-unmaps inside `UNMAP_STRIKE_WINDOW`. Bounds the
+    /// map/unmap ping-pong some apps produce instead of updating `_XEMBED_INFO`.
+    unmap_strikes: u8,
+    last_unmap: Option<Instant>,
 }
 
 type AppliedLayout = (usize, Rect, u32, Vec<(Window, u32, u32, bool)>);
@@ -94,19 +115,30 @@ fn xembed_flags(atoms: &Atoms, conn: &RustConnection, window: Window) -> Option<
     }
 }
 
+/// Scale an icon to fit `max_size` height, preserving aspect ratio.
+/// Pure integer math in `u64`: no floating point, no overflow, deterministic.
 fn compute_icon_size(geom_w: u16, geom_h: u16, max_size: u32) -> (u32, u32) {
-    let h = max_size.max(1).min(u32::from(geom_h).max(1));
-    let ratio = if geom_h > 0 {
-        f64::from(geom_w) / f64::from(geom_h)
-    } else {
-        1.0
-    };
-    let w = ((f64::from(h) * ratio).round() as u32).clamp(1, u16::MAX as u32);
+    let gw = u64::from(geom_w).max(1);
+    let gh = u64::from(geom_h).max(1);
+    let h = max_size.max(1).min(gh as u32);
+    let w = ((u64::from(h) * gw + gh / 2) / gh).clamp(1, u64::from(u16::MAX)) as u32;
     (w, h)
 }
 
 impl Systray {
-    /// Acquire `_NET_SYSTEM_TRAY_S0`. Returns `None` if disabled or unavailable.
+    /// A tray that owns nothing and will never touch the X server.
+    fn failed() -> Self {
+        Self {
+            window: 0,
+            icons: Vec::new(),
+            failed: true,
+            dirty: false,
+            applied: None,
+        }
+    }
+
+    /// Acquire `_NET_SYSTEM_TRAY_S0`. Returns `None` if disabled, or a
+    /// `failed` tray (owning no X resources) if the selection is taken.
     pub fn start(
         conn: &RustConnection,
         atoms: &Atoms,
@@ -116,6 +148,17 @@ impl Systray {
         if !config.show_systray {
             return Ok(None);
         }
+
+        // Fail fast before creating anything when another tray owns the
+        // selection; avoids a create/map/destroy flicker on every startup.
+        let owner = conn
+            .get_selection_owner(atoms.net_system_tray_s0)?
+            .reply()?
+            .owner;
+        if owner != x11rb::NONE {
+            return Ok(Some(Self::failed()));
+        }
+
         let window = conn.generate_id()?;
         conn.create_window(
             x11rb::COPY_DEPTH_FROM_PARENT,
@@ -142,7 +185,7 @@ impl Systray {
             1,
             &0u32.to_ne_bytes(),
         )?;
-        conn.map_window(window)?;
+
         // x11rb's generated signature is (owner, selection, time). Reversing
         // owner and selection makes X reply BadWindow and silently disables
         // the tray.
@@ -153,14 +196,11 @@ impl Systray {
             .reply()?
             .owner;
         if owner != window {
+            // Lost the race. Destroy the window and keep NO handle to it:
+            // the old code stored the destroyed id and unmapped it forever.
             conn.destroy_window(window)?;
-            return Ok(Some(Self {
-                window,
-                icons: Vec::new(),
-                failed: true,
-                dirty: false,
-                applied: None,
-            }));
+            conn.flush()?;
+            return Ok(Some(Self::failed()));
         }
 
         // Announce the manager, as the freedesktop systray spec requires.
@@ -171,6 +211,9 @@ impl Systray {
         );
         conn.send_event(false, root, EventMask::STRUCTURE_NOTIFY, event)?;
         conn.flush()?;
+
+        // Deliberately not mapped here: `refresh` maps it at its real
+        // geometry, so no 1x1 artifact flashes at (0,0) during startup.
         Ok(Some(Self {
             window,
             icons: Vec::new(),
@@ -184,44 +227,15 @@ impl Systray {
         self.icons.iter().any(|i| i.window == window)
     }
 
-    pub fn handle_dock_request(
-        &mut self,
+    /// X requests needed to embed an already-validated icon.
+    fn dock_icon(
+        &self,
         conn: &RustConnection,
         atoms: &Atoms,
         window: Window,
-        root: Window,
         config: &Config,
+        active: bool,
     ) -> Result<()> {
-        if self.failed
-            || window == 0
-            || window == root
-            || window == self.window
-            || self.is_icon(window)
-        {
-            return Ok(());
-        }
-        // Only same-screen InputOutput windows can be safely reparented.
-        // x11rb's `GetWindowAttributesReply` omits `root`, so ask the server
-        // for the window's top-level ancestor instead.
-        let attrs = conn.get_window_attributes(window)?.reply()?;
-        let tree = conn.query_tree(window)?.reply()?;
-        if tree.root != root || attrs.class == WindowClass::INPUT_ONLY {
-            return Ok(());
-        }
-        let geom = conn.get_geometry(window)?.reply()?;
-        let (w, h) = compute_icon_size(geom.width, geom.height, config.systray_icon_size);
-        let active =
-            xembed_flags(atoms, conn, window).is_none_or(|flags| flags & XEMBED_MAPPED != 0);
-        self.icons.insert(
-            0,
-            Icon {
-                window,
-                width: w,
-                height: h,
-                active,
-            },
-        );
-
         conn.change_save_set(SetMode::INSERT, window)?;
         conn.change_window_attributes(
             window,
@@ -241,6 +255,74 @@ impl Systray {
         }
         conn.flush()?;
         set_icon_state(conn, atoms, window, active)?;
+        Ok(())
+    }
+
+    pub fn handle_dock_request(
+        &mut self,
+        conn: &RustConnection,
+        atoms: &Atoms,
+        window: Window,
+        root: Window,
+        config: &Config,
+    ) -> Result<()> {
+        if self.failed
+            || window == 0
+            || window == root
+            || window == self.window
+            || self.is_icon(window)
+        {
+            return Ok(());
+        }
+
+        // Only same-screen InputOutput windows can be safely reparented.
+        // x11rb's `GetWindowAttributesReply` omits `root`, so ask the server
+        // for the window's top-level ancestor instead. A window that died
+        // between the dock message and these queries is simply ignored.
+        let Some(attrs) = conn
+            .get_window_attributes(window)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return Ok(());
+        };
+        let Some(tree) = conn.query_tree(window).ok().and_then(|c| c.reply().ok()) else {
+            return Ok(());
+        };
+        if tree.root != root || attrs.class == WindowClass::INPUT_ONLY {
+            return Ok(());
+        }
+        let Some(geom) = conn.get_geometry(window).ok().and_then(|c| c.reply().ok()) else {
+            return Ok(());
+        };
+
+        let (w, h) = compute_icon_size(geom.width, geom.height, config.systray_icon_size);
+        let active =
+            xembed_flags(atoms, conn, window).is_none_or(|flags| flags & XEMBED_MAPPED != 0);
+
+        self.icons.insert(
+            0,
+            Icon {
+                window,
+                width: w,
+                height: h,
+                active,
+                unmap_strikes: 0,
+                last_unmap: None,
+            },
+        );
+
+        if let Err(err) = self.dock_icon(conn, atoms, window, config, active) {
+            // Roll back. A half-docked entry would be configured on every
+            // refresh, producing a protocol-error storm for a dead window.
+            self.icons.retain(|i| i.window != window);
+            conn.change_save_set(SetMode::DELETE, window).ok();
+            conn.reparent_window(window, root, 0, 0).ok();
+            conn.flush().ok();
+            tracing::warn!("failed to dock tray icon {window:#x}: {err}");
+            return Ok(());
+        }
+
         self.dirty = true;
         Ok(())
     }
@@ -268,6 +350,10 @@ impl Systray {
         };
         icon.active = active;
         if active {
+            // An explicit `_XEMBED_INFO` change is the app cooperating again:
+            // forgive previous self-unmap strikes.
+            icon.unmap_strikes = 0;
+            icon.last_unmap = None;
             conn.map_window(window)?;
         } else {
             conn.unmap_window(window)?;
@@ -280,7 +366,9 @@ impl Systray {
     }
 
     /// A docked icon re-mapped itself: respect `_XEMBED_INFO` if present and
-    /// re-send activation when active.
+    /// re-send activation when active. Strikes are *not* cleared here — our
+    /// own refresh also produces MapNotify, and clearing would defeat the
+    /// ping-pong guard in `on_icon_unmap`.
     pub fn on_icon_map(
         &mut self,
         conn: &RustConnection,
@@ -296,6 +384,10 @@ impl Systray {
         set_icon_state(conn, atoms, window, should_activate)?;
         if should_activate {
             send_xembed(conn, atoms, window, XEMBED_WINDOW_ACTIVATE, self.window)?;
+        } else {
+            // The app mapped itself while _XEMBED_INFO says "hidden".
+            // Honor the flag so it is not painted without reserved space.
+            conn.unmap_window(window)?;
         }
         self.dirty = true;
         conn.flush()?;
@@ -323,17 +415,38 @@ impl Systray {
         true
     }
 
-    /// Upstream's `unmapnotify()` kludge: icons sometimes unmap themselves
-    /// without being destroyed. Returns true (and schedules a re-layout, which
-    /// maps the icon again) when an icon that should be visible went away.
+    /// Upstream's `unmapnotify()` kludge, made CPU-safe: icons sometimes unmap
+    /// themselves without being destroyed, and the tray maps them again. An
+    /// app that keeps doing this is deactivated after `UNMAP_STRIKE_LIMIT`
+    /// retries inside `UNMAP_STRIKE_WINDOW` instead of spinning forever.
+    /// Returns true when a re-layout (which re-maps the icon) was scheduled.
     pub fn on_icon_unmap(&mut self, window: Window) -> bool {
-        match self.icons.iter().find(|i| i.window == window) {
-            Some(icon) if icon.active => {
-                self.dirty = true;
-                true
-            }
-            _ => false,
+        let Some(icon) = self.icons.iter_mut().find(|i| i.window == window) else {
+            return false;
+        };
+        if !icon.active {
+            return false;
         }
+        let now = Instant::now();
+        let decayed = icon
+            .last_unmap
+            .is_none_or(|t| now.duration_since(t) > UNMAP_STRIKE_WINDOW);
+        icon.last_unmap = Some(now);
+        icon.unmap_strikes = if decayed {
+            1
+        } else {
+            icon.unmap_strikes.saturating_add(1)
+        };
+        if icon.unmap_strikes > UNMAP_STRIKE_LIMIT {
+            tracing::warn!(
+                "tray icon {window:#x} keeps unmapping itself; deactivating it"
+            );
+            icon.active = false;
+            self.dirty = true;
+            return false;
+        }
+        self.dirty = true;
+        true
     }
 
     pub fn undock(&mut self, window: Window) {
@@ -346,13 +459,15 @@ impl Systray {
         if self.failed || !self.icons.iter().any(|i| i.active) {
             return 1;
         }
-        let mut w = 0;
+        let mut w = 0u32;
         for icon in &self.icons {
             if icon.active {
-                w += icon.width + config.systray_spacing;
+                w = w
+                    .saturating_add(icon.width)
+                    .saturating_add(config.systray_spacing);
             }
         }
-        w + config.systray_spacing
+        w.saturating_add(config.systray_spacing)
     }
 
     /// Pick the monitor index the tray belongs to (pinning or selected).
@@ -400,12 +515,19 @@ impl Systray {
         bar_height: u32,
         status_width: u32,
     ) -> Result<()> {
-        if self.failed || !config.show_systray {
+        if self.failed {
+            // Owns no X resources; issuing requests here would target a
+            // destroyed (or zero) window on every single refresh.
+            self.applied = None;
+            return Ok(());
+        }
+        if !config.show_systray {
             conn.unmap_window(self.window)?;
             conn.flush()?;
             self.applied = None;
             return Ok(());
         }
+
         let target_idx = self.target_monitor_index(monitors, focused, config);
         let Some((bar_window, showbar, mon)) = target_idx.and_then(|idx| {
             monitors.get(idx).map(|m| {
@@ -427,6 +549,7 @@ impl Systray {
             self.applied = None;
             return Ok(());
         }
+
         let is_selected = target_idx == Some(focused);
         let signature = (
             target_idx.unwrap_or(usize::MAX),
@@ -450,6 +573,7 @@ impl Systray {
             x -= status_width.min(mon.w) as i32;
             x = x.max(mon.x);
         }
+
         conn.configure_window(
             self.window,
             &ConfigureWindowAux::new()
@@ -466,23 +590,29 @@ impl Systray {
         for icon in self.icons.iter().filter(|i| i.active) {
             let h = icon.height.min(mon.h).max(1);
             let w = icon.width.min(mon.w).max(1);
-            conn.configure_window(
+            // One dead icon (DestroyNotify still in flight) must not abort
+            // the whole layout pass and force a retry on every event.
+            if let Err(err) = conn.configure_window(
                 icon.window,
                 &ConfigureWindowAux::new()
                     .x(cursor - x)
                     .y((mon.h as i32 - h as i32) / 2)
                     .width(w)
                     .height(h),
-            )?;
+            ) {
+                tracing::warn!("tray icon {:#x} configure failed: {err}", icon.window);
+                continue;
+            }
             conn.change_window_attributes(
                 icon.window,
                 &ChangeWindowAttributesAux::new().background_pixel(config.colors.norm_bg),
-            )?;
-            conn.map_window(icon.window)?;
+            )
+            .ok();
+            conn.map_window(icon.window).ok();
             cursor += w as i32 + config.systray_spacing as i32;
         }
         for icon in self.icons.iter().filter(|i| !i.active) {
-            conn.unmap_window(icon.window)?;
+            conn.unmap_window(icon.window).ok();
         }
         conn.flush()?;
         self.dirty = false;
@@ -492,8 +622,15 @@ impl Systray {
 
     /// Send a XEmbed message to every embedded icon.
     pub fn broadcast(&self, conn: &RustConnection, atoms: &Atoms, message: u32) -> Result<()> {
+        if self.failed {
+            return Ok(());
+        }
         for icon in &self.icons {
-            let event = client_message_bytes(icon.window, atoms.xembed, [0, message, 0, 0, 0]);
+            let event = client_message_bytes(
+                icon.window,
+                atoms.xembed,
+                [x11rb::CURRENT_TIME, message, 0, 0, 0],
+            );
             conn.send_event(false, icon.window, EventMask::NO_EVENT, event)?;
         }
         Ok(())
@@ -503,6 +640,27 @@ impl Systray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn icon(window: Window, active: bool) -> Icon {
+        Icon {
+            window,
+            width: 16,
+            height: 16,
+            active,
+            unmap_strikes: 0,
+            last_unmap: None,
+        }
+    }
+
+    fn tray(icons: Vec<Icon>) -> Systray {
+        Systray {
+            window: 1,
+            icons,
+            failed: false,
+            dirty: false,
+            applied: None,
+        }
+    }
 
     #[test]
     fn client_message_layout() {
@@ -518,26 +676,40 @@ mod tests {
     #[test]
     fn tray_width_includes_trailing_spacing_and_skips_inactive_icons() {
         let config = &crate::config::DEFAULT_CONFIG;
-        let tray = Systray {
-            window: 1,
-            icons: vec![
-                Icon {
-                    window: 2,
-                    width: 16,
-                    height: 16,
-                    active: true,
-                },
-                Icon {
-                    window: 3,
-                    width: 16,
-                    height: 16,
-                    active: false,
-                },
-            ],
-            failed: false,
-            dirty: false,
-            applied: None,
-        };
+        let tray = tray(vec![icon(2, true), icon(3, false)]);
         assert_eq!(tray.width(config), 2 * config.systray_spacing + 16);
+    }
+
+    #[test]
+    fn failed_tray_reserves_minimum_width() {
+        let mut t = tray(vec![]);
+        t.failed = true;
+        assert_eq!(t.width(&crate::config::DEFAULT_CONFIG), 1);
+    }
+
+    #[test]
+    fn icon_size_is_exact_integer_scaling() {
+        assert_eq!(compute_icon_size(16, 16, 16), (16, 16));
+        assert_eq!(compute_icon_size(32, 16, 16), (32, 16));
+        assert_eq!(compute_icon_size(16, 32, 16), (8, 16));
+        assert_eq!(compute_icon_size(0, 0, 16), (1, 1));
+        assert_eq!(compute_icon_size(65535, 1, 16), (65535, 1));
+    }
+
+    #[test]
+    fn self_unmap_ping_pong_is_bounded() {
+        let mut t = tray(vec![icon(2, true)]);
+        for _ in 0..UNMAP_STRIKE_LIMIT {
+            assert!(t.on_icon_unmap(2), "within the limit the tray re-maps");
+        }
+        assert!(!t.on_icon_unmap(2), "past the limit it stops fighting");
+        assert!(!t.icons[0].active);
+    }
+
+    #[test]
+    fn inactive_icon_unmap_is_ignored() {
+        let mut t = tray(vec![icon(2, false)]);
+        assert!(!t.on_icon_unmap(2));
+        assert!(!t.dirty);
     }
 }

@@ -40,6 +40,7 @@ pub fn apply<C: Connection>(rules: &[Rule], atoms: &Atoms, conn: &C, window: Win
     } else {
         title
     };
+
     // Upstream falls back to the literal string "broken" for missing hints.
     let instance = if instance.is_empty() {
         "broken"

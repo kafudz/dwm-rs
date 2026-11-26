@@ -268,6 +268,13 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
             handle_property(wm, e.window, e.atom, e.state);
         }
         Event::Expose(e) => {
+            // Expose arrives in bursts: the server sends one event per damaged
+            // rectangle and marks every one but the last with `count > 0`.
+            // Redrawing on each would repaint the bar N times for a single
+            // damaged region, so wait for the final event of the series.
+            if e.count > 0 {
+                return;
+            }
             if let Some(idx) = wm.monitors.iter().position(|m| m.bar_window == e.window) {
                 wm.draw_bar(idx);
             }
@@ -306,23 +313,23 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                 wm.on_status_window_change(e.window);
             }
         }
-        Event::MappingNotify(_) => {
+        Event::MappingNotify() => {
             if let Err(err) = wm.reload_keymap() {
                 tracing::warn!("failed to reload keymap: {err}");
             }
         }
         // x11rb exposes CRTC changes as fields of `ScreenChangeNotify`; there
         // is no separate `RandrCrtcChangeNotify` event variant.
-        Event::RandrScreenChangeNotify(_) => {
+        Event::RandrScreenChangeNotify() => {
             if let Err(err) = wm.update_geometry() {
                 tracing::warn!("failed to update monitor geometry: {err}");
             }
             wm.draw_all_bars();
         }
-        Event::MotionNotify(_)
-        | Event::ButtonRelease(_)
-        | Event::FocusIn(_)
-        | Event::FocusOut(_) => {}
+        Event::MotionNotify()
+        | Event::ButtonRelease()
+        | Event::FocusIn()
+        | Event::FocusOut() => {}
         _ => {}
     }
 }
@@ -337,7 +344,6 @@ fn handle_button(
 ) {
     let mods = state & CLEANMASK;
     let bar_idx = wm.monitors.iter().position(|m| m.bar_window == window);
-
     if let Some(idx) = bar_idx {
         wm.focused_monitor = idx;
         let lrpad = wm.bar.workspace_lrpad();
@@ -398,7 +404,6 @@ fn handle_button(
         }
         return;
     }
-
     if let Some(key) = wm.client_key(window) {
         // Upstream `buttonpress()`: focus the clicked client, run any
         // modifier+button action while the passive grab is still active, and
@@ -427,7 +432,6 @@ fn handle_property(wm: &mut Wm, window: Window, atom: Atom, state: Property) {
         }
         return;
     }
-
     if wm
         .systray
         .as_ref()
@@ -437,12 +441,10 @@ fn handle_property(wm: &mut Wm, window: Window, atom: Atom, state: Property) {
         let _ = wm.refresh_systray();
         return;
     }
-
     // Upstream ignores property deletions for managed clients.
     if state == Property::DELETE {
         return;
     }
-
     let Some(key) = wm.client_key(window) else {
         return;
     };

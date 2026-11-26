@@ -15,6 +15,8 @@ fontdue = "0.9"
 slab = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# `resource_manager` is not referenced anywhere in this crate; it can be
+# dropped to trim compile time once you confirm no downstream relies on it.
 x11rb = { version = "0.13", features = ["image", "randr", "resource_manager"] }
 
 [features]
@@ -42,7 +44,9 @@ rules = []
 # dwmstatus panel geometry, popups and root status text.
 dwmstatus = []
 dwmstatus-panel = ["dwmstatus"]
-# Throttled interactive move/resize.
+# Throttled interactive move/resize. NOTE: no code currently checks this
+# feature (`refresh_rate` is set in config but unused by the drag loops);
+# keep it for ABI/CI parity or remove it deliberately.
 refresh-rate = []
 refresh_rate = ["refresh-rate"]
 

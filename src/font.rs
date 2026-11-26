@@ -75,7 +75,6 @@ impl FontSet {
         };
         let mut db = Database::new();
         db.load_system_fonts();
-
         let mut candidates = vec![family.clone()];
         if !family.is_empty() && !family.contains("Mono") {
             candidates.push(format!("{family} Mono"));
@@ -87,7 +86,6 @@ impl FontSet {
             "sans-serif".to_string(),
             "DejaVu Sans".to_string(),
         ]);
-
         let mut ids = Vec::new();
         for candidate in &candidates {
             let query = Query {
@@ -112,7 +110,6 @@ impl FontSet {
         if ids.is_empty() {
             return Err(anyhow!("no usable font found for {pattern:?}"));
         }
-
         let fonts: Vec<Font> = ids
             .into_iter()
             .filter_map(|id| {
@@ -133,10 +130,9 @@ impl FontSet {
         if fonts.is_empty() {
             return Err(anyhow!("failed to rasterise font {pattern:?}"));
         }
-
         // Derive the same three numbers Xft exposes: ascent, descent and the
         // line height used by `drw->fonts->h` in upstream's bar code.
-        let sample = "Hxg123";
+        let sample = "Hxg123";
         let mut ascent = 0i64;
         let mut descent = 0i64;
         for c in sample.chars() {
@@ -186,17 +182,34 @@ impl FontSet {
         found
     }
 
+    /// Advance width without rasterising the bitmap.
+    ///
+    /// `text_width()` runs on every bar redraw for the status text and every
+    /// window title. Rasterising each glyph just to read its advance (as the
+    /// old `glyph()` path did) burned CPU on measurement. `font.metrics()`
+    /// computes metrics only, so measurement stays off the rasteriser; drawing
+    /// still rasterises via `glyph()` and caches the result.
+    fn advance_for(&self, c: char) -> Option<f32> {
+        // Fast path: an already-rasterised glyph carries its metrics.
+        if let Some(entry) = self.cache.borrow().get(&c) {
+            // `Some(None)` is a cached miss: fall through to the fallback.
+            return entry.as_ref().map(|g| g.metrics.advance_width);
+        }
+        // Cheap path: metrics only, no bitmap.
+        self.fonts.iter().find_map(|font| {
+            if font.lookup_glyph_index(c) == 0 {
+                None
+            } else {
+                Some(font.metrics(c, self.px).advance_width)
+            }
+        })
+    }
+
     /// Rounded advance width of a single codepoint.
     pub fn advance(&self, c: char) -> u32 {
-        match self.glyph(c) {
-            Some(g) => {
-                if g.metrics.advance_width.is_finite() {
-                    g.metrics.advance_width.round().max(0.0) as u32
-                } else {
-                    0
-                }
-            }
-            None => (self.px * 0.6).round().max(1.0) as u32,
+        match self.advance_for(c) {
+            Some(w) if w.is_finite() => w.round().max(0.0) as u32,
+            _ => (self.px * 0.6).round().max(1.0) as u32,
         }
     }
 
@@ -224,7 +237,6 @@ impl FontSet {
         let x1 = x0 + w as i64;
         let y1 = y0 + h as i64;
         let pixel = color & 0x00ff_ffff;
-
         let xs = x0.max(0);
         let xe = x1.min(iw);
         if xe <= xs {
@@ -261,7 +273,6 @@ impl FontSet {
         let mut cx = x64 + lpad as i64;
         let baseline = y as i64 + self.ascent as i64;
         let fg = fg & 0x00ff_ffff;
-
         for c in text.chars() {
             let advance = self.advance(c) as i64;
             if cx + advance > right {
@@ -300,7 +311,6 @@ impl FontSet {
         let mut cx = x64 + lpad as i64;
         let baseline = y as i64 + ((img_h as i64 - self.height as i64) / 2) + self.ascent as i64;
         let fg = fg & 0x00ff_ffff;
-
         for c in text.chars() {
             let advance = self.advance(c) as i64;
             if cx + advance > right {
@@ -339,7 +349,6 @@ impl FontSet {
         let top = baseline - m.ymin as i64 - m.height as i64;
         let iw = img_w as i64;
         let ih = img_h as i64;
-
         for row in 0..m.height {
             let py = top + row as i64;
             if py < 0 || py >= ih {
@@ -396,7 +405,7 @@ mod tests {
         if let Ok(font) = FontSet::load("JetBrainsMono Nerd Font:size=12") {
             assert!(font.height > 0);
             let plain = font.text_width("T");
-            let glyph = font.text_width("");
+            let glyph = font.text_width("");
             assert!(plain > 0 && glyph > 0);
             assert!(font.text_width("TT") > plain);
         }
@@ -416,6 +425,16 @@ mod tests {
             let a = font.glyph('A').expect("A should have a glyph");
             let b = font.glyph('A').expect("A should stay cached");
             assert!(std::rc::Rc::ptr_eq(&a, &b));
+        }
+    }
+
+    #[test]
+    fn advance_does_not_require_rasterisation() {
+        if let Ok(font) = FontSet::load("JetBrainsMono Nerd Font:size=12") {
+            // Measure a glyph that has never been drawn: should still report
+            // a sensible advance, sourced from metrics rather than a bitmap.
+            let w = font.advance('Q');
+            assert!(w > 0);
         }
     }
 }

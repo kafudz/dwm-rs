@@ -4,10 +4,19 @@
 //! Fontconfig pattern with `fontdb`, rasterises glyphs with `fontdue`, and
 //! uploads the finished bar as a 24-bit `PutImage`. No C code or unsafe FFI is
 //! involved.
+//!
+//! CPU-stability notes:
+//! * The pixel scratch buffer and the X upload image are reused across
+//!   redraws, so a bar redraw allocates nothing while the size is unchanged.
+//! * `write_pixels` writes whole scanlines in the server's native byte order
+//!   with the order decision hoisted out of the per-pixel loop.
+//! * There is deliberately **no** "skip redraw if unchanged" cache here: the
+//!   bar is repainted from `Expose` events, and skipping those would leave a
+//!   damaged region blank forever.
 
 use std::cell::RefCell;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use x11rb::connection::Connection;
 use x11rb::image::{BitsPerPixel, Image, ImageOrder};
 use x11rb::protocol::xproto::{
@@ -24,7 +33,6 @@ use crate::monitor::Monitor;
 /// `WM_CLASS` advertised by every bar window. `dwmstatus` discovers the bar
 /// through this hint so its panels can inherit the bar height and geometry.
 pub const BAR_WM_CLASS: &[u8] = b"dwm\0dwm\0";
-
 /// Upstream `STATUSGAP` from `dwm.c`.
 pub const STATUS_GAP: u32 = 12;
 
@@ -41,8 +49,8 @@ pub struct Bar {
     /// Advance width of `M`, kept for callers that need a single-cell width.
     pub char_width: u32,
     depth: u8,
-    /// Scratch frame reused across redraws so drawing a bar does not allocate a
-    /// fresh multi-kilobyte buffer every time.
+    /// Scratch frame reused across redraws so drawing a bar does not allocate
+    /// a fresh multi-kilobyte buffer every time.
     pixel_buf: RefCell<Vec<u32>>,
     /// Upload buffer, reused while the bar keeps the same dimensions.
     image: RefCell<Option<Image<'static>>>,
@@ -51,6 +59,7 @@ pub struct Bar {
 impl Bar {
     pub fn create(conn: &RustConnection, screen_num: usize, config: &Config) -> Result<Self> {
         let font = FontSet::load(config.font)?;
+
         // Workspace numbers can use a different face and/or size. An empty
         // pattern inherits the main face, which is the upstream behaviour.
         let workspace_pattern = if config.workspace_font.is_empty() {
@@ -72,6 +81,7 @@ impl Bar {
         } else {
             Some(FontSet::load(config.layout_font)?)
         };
+
         // Upstream uses the configured height verbatim; zero requests the
         // font-derived height (`lrpad + 2`).
         let height = if config.bar_height > 0 {
@@ -80,13 +90,21 @@ impl Bar {
             font.height + 2
         };
         let char_width = font.text_width("M").max(1);
+
+        // No indexing panic on a bad screen number.
+        let screen = conn
+            .setup()
+            .roots
+            .get(screen_num)
+            .ok_or_else(|| anyhow!("X screen {screen_num} missing from connection setup"))?;
+
         let gc = conn.generate_id()?;
-        let root = conn.setup().roots[screen_num].root;
         // One GC for every bar window. It is created against the root so that
         // adding a second monitor does not re-create the same GC id (which the
         // server rejects with BadIDChoice). Bar windows copy the root's depth.
-        conn.create_gc(gc, root, &CreateGCAux::new())?;
-        let depth = conn.setup().roots[screen_num].root_depth;
+        conn.create_gc(gc, screen.root, &CreateGCAux::new())?;
+        let depth = screen.root_depth;
+
         Ok(Self {
             gc,
             font,
@@ -189,11 +207,16 @@ impl Bar {
 
     /// Draw a complete bar frame. `focused_tags` is the selected client's tag
     /// mask, used for the filled occupancy squares.
+    ///
+    /// `_atoms` is retained for API stability with the WM call sites; the bar
+    /// itself issues no property requests while drawing (the old per-draw
+    /// `_NET_WM_NAME` delete was a redundant round-trip: the bar never sets
+    /// that property and nothing in this stack reads it).
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         conn: &RustConnection,
-        atoms: &Atoms,
+        _atoms: &Atoms,
         monitor: &Monitor,
         config: &Config,
         occupied: u32,
@@ -222,7 +245,10 @@ impl Bar {
         if width == 0 || height == 0 {
             return Ok(());
         }
+
         let mut pixels = self.pixel_buf.borrow_mut();
+        // `resize` alone only fills *new* elements. Without clearing first,
+        // text and boxes from the previous frame stay on screen.
         pixels.clear();
         pixels.resize(width as usize * height as usize, c.norm_bg & 0x00ff_ffff);
 
@@ -232,6 +258,7 @@ impl Bar {
         let wlrpad = wfont.height;
         let lfont = self.layout_font();
         let llrpad = lfont.height;
+
         let text_box = |pixels: &mut Vec<u32>,
                         x: i32,
                         w: u32,
@@ -334,7 +361,6 @@ impl Bar {
                 c.norm_bg,
             );
         }
-
         if is_selected && status_reserved > 0 && !monitor.status_text.is_empty() {
             let lpad = (lrpad / 2).saturating_sub(2);
             self.font.draw_text(
@@ -365,7 +391,6 @@ impl Bar {
         let image = image.as_mut().expect("image buffer was just allocated");
         write_pixels(image, pixels.as_slice());
         let _ = image.put(conn, monitor.bar_window, self.gc, 0, 0)?;
-        atoms.delete(conn, monitor.bar_window, atoms.net_wm_name)?;
         Ok(())
     }
 }
@@ -373,9 +398,11 @@ impl Bar {
 /// Copy a 24-bit frame into an X11 `Image` in the server's native layout.
 ///
 /// `Image::put_pixel` recomputes the stride and re-checks the `Cow` on every
-/// call; doing that once per row instead of once per pixel is measurably
-/// cheaper for a full-width bar. The common 32/24-bpp layouts are written in
-/// bulk; anything else falls back to the correctness-first path.
+/// call; writing whole rows in bulk is measurably cheaper for a full-width
+/// bar. The common 32/24-bpp layouts are written per row with the byte order
+/// decided once per row (not per pixel); anything else falls back to the
+/// correctness-first path. Rows are bounds-checked individually so a
+/// malformed image skips instead of panicking the WM.
 pub(crate) fn write_pixels(image: &mut Image<'_>, pixels: &[u32]) {
     let width = image.width() as usize;
     let height = image.height() as usize;
@@ -383,20 +410,24 @@ pub(crate) fn write_pixels(image: &mut Image<'_>, pixels: &[u32]) {
         return;
     }
     let row_bytes = image.data().len() / height;
-    let order = image.byte_order();
+    let lsb = matches!(image.byte_order(), ImageOrder::LsbFirst);
     match image.bits_per_pixel() {
         BitsPerPixel::B32 => {
             let data = image.data_mut();
             for y in 0..height {
                 let src = &pixels[y * width..(y + 1) * width];
                 let start = y * row_bytes;
-                let row = &mut data[start..start + width * 4];
-                for (dst, &pixel) in row.chunks_exact_mut(4).zip(src) {
-                    let bytes = match order {
-                        ImageOrder::LsbFirst => pixel.to_le_bytes(),
-                        ImageOrder::MsbFirst => pixel.to_be_bytes(),
-                    };
-                    dst.copy_from_slice(&bytes);
+                let Some(row) = data.get_mut(start..start + width * 4) else {
+                    continue;
+                };
+                if lsb {
+                    for (dst, &pixel) in row.chunks_exact_mut(4).zip(src) {
+                        dst.copy_from_slice(&pixel.to_le_bytes());
+                    }
+                } else {
+                    for (dst, &pixel) in row.chunks_exact_mut(4).zip(src) {
+                        dst.copy_from_slice(&pixel.to_be_bytes());
+                    }
                 }
             }
         }
@@ -405,17 +436,25 @@ pub(crate) fn write_pixels(image: &mut Image<'_>, pixels: &[u32]) {
             for y in 0..height {
                 let src = &pixels[y * width..(y + 1) * width];
                 let start = y * row_bytes;
-                let row = &mut data[start..start + width * 3];
-                for (dst, &pixel) in row.chunks_exact_mut(3).zip(src) {
-                    let bytes = match order {
-                        ImageOrder::LsbFirst => {
-                            [pixel as u8, (pixel >> 8) as u8, (pixel >> 16) as u8]
-                        }
-                        ImageOrder::MsbFirst => {
-                            [(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8]
-                        }
-                    };
-                    dst.copy_from_slice(&bytes);
+                let Some(row) = data.get_mut(start..start + width * 3) else {
+                    continue;
+                };
+                if lsb {
+                    for (dst, &pixel) in row.chunks_exact_mut(3).zip(src) {
+                        dst.copy_from_slice(&[
+                            pixel as u8,
+                            (pixel >> 8) as u8,
+                            (pixel >> 16) as u8,
+                        ]);
+                    }
+                } else {
+                    for (dst, &pixel) in row.chunks_exact_mut(3).zip(src) {
+                        dst.copy_from_slice(&[
+                            (pixel >> 16) as u8,
+                            (pixel >> 8) as u8,
+                            pixel as u8,
+                        ]);
+                    }
                 }
             }
         }
@@ -457,7 +496,8 @@ mod tests {
         let font = FontSet::load(config.font).expect("configured font must be loadable");
         assert!(font.height > 0);
         assert!(font.text_width("T") > 0);
-        assert!(font.text_width("  T") > font.text_width("T"));
+        // Deterministic regardless of which fallback face was resolved.
+        assert!(font.text_width("TT") > font.text_width("T"));
     }
 
     #[test]
@@ -479,7 +519,6 @@ mod tests {
     #[test]
     fn writes_pixels_in_native_byte_order() {
         use x11rb::image::ScanlinePad;
-
         let mut image = Image::allocate(
             2,
             1,
@@ -493,5 +532,36 @@ mod tests {
             image.data(),
             &[0x33, 0x22, 0x11, 0x00, 0xcc, 0xbb, 0xaa, 0x00]
         );
+    }
+
+    #[test]
+    fn writes_pixels_msb_first() {
+        use x11rb::image::ScanlinePad;
+        let mut image = Image::allocate(
+            1,
+            1,
+            ScanlinePad::Pad32,
+            24,
+            BitsPerPixel::B32,
+            ImageOrder::MsbFirst,
+        );
+        write_pixels(&mut image, &[0x0011_2233]);
+        assert_eq!(image.data(), &[0x00, 0x11, 0x22, 0x33]);
+    }
+
+    #[test]
+    fn undersized_pixel_buffer_is_ignored_without_panic() {
+        use x11rb::image::ScanlinePad;
+        let mut image = Image::allocate(
+            2,
+            1,
+            ScanlinePad::Pad32,
+            24,
+            BitsPerPixel::B32,
+            ImageOrder::LsbFirst,
+        );
+        // One pixel for a two-pixel image: nothing may be written, no panic.
+        write_pixels(&mut image, &[0x0011_2233]);
+        assert_eq!(image.data(), &[0u8; 8]);
     }
 }

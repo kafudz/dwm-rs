@@ -1,19 +1,19 @@
 # dwm-rs
 
-A safe, pure-Rust port of the [`kafudz/dwm`](https://github.com/kafudz/dwm)
+A safe, pure-Rust port of the [kafudz/dwm](https://github.com/kafudz/dwm)
 patch set for X11, developed at [Codeberg](https://codeberg.org/kafudz/dwm).
 The window-manager logic is Rust; the X11 protocol layer is
-[`x11rb`](https://github.com/rust-x11rb/x11rb). There is **no C code and no
-`unsafe`** in this crate (`#![deny(unsafe_code)]`).
+[x11rb](https://github.com/rust-x11rb/x11rb). There is no C code and no
+`unsafe` in this crate (`#![deny(unsafe_code)]`).
 
 ## Status
 
-This is a **complete, compiling port of the upstream C fork**. Window-manager
+This is a complete, compiling port of the upstream C fork. Window-manager
 semantics, appearance, key/button bindings, rules, bar drawing and `dwmstatus`
 interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
 `src/config.rs`, just as upstream keeps it in `config.h`.
 
-### Implemented
+## Implemented
 
 - WM selection handshake (refuses to start if another WM owns
   `SUBSTRUCTURE_REDIRECT`), EWMH root properties, `_NET_SUPPORTING_WM_CHECK`
@@ -33,7 +33,9 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
   dwmstatus right panel.
 - Multi-monitor via RandR (active-monitor discovery with connected-output/CRTC
   fallback, cloned-output de-duplication, hotplug, per-monitor tags)
-- Mouse move/resize with snap and the upstream `refreshrate` throttle
+- Mouse move/resize with snap; each drag drains the event queue and applies only
+  the newest pointer position per frame, so the window tracks the cursor with no
+  backlog and no sleeps
 - `dwmstatus`: panel geometry reservation, root status text, popup floating with
   self-placed geometry, and re-raise after restart
 - Media keys (brightness/volume), native dynamic application menu (dmenu
@@ -44,22 +46,22 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
 - Xft-style Nerd Font text rendered in pure Rust (`fontdb` + `fontdue`), with
   `TEXTW()`-equivalent hit testing and bar layout
 
-### Cargo features
+## Cargo features
 
 All features are enabled by default. Each one maps to a concrete behaviour;
 `--no-default-features` still compiles as a reduced WM.
 
 | Feature | Alias | What it enables |
 | --- | --- | --- |
-| `systray` | `xembed` | System-tray selection owner and XEmbed icons |
-| `text` | — | Bar text drawing and status-text measurement |
-| `multi-monitor` | — | RandR output discovery and per-monitor state |
-| `mouse` | — | Mouse move/resize and focus-follows-mouse |
-| `rules` | — | `WM_CLASS`/title window rules |
-| `dwmstatus` | `dwmstatus-panel` | Panel reservation, popups, root status text |
-| `refresh-rate` | `refresh_rate` | Throttled interactive move/resize |
+| systray | xembed | System-tray selection owner and XEmbed icons |
+| text | — | Bar text drawing and status-text measurement |
+| multi-monitor | — | RandR output discovery and per-monitor state |
+| mouse | — | Mouse move/resize and focus-follows-mouse |
+| rules | — | WM_CLASS / title window rules |
+| dwmstatus | dwmstatus-panel | Panel reservation, popups, root status text |
+| refresh-rate | refresh_rate | Move/resize tuning flag; dragging currently coalesces motion events rather than rate-limiting |
 
-### dwmstatus interoperability
+## dwmstatus interoperability
 
 The WM and `dwmstatus` share three X11 contracts:
 
@@ -71,92 +73,82 @@ The WM and `dwmstatus` share three X11 contracts:
 - a root `WM_NAME` — including the single blank space `dwmstatus` writes —
   suppresses dwm-rs's fallback status text instead of being treated as missing.
 
-### Application menu
+## Application menu
 
 `Alt+P` opens the built-in application menu and `Alt+O` the PATH-command menu.
-Neither needs `dmenu` to be installed. The menu is a
-short-lived child of the WM, so the WM keeps servicing X events while the menu
-owns the keyboard.
+Neither needs `dmenu` to be installed. The menu is a short-lived child of the
+WM, so the WM keeps servicing X events while the menu owns the keyboard.
 
 The window is 400 px wide and centered on the focused monitor. Its height
 follows the number of matching entries, up to the available screen height.
 Entries are rebuilt on every launch from XDG `.desktop` files or `PATH`
 executables, with vertical padding and blank space between rows. The mode-aware
 prompt is a clean editable text field with a visible caret and no divider line:
-type to filter, use Left/Right and
-Home/End to move inside the prompt, Backspace/Delete/Ctrl+U/Ctrl+K/Ctrl+W to
-edit it, and Up/Down, Page Up/Down, Tab or Ctrl+N/P to move through results.
-Clicking a row launches it directly. Executables are started with `Command`,
-never through a shell.
+type to filter, use Left/Right and Home/End to move inside the prompt,
+Backspace/Delete/Ctrl+U/Ctrl+K/Ctrl+W to edit it, and Up/Down, Page Up/Down,
+Tab or Ctrl+N/P to move through results. Clicking a row launches it directly.
+Executables are started with `Command`, never through a shell.
 
 It can also be invoked manually:
 
-```sh
-dwm-rs --menu apps
-dwm-rs --menu commands --geometry 0,30,1920,1050
-```
+    dwm-rs --menu apps
+    dwm-rs --menu commands --geometry 0,30,1920,1050
 
-### Configuration
+## Configuration
 
 There is deliberately no runtime `config.toml`: upstream is configured by
 editing `config.h` and recompiling, so this port mirrors that model in
-`src/config.rs`. Workspace/tag numbers use
-`workspace_font` (currently `Cairo:size=17`), and the tile/float/monocle layout
-icons use `layout_font` (currently `Cairo:size=17`); leave either empty to
-inherit the main `font`. Status text keeps the main font. Alt+Shift+R restarts
-the WM, matching upstream.
+`src/config.rs`. Workspace/tag numbers use `workspace_font` (currently
+`Cairo:size=17`), and the tile/float/monocle layout icons use `layout_font`
+(currently `Cairo:size=17`); leave either empty to inherit the main `font`.
+Status text keeps the main font. Alt+Shift+R restarts the WM, matching upstream.
 
 ## Build
 
-```sh
-cargo build --release
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo fmt --all -- --check
-cargo check --no-default-features
-```
+    cargo build --release
+    cargo test
+    cargo clippy --all-targets -- -D warnings
+    cargo fmt --all -- --check
+    cargo check --no-default-features
 
 The release profile uses LTO, one codegen unit, panic=abort and stripping.
 
 ## Run
 
-```sh
-DISPLAY=:0 ./target/release/dwm-rs
-```
+    DISPLAY=:0 ./target/release/dwm-rs
 
 Start it from `.xinitrc` (alongside `dwmstatus`, if you use it):
 
-```sh
-dwmstatus &
-exec dwm-rs
-```
+    dwmstatus &
+    exec dwm-rs
 
-Default modifier is **Mod1 / Alt**, matching upstream `config.h`.
+Default modifier is Mod1 / Alt, matching upstream `config.h`.
 `Mod+Shift+Q` quits, `Mod+Shift+R` re-execs, `Mod+R` refreshes geometry.
 
 ## Architecture
 
-```
-src/
-  atom.rs      atom interning + typed X11 property access
-  bar.rs       bar geometry and Xft-equivalent bar drawing
-  client.rs    client state, size-hint application
-  config.rs    compile-time configuration (mirrors config.h)
-  event.rs     event routing
-  font.rs      pure-Rust font discovery, measurement and rasterisation
-  keys.rs      key/button bindings, keysym map, actions
-  layout/      pure tiling algorithms + unit tests
-  monitor.rs   per-monitor state, focus stack
-  rules.rs     window rules (WM_CLASS / title matching)
-  status_panel.rs  dwmstatus panel/popup geometry helpers
-  systray.rs   systray ownership and XEmbed docking
-  util.rs      geometry and tag helpers
-  wm.rs        lifecycle, EWMH, RandR, mouse operations, commands
-```
+    src/
+      main.rs      binary entry point (CLI parsing, menu child, WM startup)
+      lib.rs       crate root, #![deny(unsafe_code)], module exports
+      atom.rs      atom interning + typed X11 property access
+      bar.rs       bar geometry and Xft-equivalent bar drawing
+      client.rs    client state, size-hint application
+      config.rs    compile-time configuration (mirrors config.h)
+      event.rs     event routing
+      font.rs      pure-Rust font discovery, measurement and rasterisation
+      keys.rs      key/button bindings, keysym map, actions
+      layout/      pure tiling algorithms + unit tests
+      monitor.rs   per-monitor state, focus stack
+      rules.rs     window rules (WM_CLASS / title matching)
+      status_panel.rs  dwmstatus panel/popup geometry helpers
+      systray.rs   systray ownership and XEmbed docking
+      util.rs      geometry and tag helpers
+      wm.rs        lifecycle, EWMH, RandR, mouse operations, commands
 
 Window-manager policy is deliberately separated from protocol calls so the
 layout, tag, hint, RandR geometry and configuration logic can be unit tested
-without an X server. There are 36 such tests.
+without an X server. These layers are covered by unit tests that run without a
+display (a few font tests only need a face installed on disk).
 
 ## Licence
 

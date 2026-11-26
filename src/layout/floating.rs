@@ -7,13 +7,19 @@ use crate::util::{clamp_i32, Rect};
 
 pub fn floating_rects(area: Rect, keys: &[usize], clients: &Slab<Client>) -> Vec<Rect> {
     keys.iter()
-        .map(|&k| {
-            let g = clients[k].floating_geom;
+        // `Slab` indexing panics on a stale key. In the current flow every key
+        // is valid (the caller filters with `get`), but a panic here would take
+        // down the whole WM session, so degrade to a skip instead.
+        .filter_map(|&k| clients.get(k))
+        .map(|client| {
+            let g = client.floating_geom;
             let w = g.w.min(area.w).max(1);
             let h = g.h.min(area.h).max(1);
+            // `w <= area.w` and `h <= area.h`, so the upper bound is >= the
+            // lower bound and `clamp_i32` never sees an inverted range.
             Rect::new(
-                clamp_i32(g.x, area.x, area.x + area.w as i32 - w as i32),
-                clamp_i32(g.y, area.y, area.y + area.h as i32 - h as i32),
+                clamp_i32(g.x, area.x, area.x.saturating_add(area.w as i32 - w as i32)),
+                clamp_i32(g.y, area.y, area.y.saturating_add(area.h as i32 - h as i32)),
                 w,
                 h,
             )
@@ -46,6 +52,18 @@ mod tests {
         assert_eq!(
             floating_rects(area, &[k], &clients),
             vec![Rect::new(100, 100, 320, 240)]
+        );
+    }
+
+    #[test]
+    fn stale_keys_are_skipped_without_panic() {
+        let area = Rect::new(0, 20, 1000, 700);
+        let mut clients = Slab::new();
+        let k = clients.insert(Client::test(1, Rect::new(10, 10, 100, 100)));
+        // Key 99 does not exist; the old indexing version would panic here.
+        assert_eq!(
+            floating_rects(area, &[99, k], &clients),
+            vec![Rect::new(10, 10, 100, 100)]
         );
     }
 }

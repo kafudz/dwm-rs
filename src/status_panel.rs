@@ -8,6 +8,9 @@
 /// The subset of `XGetWindowAttributes` needed to reserve bar space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelWindow {
+    /// X window id. Kept so callers can restack or identify a panel from the
+    /// cached snapshot without another `QueryTree`/`GetWMClass` round-trip.
+    pub window: u32,
     pub x: i32,
     pub y: i32,
     pub width: u32,
@@ -38,7 +41,6 @@ pub fn panel_width(bar_y: i32, bar_height: u32, panels: &[PanelWindow]) -> u32 {
     let bar_bottom = bar_top + bar_height as i64;
     let mut width = 0u32;
     let mut best_right: Option<i64> = None;
-
     for panel in panels {
         if !panel.viewable || !panel.override_redirect || panel.width == 0 || panel.height == 0 {
             continue;
@@ -92,6 +94,7 @@ mod tests {
 
     fn panel(x: i32, y: i32, width: u32, height: u32) -> PanelWindow {
         PanelWindow {
+            window: 0,
             x,
             y,
             width,
@@ -126,9 +129,26 @@ mod tests {
     }
 
     #[test]
+    fn zero_height_bar_reserves_nothing() {
+        assert_eq!(panel_width(0, 0, &[panel(0, 0, 300, 20)]), 0);
+    }
+
+    #[test]
+    fn touching_edges_do_not_overlap() {
+        // Panel starts exactly where the bar ends, and vice versa.
+        assert_eq!(panel_width(0, 20, &[panel(0, 20, 300, 20)]), 0);
+        assert_eq!(panel_width(20, 20, &[panel(0, 0, 300, 20)]), 0);
+    }
+
+    #[test]
     fn panel_width_wins_over_text_width() {
         assert_eq!(effective_status_width(400, 16, 260), 260);
         assert_eq!(effective_status_width(400, 16, 0), 410);
+    }
+
+    #[test]
+    fn status_width_saturates() {
+        assert_eq!(effective_status_width(u32::MAX, 16, 0), u32::MAX);
     }
 
     #[test]

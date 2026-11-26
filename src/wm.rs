@@ -61,7 +61,7 @@ pub struct Wm {
     pub focused_monitor: usize,
     /// The client that actually has focus. This must not be derived from the
     /// stack: tag changes and restarts mutate the stack before focus is
-    /// reassigned, and passive click-to-focus grabs follow this value.
+    /// re-assigned, and passive click-to-focus grabs follow this value.
     focused: Option<usize>,
     pub bar: Bar,
     pub keymap: KeyMap,
@@ -91,7 +91,12 @@ pub struct Wm {
 impl Wm {
     pub fn new(config: &'static Config) -> Result<Self> {
         let (conn, screen_num) = x11rb::connect(None)?;
-        let screen = conn.setup().roots[screen_num].clone();
+        let screen = conn
+            .setup()
+            .roots
+            .get(screen_num)
+            .cloned()
+            .ok_or_else(|| anyhow!("X screen {screen_num} missing from connection setup"))?;
         let root = screen.root;
         let screen_rect = Rect::new(
             0,
@@ -117,10 +122,12 @@ impl Wm {
         .map_err(|_| anyhow!("another window manager is already running"))?;
 
         let atoms = Atoms::new(&conn)?;
+
         // Upstream `setup()` gives the root window a left_ptr cursor; without
         // one the pointer can be invisible. The core "cursor" font needs no
         // extra crate features or theme files.
         set_root_cursor(&conn, root);
+
         let wm_check = conn.generate_id()?;
         conn.create_window(
             x11rb::COPY_DEPTH_FROM_PARENT,
@@ -161,6 +168,7 @@ impl Wm {
             &[config.tags.len() as u32],
         )?;
         atoms.set_u32(&conn, root, atoms.net_current_desktop, &[0])?;
+
         let mut names = Vec::new();
         for tag in config.tags {
             names.extend_from_slice(tag.as_bytes());
@@ -173,12 +181,14 @@ impl Wm {
             atoms.utf8_string,
             &names,
         )?;
+
         for win in [root, wm_check] {
             atoms.set_window(&conn, win, atoms.net_supporting_wm_check, &[wm_check])?;
         }
         atoms.set_utf8(&conn, wm_check, atoms.net_wm_name, "dwm")?;
 
         let bar = Bar::create(&conn, screen_num, config)?;
+
         let keymap = conn
             .get_keyboard_mapping(
                 conn.setup().min_keycode,
@@ -206,6 +216,7 @@ impl Wm {
         monitor.master_factor = config.master_factor;
         monitor.showbar = config.show_bar;
         monitor.init_per_tag();
+
         let mut wm = Self {
             conn,
             root,
@@ -246,6 +257,7 @@ impl Wm {
             None
         };
         wm.scan()?;
+
         // Panels may already be mapped when the WM starts (dwmstatus launched
         // first), and `update_geometry` can return early when nothing changed.
         wm.panel_snapshot = wm.status_panel_windows();
@@ -318,6 +330,7 @@ impl Wm {
         self.conn.ungrab_key(0u8, self.root, ModMask::ANY)?;
         self.conn
             .ungrab_button(ButtonIndex::ANY, self.root, ModMask::ANY)?;
+
         let locks = [0u16, LOCK, MOD2, LOCK | MOD2];
         for binding in self.config.keys {
             for keycode in self.keymap.codes_for(binding.key) {
@@ -580,12 +593,14 @@ impl Wm {
             geom.width as u32,
             geom.height as u32,
         );
+
         let (instance, class) = self.atoms.get_wm_class(&self.conn, window);
         if cfg!(feature = "dwmstatus") && status_panel::is_panel_class(&class) {
             // The panel is override-redirect and paints itself over the bar.
             return Err(anyhow!("dwmstatus panel is not managed by the WM"));
         }
         let is_status_popup = cfg!(feature = "dwmstatus") && status_panel::is_popup_class(&class);
+
         let result = if cfg!(feature = "rules") {
             rules::apply(self.config.rules, &self.atoms, &self.conn, window)
         } else {
@@ -628,10 +643,9 @@ impl Wm {
             }
         }
 
-        let key = self
-            .clients
-            .insert(Client::new(window, mon_idx, tags, rect));
+        let key = self.clients.insert(Client::new(window, mon_idx, tags, rect));
         self.client_index.insert(window, key);
+
         let client = &mut self.clients[key];
         client.is_floating = result.floating || trans.is_some() || is_dock || is_dialog;
         client.is_status_panel = false;
@@ -668,6 +682,7 @@ impl Wm {
         ) {
             tracing::warn!("failed to select events on {window:#x}: {err}");
         }
+
         self.clients[key].border_width = self.config.border_px;
         if let Err(err) = self.conn.configure_window(
             window,
@@ -685,12 +700,21 @@ impl Wm {
         if let Err(err) = self.grab_buttons(key, false) {
             tracing::warn!("failed to grab buttons on {window:#x}: {err}");
         }
+
         if mon_idx < self.monitors.len() {
             self.attach_client(key, mon_idx, tags);
         }
         self.update_window_type(key);
         self.update_wm_hints(key);
+        // `update_wm_hints` derives never_focus purely from WM_HINTS; a dock
+        // that advertises input=True must still never take keyboard focus.
+        if is_dock {
+            if let Some(c) = self.clients.get_mut(key) {
+                c.never_focus = true;
+            }
+        }
         self.update_client_desktop(key);
+
         if mon_idx < self.monitors.len() {
             let area = self.monitors[mon_idx].geometry;
             let client = &mut self.clients[key];
@@ -705,8 +729,10 @@ impl Wm {
                     .ok();
             }
         }
+
         // Tiling will overwrite `geom`; keep the mapped size for floating mode.
         self.clients[key].remember_floating_geom();
+
         match self.conn.map_window(window) {
             Ok(_) => self.clients[key].is_mapped = true,
             Err(err) => tracing::warn!("failed to map {window:#x}: {err}"),
@@ -720,6 +746,7 @@ impl Wm {
                 &[1, 0],
             )
             .ok();
+
         self.arrange(mon_idx);
         self.focus(key);
         self.sync_popup_grab();
@@ -900,9 +927,7 @@ impl Wm {
         // `scan()` and tag switches the stack has already changed before this
         // call; deriving it from the stack left visible clients without their
         // click-to-focus grab.
-        let previous_key = self
-            .focused
-            .filter(|&k| k != key && self.clients.contains(k));
+        let previous_key = self.focused.filter(|&k| k != key && self.clients.contains(k));
         let previous = previous_key.and_then(|k| self.clients.get(k).map(|c| c.window));
         let (window, never_focus, was_urgent) = match self.clients.get(key) {
             Some(c) => (c.window, c.never_focus, c.is_urgent),
@@ -922,6 +947,7 @@ impl Wm {
             // Upstream `unfocus()`: the old client goes back to click-to-focus.
             self.grab_buttons(pk, false).ok();
         }
+
         self.focused_monitor = mon_idx;
         if let Some(mon) = self.monitors.get_mut(mon_idx) {
             mon.raise(key);
@@ -946,6 +972,7 @@ impl Wm {
             .ok();
         self.grab_buttons(key, true).ok();
         self.focused = Some(key);
+
         // Upstream's `setfocus()` always sends WM_TAKE_FOCUS, even to clients
         // that declined keyboard input.
         let event = crate::systray::client_message_bytes(
@@ -956,6 +983,7 @@ impl Wm {
         self.conn
             .send_event(false, window, EventMask::NO_EVENT, event)
             .ok();
+
         if was_urgent {
             self.set_urgent(key, false);
         }
@@ -968,7 +996,10 @@ impl Wm {
     /// focus stack, and skip hidden clients.
     pub fn focus_stack(&mut self, dir: i32) {
         let idx = self.focused_monitor;
-        let selected = self.monitors[idx].selected_tags;
+        let Some(mon) = self.monitors.get(idx) else {
+            return;
+        };
+        let selected = mon.selected_tags;
         if self
             .focused_client()
             .is_some_and(|k| self.clients.get(k).is_some_and(|c| c.is_fullscreen))
@@ -976,7 +1007,7 @@ impl Wm {
         {
             return;
         }
-        let order = self.monitors[idx].clients.clone();
+        let order = mon.clients.clone();
         if order.is_empty() {
             return;
         }
@@ -989,7 +1020,6 @@ impl Wm {
                 .get(k)
                 .is_some_and(|c| c.is_visible_on(selected))
         };
-
         let mut target = None;
         if dir > 0 {
             target = order.iter().skip(pos + 1).copied().find(|&k| visible(k));
@@ -1168,7 +1198,13 @@ impl Wm {
         let Some(key) = self.focused_client() else {
             return;
         };
-        self.clients[key].tags ^= mask & TAGMASK;
+        // Upstream `toggletag()` ignores a result of 0: an untagged client is
+        // invisible on every tag with no way to bring it back.
+        let new = self.clients[key].tags ^ (mask & TAGMASK);
+        if new == 0 {
+            return;
+        }
+        self.clients[key].tags = new;
         let mon = self.clients[key].monitor;
         self.update_client_desktop(key);
         self.focus_visible();
@@ -1293,11 +1329,11 @@ impl Wm {
             return;
         }
         let (window, mon_idx) = (client.window, client.monitor);
-        let Some(area) = self.monitors.get(mon_idx).map(|m| m.geometry) else {
+        // Fullscreen covers the whole output, including the bar area.
+        let Some(area) = self.monitors.get(mon_idx).map(|m| m.full_geometry) else {
             return;
         };
         let old = (client.geom, client.is_floating, client.border_width);
-
         if enabled {
             self.write_net_wm_state(window, &[self.atoms.net_wm_state_fullscreen]);
             let client = &mut self.clients[key];
@@ -1322,7 +1358,6 @@ impl Wm {
             client.geom = area;
             return;
         }
-
         self.write_net_wm_state(window, &[]);
         let restore = self.clients[key].restore_geom.take().unwrap_or(old.0);
         let floating = self.clients[key].restore_floating;
@@ -1387,7 +1422,8 @@ impl Wm {
                 client.border_width = self.config.border_px;
             }
         }
-        // Fullscreen clients override any layout geometry.
+
+        // Fullscreen clients override any layout geometry, covering the bar.
         let fullscreens: Vec<usize> = self.monitors[mon_idx]
             .stack
             .iter()
@@ -1398,7 +1434,7 @@ impl Wm {
                     .is_some_and(|c| c.is_fullscreen && c.monitor == mon_idx)
             })
             .collect();
-        let area = self.monitors[mon_idx].geometry;
+        let area = self.monitors[mon_idx].full_geometry;
         for key in fullscreens {
             if let Some(c) = self.clients.get_mut(key) {
                 if c.geom == area && c.border_width == 0 {
@@ -1419,6 +1455,7 @@ impl Wm {
                 c.border_width = 0;
             }
         }
+
         self.show_hide(mon_idx);
         self.restack(mon_idx);
         self.draw_bar(mon_idx);
@@ -1459,7 +1496,6 @@ impl Wm {
         if self.monitors[mon_idx].restack_applied.as_ref() == Some(&signature) {
             return;
         }
-
         if let Some(key) = raised {
             self.conn
                 .configure_window(
@@ -1519,7 +1555,6 @@ impl Wm {
         };
         let selected = mon.selected_tags;
         let keys: Vec<usize> = mon.stack.to_vec();
-
         for &key in &keys {
             let Some(client) = self.clients.get(key) else {
                 continue;
@@ -1546,11 +1581,11 @@ impl Wm {
             } else if let Some(client) = self.clients.get(key) {
                 if !client.offscreen {
                     let (window, geom) = (client.window, client.geom);
+                    // Include the border and clamp to >= 1: `-2 * 0 == 0` left
+                    // "hidden" zero-width windows visible at the origin.
+                    let hide_x = -2 * (geom.w as i32 + 2 * client.border_width as i32).max(1);
                     self.conn
-                        .configure_window(
-                            window,
-                            &ConfigureWindowAux::new().x(-2 * geom.w as i32).y(geom.y),
-                        )
+                        .configure_window(window, &ConfigureWindowAux::new().x(hide_x).y(geom.y))
                         .ok();
                     self.clients[key].offscreen = true;
                 }
@@ -1722,6 +1757,7 @@ impl Wm {
         }
         self.client_key(window)
             .is_some_and(|key| self.clients[key].dismiss_on_outside_click)
+            || self.panel_snapshot.iter().any(|p| p.window == window)
             || self.dwmstatus_class(window) == Some("panel")
     }
 
@@ -1738,6 +1774,13 @@ impl Wm {
         for window in windows {
             if !self.request_close(window) {
                 self.conn.unmap_window(window).ok();
+                // Reflect the unmap now; waiting for UnmapNotify kept the
+                // synchronous root grab installed one event cycle too long.
+                if let Some(key) = self.client_key(window) {
+                    if let Some(c) = self.clients.get_mut(key) {
+                        c.is_mapped = false;
+                    }
+                }
             }
         }
         self.sync_popup_grab();
@@ -1754,6 +1797,7 @@ impl Wm {
         // replaced file: /proc/self/exe ends in " (deleted)". Exec the installed
         // path instead so Alt+Shift+R works without a full session restart.
         let exe = strip_deleted_suffix(exe);
+
         // Drop any pointer/root button grabs owned by this connection before
         // exec. Normally the socket close does this, but doing it explicitly
         // keeps a failed exec from leaving the session with dead mouse input.
@@ -1763,7 +1807,13 @@ impl Wm {
             .ok();
         self.popup_grab = false;
         self.conn.flush().ok();
+
         let err = std::os::unix::process::CommandExt::exec(&mut Command::new(exe));
+        // exec failed: the grabs were already dropped, so restore them or the
+        // session is left with dead keyboard/mouse input until next restart.
+        self.grab_keys().ok();
+        self.sync_popup_grab();
+        self.conn.flush().ok();
         Err(anyhow!("failed to restart dwm-rs: {err}"))
     }
 
@@ -1786,6 +1836,11 @@ impl Wm {
 
     /// Root children with `WM_CLASS=dwmstatus` that are viewable and
     /// override-redirect, as upstream's `isstatuspanel()` expects.
+    ///
+    /// Requests are pipelined (all sends before any reply) so the scan costs
+    /// roughly one round-trip instead of one per root child. The result is
+    /// sorted by window id: `QueryTree` returns stacking order, and comparing
+    /// snapshots in that order reported false "changes" on every restack.
     fn status_panel_windows(&self) -> Vec<PanelWindow> {
         if !cfg!(feature = "dwmstatus") {
             return Vec::new();
@@ -1796,28 +1851,31 @@ impl Wm {
         let Ok(tree) = reply.reply() else {
             return Vec::new();
         };
+
+        let attr_cookies: Vec<_> = tree
+            .children
+            .iter()
+            .filter_map(|&w| self.conn.get_window_attributes(w).ok().map(|c| (w, c)))
+            .collect();
+        let mut candidates = Vec::new();
+        for (window, cookie) in attr_cookies {
+            let Ok(attrs) = cookie.reply() else { continue };
+            if attrs.map_state == MapState::VIEWABLE && attrs.override_redirect {
+                candidates.push(window);
+            }
+        }
+
+        // Class + geometry only for the few override-redirect candidates.
+        let geom_cookies: Vec<_> = candidates
+            .iter()
+            .filter(|&&w| status_panel::is_panel_class(&self.atoms.get_wm_class(&self.conn, w).1))
+            .filter_map(|&w| self.conn.get_geometry(w).ok().map(|c| (w, c)))
+            .collect();
         let mut panels = Vec::new();
-        for window in tree.children {
-            let Ok(attrs_cookie) = self.conn.get_window_attributes(window) else {
-                continue;
-            };
-            let Ok(attrs) = attrs_cookie.reply() else {
-                continue;
-            };
-            if attrs.map_state != MapState::VIEWABLE || !attrs.override_redirect {
-                continue;
-            }
-            let (_, class) = self.atoms.get_wm_class(&self.conn, window);
-            if !status_panel::is_panel_class(&class) {
-                continue;
-            }
-            let Ok(geom_cookie) = self.conn.get_geometry(window) else {
-                continue;
-            };
-            let Ok(geom) = geom_cookie.reply() else {
-                continue;
-            };
+        for (window, cookie) in geom_cookies {
+            let Ok(geom) = cookie.reply() else { continue };
             panels.push(PanelWindow {
+                window,
                 x: geom.x as i32,
                 y: geom.y as i32,
                 width: geom.width as u32,
@@ -1826,6 +1884,7 @@ impl Wm {
                 override_redirect: true,
             });
         }
+        panels.sort_unstable_by_key(|p| p.window);
         panels
     }
 
@@ -1933,15 +1992,33 @@ impl Wm {
     }
 
     pub fn is_dwmstatus_panel_window(&self, window: Window) -> bool {
-        self.dwmstatus_class(window) == Some("panel")
+        if !cfg!(feature = "dwmstatus") {
+            return false;
+        }
+        self.panel_snapshot.iter().any(|p| p.window == window)
+            || self.dwmstatus_class(window) == Some("panel")
     }
 
     pub fn is_dwmstatus_popup_window(&self, window: Window) -> bool {
-        self.dwmstatus_class(window) == Some("popup")
+        if !cfg!(feature = "dwmstatus") {
+            return false;
+        }
+        self.client_key(window)
+            .is_some_and(|k| self.clients[k].is_status_popup)
+            || self.dwmstatus_class(window) == Some("popup")
     }
 
     pub fn is_dwmstatus_window(&self, window: Window) -> bool {
-        self.dwmstatus_class(window).is_some()
+        if !cfg!(feature = "dwmstatus") || window == self.root {
+            return false;
+        }
+        // Fast paths first: known panels and managed popups need no server
+        // round-trip. This runs on every Map/ConfigureNotify.
+        self.panel_snapshot.iter().any(|p| p.window == window)
+            || self
+                .client_key(window)
+                .is_some_and(|k| self.clients[k].is_status_popup)
+            || self.dwmstatus_class(window).is_some()
     }
 
     /// Rescan root children and update the cached panel list. Returns whether
@@ -1979,35 +2056,19 @@ impl Wm {
     }
 
     /// Lift existing panels above freshly mapped bars, e.g. after a restart.
+    /// Uses the cached snapshot (every caller refreshes it first), avoiding a
+    /// second full `QueryTree` + per-child attribute/class scan.
     pub fn raise_status_panels(&self) {
         if !cfg!(feature = "dwmstatus") {
             return;
         }
-        let Ok(reply) = self.conn.query_tree(self.root) else {
-            return;
-        };
-        let Ok(tree) = reply.reply() else {
-            return;
-        };
-        for window in tree.children {
-            let Ok(attrs_cookie) = self.conn.get_window_attributes(window) else {
-                continue;
-            };
-            let Ok(attrs) = attrs_cookie.reply() else {
-                continue;
-            };
-            if attrs.map_state != MapState::VIEWABLE || !attrs.override_redirect {
-                continue;
-            }
-            let (_, class) = self.atoms.get_wm_class(&self.conn, window);
-            if status_panel::is_panel_class(&class) {
-                self.conn
-                    .configure_window(
-                        window,
-                        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                    )
-                    .ok();
-            }
+        for panel in &self.panel_snapshot {
+            self.conn
+                .configure_window(
+                    panel.window,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                )
+                .ok();
         }
         self.conn.flush().ok();
     }
@@ -2108,7 +2169,6 @@ impl Wm {
         if !self.randr {
             return Vec::new();
         }
-
         let mut rects = Vec::new();
         if let Ok(cookie) = self.conn.randr_get_monitors(self.root, true) {
             if let Ok(reply) = cookie.reply() {
@@ -2124,7 +2184,6 @@ impl Wm {
                 }
             }
         }
-
         if rects.is_empty() {
             if let Ok(cookie) = self.conn.randr_get_screen_resources_current(self.root) {
                 if let Ok(resources) = cookie.reply() {
@@ -2176,7 +2235,6 @@ impl Wm {
         if rects.is_empty() {
             rects.push(self.screen_rect);
         }
-
         if rects.len() == self.monitors.len()
             && rects
                 .iter()
@@ -2222,6 +2280,7 @@ impl Wm {
             }
             monitors.push(mon);
         }
+
         // Release bar windows belonging to outputs that disappeared.
         for old in old_monitors.iter().skip(monitors.len()) {
             if old.bar_created {
@@ -2268,9 +2327,11 @@ impl Wm {
                 }
             }
         }
+
         let old_count = old_monitors.len();
         self.monitors = monitors;
         self.focused_monitor = self.focused_monitor.min(new_last);
+
         // Preserve each monitor's `showbar` state; `create_bar_windows()` would
         // reset a user-toggled bar back to the config default.
         let bar_height = self.bar.height;
@@ -2391,6 +2452,7 @@ impl Wm {
         }
         let floating = self.clients[key].is_floating
             || self.monitors[mon_idx].layout() == LayoutKind::Floating;
+
         // A failed grab (e.g. `AlreadyGrabbed`) must not enter the nested loop:
         // no ButtonRelease would ever arrive and the WM would hang.
         let grabbed = self
@@ -2411,7 +2473,8 @@ impl Wm {
         if !grabbed {
             return;
         }
-                // Smooth dragging: never sleep or drop motion events. Each wake-up
+
+        // Smooth dragging: never sleep or drop motion events. Each wake-up
         // drains every queued event, keeps only the newest pointer position
         // and applies it once, so the window tracks the cursor with no
         // backlog. The final position is applied even when the release
@@ -2469,6 +2532,9 @@ impl Wm {
             let _ = self.conn.flush();
         }
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        // ICCCM: tell the client its final geometry (the resize path already
+        // does this; the move path must too).
+        self.send_configure_notify(key);
         let _ = self.conn.flush();
     }
 
@@ -2498,6 +2564,7 @@ impl Wm {
         let floating = self.clients[key].is_floating
             || self.monitors[mon_idx].layout() == LayoutKind::Floating;
         let hints = self.clients[key].hints;
+
         // A failed grab (e.g. `AlreadyGrabbed`) must not enter the nested loop:
         // no ButtonRelease would ever arrive and the WM would hang.
         let grabbed = self
@@ -2518,7 +2585,8 @@ impl Wm {
         if !grabbed {
             return;
         }
-                // Smooth resizing: no sleeping and no dropped events. Each wake-up
+
+        // Smooth resizing: no sleeping and no dropped events. Each wake-up
         // drains the queue, keeps only the newest pointer position and applies
         // it once, so the window tracks the cursor without backlog. The final
         // size is applied even if the release arrives in the same batch, and
@@ -2637,6 +2705,8 @@ fn set_root_cursor(conn: &RustConnection, root: Window) {
     if created.is_ok() {
         conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().cursor(cursor))
             .ok();
+        // The window keeps its own reference; the id is no longer needed.
+        conn.free_cursor(cursor).ok();
     }
     conn.close_font(font).ok();
 }

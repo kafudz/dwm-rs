@@ -81,8 +81,8 @@ pub struct MenuInvocation {
     pub geometry: Option<Rect>,
 }
 
-/// Parse `--menu apps|commands [--geometry x,y,w,h]` and the short
-/// `--commands` form. `None` means the arguments are not a menu invocation.
+/// Parse `--menu apps|commands [--geometry x,y,w,h]` and the short `--commands` form.
+/// `None` means the arguments are not a menu invocation.
 pub fn parse_cli(args: &[String]) -> Option<Result<MenuInvocation>> {
     match args.first().map(String::as_str) {
         Some("--menu" | "--commands") => Some(parse_menu_args(args)),
@@ -95,6 +95,7 @@ fn parse_menu_args(args: &[String]) -> Result<MenuInvocation> {
         .first()
         .map(String::as_str)
         .ok_or_else(|| anyhow!("missing menu mode"))?;
+
     let (mode, rest) = if first == "--commands" {
         (MenuMode::Commands, &args[1..])
     } else {
@@ -126,7 +127,6 @@ fn parse_menu_args(args: &[String]) -> Result<MenuInvocation> {
         }
         return Err(anyhow!("unknown menu argument: {arg}"));
     }
-
     Ok(MenuInvocation { mode, geometry })
 }
 
@@ -157,17 +157,25 @@ pub struct DesktopApp {
     pub argv: Vec<String>,
     pub search: String,
     pub terminal: bool,
+    /// Pre-lowercased characters for zero-allocation fuzzy searching.
+    pub name_lower: Vec<char>,
+    /// Pre-lowercased characters for zero-allocation fuzzy searching.
+    pub search_lower: Vec<char>,
 }
 
 impl DesktopApp {
     fn new(name: String, exec: String, search: String, terminal: bool) -> Self {
         let argv = split_exec(&exec);
+        let name_lower = name.chars().flat_map(char::to_lowercase).collect();
+        let search_lower = search.chars().flat_map(char::to_lowercase).collect();
         Self {
             name,
             exec,
             argv,
             search,
             terminal,
+            name_lower,
+            search_lower,
         }
     }
 
@@ -282,10 +290,12 @@ pub(crate) fn parse_desktop_entry(content: &str) -> Option<DesktopApp> {
             break;
         }
     }
+
     let raw_exec = expand_exec(&exec?);
     if name.is_empty() || raw_exec.is_empty() || split_exec(&raw_exec).is_empty() {
         return None;
     }
+
     let search = [name.as_str(), generic.as_deref().unwrap_or(""), &raw_exec]
         .iter()
         .copied()
@@ -322,9 +332,9 @@ fn desktop_names() -> Vec<String> {
 
 fn locale_candidates() -> Vec<String> {
     let raw = env::var("LC_MESSAGES")
-        .or_else(|_| env::var("LANG"))
+        .or_else(|| env::var("LANG"))
         .unwrap_or_default();
-    let locale = raw.split('.').next().unwrap_or("").replace('-', "_");
+    let locale = raw.split('.').next().unwrap_or("").replace('-', "");
     let mut out = Vec::new();
     if !locale.is_empty() {
         out.push(locale.clone());
@@ -416,18 +426,19 @@ pub(crate) fn split_exec(command: &str) -> Vec<String> {
 
 /// Subsequence score with bonuses for prefix, word-start and adjacent matches.
 /// `None` means the query does not match.
-pub(crate) fn fuzzy_score(text: &str, query: &str) -> Option<u32> {
-    let needle: Vec<char> = query.trim().to_lowercase().chars().collect();
+///
+/// **Performance:** Takes pre-lowercased `&[char]` slices to guarantee zero
+/// allocations during the hot path (keystroke evaluation).
+pub(crate) fn fuzzy_score(haystack: &[char], needle: &[char]) -> Option<u32> {
     if needle.is_empty() {
         return Some(0);
     }
-    let haystack: Vec<char> = text.to_lowercase().chars().collect();
     let mut score = 0u32;
     let mut next = 0usize;
     let mut previous_match = false;
 
-    for (i, c) in haystack.iter().enumerate() {
-        if *c != needle[next] {
+    for (i, &c) in haystack.iter().enumerate() {
+        if c != needle[next] {
             previous_match = false;
             continue;
         }
@@ -509,11 +520,9 @@ fn application_dirs() -> Vec<PathBuf> {
 /// Load desktop applications from every XDG data directory.
 pub fn load_desktop_apps() -> Vec<DesktopApp> {
     let mut seen = HashSet::new();
-    // Desktop-file IDs already claimed by a higher-priority directory. A hidden
-    // entry in `~/.local/share/applications` must also mask the system file of
-    // the same name, so the ID is recorded before the entry is parsed.
     let mut seen_ids = HashSet::new();
     let mut apps = Vec::new();
+
     for dir in application_dirs() {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
@@ -547,6 +556,7 @@ pub fn load_path_commands() -> Vec<DesktopApp> {
     };
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
+
     for dir in env::split_paths(&path) {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
@@ -573,37 +583,30 @@ pub fn load_path_commands() -> Vec<DesktopApp> {
     apps
 }
 
-/// Case-insensitive name order that does not allocate, with the exact name as a
-/// tie-break so the result is deterministic.
-fn name_order(a: &str, b: &str) -> Ordering {
-    a.chars()
-        .flat_map(char::to_lowercase)
-        .cmp(b.chars().flat_map(char::to_lowercase))
-        .then_with(|| a.cmp(b))
-}
-
-fn ranked_indices(apps: &[DesktopApp], query: &str) -> Vec<usize> {
+fn ranked_indices(apps: &[DesktopApp], query: &[char]) -> Vec<usize> {
     let mut scored: Vec<(u32, usize)> = apps
         .iter()
         .enumerate()
         .filter_map(|(i, app)| {
-            let score = fuzzy_score(&app.name, query)
+            let score = fuzzy_score(&app.name_lower, query)
                 .map(|score| score.saturating_add(1000))
-                .or_else(|| fuzzy_score(&app.search, query))?;
+                .or_else(|| fuzzy_score(&app.search_lower, query))?;
             Some((score, i))
         })
         .collect();
+        
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            .then_with(|| name_order(&apps[a.1].name, &apps[b.1].name))
+            // Zero-allocation tie-breaker using pre-computed lowercase chars
+            .then_with(|| apps[a.1].name_lower.cmp(&apps[b.1].name_lower))
+            .then_with(|| apps[a.1].name.cmp(&apps[b.1].name))
     });
     scored.into_iter().map(|(_, i)| i).collect()
 }
 
 struct MenuState {
-    /// Editable prompt text, stored as a `String` for ranking.
     query: String,
-    /// Caret position as a character index, not a byte index.
+    query_lower: Vec<char>,
     cursor: usize,
     ranked: Vec<usize>,
     selected: usize,
@@ -612,9 +615,10 @@ struct MenuState {
 
 impl MenuState {
     fn new(apps: &[DesktopApp]) -> Self {
-        let ranked = ranked_indices(apps, "");
+        let ranked = ranked_indices(apps, &[]);
         Self {
             query: String::new(),
+            query_lower: Vec::new(),
             cursor: 0,
             ranked,
             selected: 0,
@@ -624,7 +628,7 @@ impl MenuState {
 
     fn refresh(&mut self, apps: &[DesktopApp], visible_rows: usize) {
         self.cursor = self.cursor.min(self.query.chars().count());
-        self.ranked = ranked_indices(apps, &self.query);
+        self.ranked = ranked_indices(apps, &self.query_lower);
         self.selected = self.selected.min(self.ranked.len().saturating_sub(1));
         self.clamp_scroll(visible_rows);
     }
@@ -632,10 +636,11 @@ impl MenuState {
     fn replace_query(&mut self, chars: Vec<char>, apps: &[DesktopApp], visible_rows: usize) {
         self.cursor = self.cursor.min(chars.len());
         self.query = chars.into_iter().collect();
+        // Trim whitespace for the search needle, matching upstream behavior.
+        self.query_lower = self.query.trim().chars().flat_map(char::to_lowercase).collect();
         self.refresh(apps, visible_rows);
     }
 
-    /// Text before the caret, for positioning the visible caret.
     fn prefix(&self) -> String {
         self.query.chars().take(self.cursor).collect()
     }
@@ -672,7 +677,6 @@ impl MenuState {
         self.replace_query(chars, apps, visible_rows);
     }
 
-    /// Ctrl+U: delete from the start of the prompt up to the caret.
     fn clear_before(&mut self, apps: &[DesktopApp], visible_rows: usize) {
         let mut chars: Vec<char> = self.query.chars().collect();
         chars.drain(..self.cursor.min(chars.len()));
@@ -680,14 +684,12 @@ impl MenuState {
         self.replace_query(chars, apps, visible_rows);
     }
 
-    /// Ctrl+K: delete from the caret to the end of the prompt.
     fn clear_after(&mut self, apps: &[DesktopApp], visible_rows: usize) {
         let mut chars: Vec<char> = self.query.chars().collect();
         chars.truncate(self.cursor.min(chars.len()));
         self.replace_query(chars, apps, visible_rows);
     }
 
-    /// Ctrl+W: delete the word immediately before the caret.
     fn delete_word_before(&mut self, apps: &[DesktopApp], visible_rows: usize) {
         let mut chars: Vec<char> = self.query.chars().collect();
         let mut start = self.cursor.min(chars.len());
@@ -774,8 +776,6 @@ fn menu_rect(area: Rect, screen_width: u32, screen_height: u32) -> (i16, i16, u1
     )
 }
 
-/// Height that fits all current results, capped by the monitor. One empty row
-/// is kept so the prompt never collapses while a query has no matches.
 fn desired_height(result_count: usize, input_h: u32, row_h: u32, max_height: u32) -> u32 {
     let list_top = input_h.saturating_add(LIST_PADDING);
     let rows = result_count.max(1) as u32;
@@ -784,7 +784,6 @@ fn desired_height(result_count: usize, input_h: u32, row_h: u32, max_height: u32
     needed.clamp(minimum.min(max_height), max_height)
 }
 
-/// Linear blend of two 24-bit colours: `t = 0` is `base`, `t = 1` is `over`.
 fn mix(base: u32, over: u32, t: f32) -> u32 {
     let channel = |shift: u32| {
         let a = ((base >> shift) & 0xff) as f32;
@@ -794,13 +793,10 @@ fn mix(base: u32, over: u32, t: f32) -> u32 {
     (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
-/// Height of the input field for `font`.
 fn field_height(font: &FontSet) -> u32 {
     font.height + FIELD_PAD_Y * 2
 }
 
-/// Soften the four corners of a filled rectangle by repainting a few pixels
-/// with the colour underneath it.
 fn round_corners(
     pixels: &mut [u32],
     img_w: u32,
@@ -851,36 +847,15 @@ fn draw(
     let field_bg = mix(bg, colors.norm_fg, 0.09);
     let accent = colors.sel_bg & 0x00ff_ffff;
     let border = mix(colors.norm_border, accent, 0.6);
-    // `resize` alone only fills *new* elements. Without clearing first, text,
-    // caret and rows from the previous frame stay on screen.
+
     pixels.clear();
     pixels.resize(width as usize * height as usize, bg);
 
-    // Window outline.
     FontSet::fill_rect(pixels, width, height, 0, 0, width, 1, border);
-    FontSet::fill_rect(
-        pixels,
-        width,
-        height,
-        0,
-        height as i32 - 1,
-        width,
-        1,
-        border,
-    );
+    FontSet::fill_rect(pixels, width, height, 0, height as i32 - 1, width, 1, border);
     FontSet::fill_rect(pixels, width, height, 0, 0, 1, height, border);
-    FontSet::fill_rect(
-        pixels,
-        width,
-        height,
-        width as i32 - 1,
-        0,
-        1,
-        height,
-        border,
-    );
+    FontSet::fill_rect(pixels, width, height, width as i32 - 1, 0, 1, height, border);
 
-    // Input field: a slightly lighter rounded box with an accent edge.
     let pad = OUTER_PAD as i32;
     let field_w = width.saturating_sub(OUTER_PAD * 2);
     let field_h = field_height(font);
@@ -891,54 +866,22 @@ fn draw(
     let text_y = pad + FIELD_PAD_Y as i32;
     let prompt_x = pad + TEXT_INSET as i32;
     let prompt_width = font.text_width(prompt);
-    font.draw_text_at(
-        pixels, width, height, prompt_x, text_y, field_w, 0, prompt, dim,
-    );
+    font.draw_text_at(pixels, width, height, prompt_x, text_y, field_w, 0, prompt, dim);
 
-    // Result counter, right-aligned inside the field.
     let count = state.ranked.len().to_string();
     let count_width = font.text_width(&count);
     let count_x = pad + field_w as i32 - TEXT_INSET as i32 - count_width as i32;
-    font.draw_text_at(
-        pixels,
-        width,
-        height,
-        count_x,
-        text_y,
-        count_width + 2,
-        0,
-        &count,
-        dim,
-    );
+    font.draw_text_at(pixels, width, height, count_x, text_y, count_width + 2, 0, &count, dim);
 
     let query_x = prompt_x + prompt_width as i32 + 4;
     let query_width = (count_x - 12 - query_x).max(0) as u32;
-    font.draw_text_at(
-        pixels,
-        width,
-        height,
-        query_x,
-        text_y,
-        query_width,
-        0,
-        &state.query,
-        colors.sel_fg,
-    );
+    font.draw_text_at(pixels, width, height, query_x, text_y, query_width, 0, &state.query, colors.sel_fg);
+
     let caret_x = query_x + font.text_width(&state.prefix()) as i32;
     if caret_x < count_x - 8 {
-        FontSet::fill_rect(
-            pixels,
-            width,
-            height,
-            caret_x,
-            text_y,
-            2,
-            font.height,
-            colors.sel_fg,
-        );
+        FontSet::fill_rect(pixels, width, height, caret_x, text_y, 2, font.height, colors.sel_fg);
     }
 
-    // Result rows.
     let visible_rows = (height.saturating_sub(input_h + LIST_PADDING) / row_h) as usize;
     let item_h = row_h.saturating_sub(ROW_GAP);
     let item_w = width.saturating_sub(OUTER_PAD * 2);
@@ -948,65 +891,31 @@ fn draw(
 
     if state.ranked.is_empty() {
         font.draw_text_at(
-            pixels,
-            width,
-            height,
-            row_text_x,
-            input_h as i32 + text_dy,
-            row_text_w,
-            0,
-            "No matching entries",
-            dim,
+            pixels, width, height, row_text_x, input_h as i32 + text_dy, row_text_w, 0,
+            "No matching entries", dim,
         );
     }
-    for (row, &idx) in state
-        .ranked
-        .iter()
-        .skip(state.scroll)
-        .take(visible_rows)
-        .enumerate()
-    {
+
+    for (row, &idx) in state.ranked.iter().skip(state.scroll).take(visible_rows).enumerate() {
         let y = input_h as i32 + row as i32 * row_h as i32;
         let selected = state.scroll + row == state.selected;
-        let fg = if selected {
-            colors.sel_fg
-        } else {
-            colors.norm_fg
-        };
+        let fg = if selected { colors.sel_fg } else { colors.norm_fg };
         if selected {
             FontSet::fill_rect(pixels, width, height, pad, y, item_w, item_h, accent);
             round_corners(pixels, width, height, pad, y, item_w, item_h, bg);
         }
-        font.draw_text_at(
-            pixels,
-            width,
-            height,
-            row_text_x,
-            y + text_dy,
-            row_text_w,
-            0,
-            &apps[idx].name,
-            fg,
-        );
+        font.draw_text_at(pixels, width, height, row_text_x, y + text_dy, row_text_w, 0, &apps[idx].name, fg);
     }
 
-    // Slim scrollbar when the list is longer than the window.
     let total = state.ranked.len();
     if visible_rows > 0 && total > visible_rows {
         let track_h = (visible_rows as u32 * row_h).saturating_sub(ROW_GAP);
-        let thumb_h =
-            (track_h * visible_rows as u32 / total as u32).clamp(20.min(track_h), track_h);
+        let thumb_h = (track_h * visible_rows as u32 / total as u32).clamp(20.min(track_h), track_h);
         let travel = track_h - thumb_h;
         let max_scroll = (total - visible_rows).max(1) as u32;
         let thumb_y = input_h as i32 + (travel * state.scroll as u32 / max_scroll) as i32;
         FontSet::fill_rect(
-            pixels,
-            width,
-            height,
-            width as i32 - 6,
-            thumb_y,
-            3,
-            thumb_h,
+            pixels, width, height, width as i32 - 6, thumb_y, 3, thumb_h,
             mix(bg, colors.norm_fg, 0.35),
         );
     }
@@ -1015,12 +924,7 @@ fn draw(
         .as_ref()
         .is_none_or(|img| img.width() != width as u16 || img.height() != height as u16);
     if needs_buffer {
-        *image = Some(Image::allocate_native(
-            width as u16,
-            height as u16,
-            root_depth,
-            conn.setup(),
-        )?);
+        *image = Some(Image::allocate_native(width as u16, height as u16, root_depth, conn.setup())?);
     }
     let image = image.as_mut().expect("image buffer was just allocated");
     write_pixels(image, pixels.as_slice());
@@ -1047,8 +951,6 @@ fn menu_loop(
     let mut pixels = Vec::new();
     let mut image = None;
     let mut current_height = height;
-    let visible_rows =
-        (max_height.saturating_sub(input_h.saturating_add(LIST_PADDING)) / row_h) as usize;
 
     loop {
         let next_height = desired_height(state.ranked.len(), input_h, row_h, max_height);
@@ -1056,21 +958,15 @@ fn menu_loop(
             conn.configure_window(window, &ConfigureWindowAux::new().height(next_height))?;
             current_height = next_height;
         }
+        
+        // CRITICAL FIX: Calculate visible_rows dynamically based on current_height,
+        // not max_height. Otherwise, scrolling and page-down go out of bounds when
+        // the menu window shrinks.
+        let visible_rows = (current_height.saturating_sub(input_h.saturating_add(LIST_PADDING)) / row_h) as usize;
+
         draw(
-            conn,
-            gc,
-            window,
-            &mut image,
-            &mut pixels,
-            &state,
-            apps,
-            prompt,
-            font,
-            width,
-            current_height,
-            root_depth,
-            input_h,
-            row_h,
+            conn, gc, window, &mut image, &mut pixels, &state, apps, prompt, font,
+            width, current_height, root_depth, input_h, row_h,
         )?;
         conn.flush()?;
 
@@ -1078,70 +974,26 @@ fn menu_loop(
             Event::KeyPress(e) => {
                 let key_state = u16::from(e.state);
                 let clean = key_state & CLEANMASK;
-                // Caps Lock affects letters only; digits and punctuation must not
-                // turn into their shifted symbols.
                 let caps_letter = key_state & LOCK != 0
-                    && map
-                        .lookup(e.detail, 0)
-                        .and_then(char::from_u32)
-                        .is_some_and(char::is_alphabetic);
-                let level = if key_state & SHIFT != 0 || caps_letter {
-                    1
-                } else {
-                    0
-                };
-                let sym = map
-                    .lookup(e.detail, level)
-                    .or_else(|| map.lookup(e.detail, 0))
-                    .unwrap_or(0);
+                    && map.lookup(e.detail, 0).and_then(char::from_u32).is_some_and(char::is_alphabetic);
+                let level = if key_state & SHIFT != 0 || caps_letter { 1 } else { 0 };
+                let sym = map.lookup(e.detail, level).or_else(|| map.lookup(e.detail, 0)).unwrap_or(0);
 
                 if clean & CONTROL != 0 {
                     let handled = match sym {
-                        ASCII_U | 0x0055 => {
-                            state.clear_before(apps, visible_rows);
-                            true
-                        }
-                        ASCII_H | 0x0048 => {
-                            state.backspace(apps, visible_rows);
-                            true
-                        }
-                        ASCII_W | 0x0057 => {
-                            state.delete_word_before(apps, visible_rows);
-                            true
-                        }
-                        ASCII_K | 0x004b => {
-                            state.clear_after(apps, visible_rows);
-                            true
-                        }
-                        ASCII_A | 0x0041 => {
-                            state.move_cursor(i32::MIN);
-                            true
-                        }
-                        ASCII_E | 0x0045 => {
-                            state.move_cursor(i32::MAX);
-                            true
-                        }
-                        ASCII_N | 0x004e => {
-                            state.move_selection(1, visible_rows);
-                            true
-                        }
-                        ASCII_P | 0x0050 => {
-                            state.move_selection(-1, visible_rows);
-                            true
-                        }
-                        XK_HOME => {
-                            state.jump(0, visible_rows);
-                            true
-                        }
-                        XK_END => {
-                            state.jump(state.ranked.len().saturating_sub(1), visible_rows);
-                            true
-                        }
+                        ASCII_U | 0x0055 => { state.clear_before(apps, visible_rows); true }
+                        ASCII_H | 0x0048 => { state.backspace(apps, visible_rows); true }
+                        ASCII_W | 0x0057 => { state.delete_word_before(apps, visible_rows); true }
+                        ASCII_K | 0x004b => { state.clear_after(apps, visible_rows); true }
+                        ASCII_A | 0x0041 => { state.move_cursor(i32::MIN); true }
+                        ASCII_E | 0x0045 => { state.move_cursor(i32::MAX); true }
+                        ASCII_N | 0x004e => { state.move_selection(1, visible_rows); true }
+                        ASCII_P | 0x0050 => { state.move_selection(-1, visible_rows); true }
+                        XK_HOME => { state.jump(0, visible_rows); true }
+                        XK_END => { state.jump(state.ranked.len().saturating_sub(1), visible_rows); true }
                         _ => false,
                     };
-                    if handled {
-                        continue;
-                    }
+                    if handled { continue; }
                 }
 
                 match sym {
@@ -1162,9 +1014,7 @@ fn menu_loop(
                     XK_DOWN => state.move_selection(1, visible_rows),
                     XK_PAGE_UP => state.move_selection(-(visible_rows as i32), visible_rows),
                     XK_PAGE_DOWN => state.move_selection(visible_rows as i32, visible_rows),
-                    XK_TAB => {
-                        state.move_selection(if clean & SHIFT != 0 { -1 } else { 1 }, visible_rows)
-                    }
+                    XK_TAB => state.move_selection(if clean & SHIFT != 0 { -1 } else { 1 }, visible_rows),
                     _ => {
                         if clean & (CONTROL | MOD4) == 0 {
                             if let Some(c) = keysym_to_char(sym) {
@@ -1175,16 +1025,13 @@ fn menu_loop(
                 }
             }
             Event::ButtonPress(e) => {
-                // The pointer is grabbed, so clicks anywhere on screen arrive
-                // here. One outside the menu closes it, like Escape.
                 let inside = e.event == window
                     && e.event_x >= 0
                     && e.event_y >= 0
                     && i32::from(e.event_x) < width as i32
                     && i32::from(e.event_y) < current_height as i32;
-                if !inside {
-                    break;
-                }
+                if !inside { break; }
+
                 match e.detail {
                     1 => {
                         let y = i32::from(e.event_y);
@@ -1193,8 +1040,7 @@ fn menu_loop(
                             let row = state.scroll + offset as usize / row_h as usize;
                             let in_columns = i32::from(e.event_x) >= OUTER_PAD as i32
                                 && i32::from(e.event_x) < width as i32 - OUTER_PAD as i32;
-                            let inside_row =
-                                in_columns && offset % row_h < row_h.saturating_sub(ROW_GAP);
+                            let inside_row = in_columns && offset % row_h < row_h.saturating_sub(ROW_GAP);
                             if inside_row && row < state.ranked.len() {
                                 state.selected = row;
                                 apps[state.ranked[row]].launch();
@@ -1213,20 +1059,10 @@ fn menu_loop(
     Ok(())
 }
 
-/// Grab the keyboard for `window`. The shortcut that opened the menu is still
-/// held down when this process starts, and the WM's passive grab on it makes the
-/// first attempts fail with `AlreadyGrabbed`, so retry briefly and check the
-/// reply status instead of assuming the request worked.
 fn grab_keyboard(conn: &RustConnection, window: Window) -> bool {
     for _ in 0..40 {
         let status = conn
-            .grab_keyboard(
-                false,
-                window,
-                x11rb::CURRENT_TIME,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-            )
+            .grab_keyboard(false, window, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .map(|reply| reply.status);
@@ -1238,35 +1074,25 @@ fn grab_keyboard(conn: &RustConnection, window: Window) -> bool {
     false
 }
 
-/// Run the menu event loop. The caller supplies the focused monitor geometry
-/// so the window appears in the same place as the dmenu key it replaces.
 pub fn run(invocation: MenuInvocation) -> Result<()> {
-    let apps = match invocation.mode {
+    let mut apps = match invocation.mode {
         MenuMode::Apps => load_desktop_apps(),
         MenuMode::Commands => load_path_commands(),
     };
-    let mut apps = apps;
-    apps.sort_by(|a, b| name_order(&a.name, &b.name));
+    apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower).then_with(|| a.name.cmp(&b.name)));
 
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn.setup().roots[screen_num].clone();
     let root = screen.root;
     let area = invocation.geometry.unwrap_or_else(|| {
-        Rect::new(
-            0,
-            0,
-            u32::from(screen.width_in_pixels),
-            u32::from(screen.height_in_pixels),
-        )
+        Rect::new(0, 0, u32::from(screen.width_in_pixels), u32::from(screen.height_in_pixels))
     });
+
     let (x, y, width_u16, height_u16) = menu_rect(
-        area,
-        u32::from(screen.width_in_pixels),
-        u32::from(screen.height_in_pixels),
+        area, u32::from(screen.width_in_pixels), u32::from(screen.height_in_pixels),
     );
     let width = u32::from(width_u16);
     let max_height = u32::from(height_u16);
-
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(15.0))?;
     let row_h = font.height + ROW_PADDING * 2 + ROW_GAP;
     let input_h = OUTER_PAD * 2 + field_height(&font);
@@ -1275,94 +1101,40 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
     let previous_focus = conn.get_input_focus()?.reply()?;
     let gc = conn.generate_id()?;
     conn.create_gc(gc, root, &CreateGCAux::new())?;
+
     let window = conn.generate_id()?;
     conn.create_window(
-        screen.root_depth,
-        window,
-        root,
-        x,
-        y,
-        width_u16,
-        initial_height as u16,
-        0,
-        WindowClass::INPUT_OUTPUT,
-        screen.root_visual,
+        screen.root_depth, window, root, x, y, width_u16, initial_height as u16, 0,
+        WindowClass::INPUT_OUTPUT, screen.root_visual,
         &CreateWindowAux::new()
             .background_pixel(DEFAULT_CONFIG.colors.norm_bg)
             .override_redirect(1)
-            .event_mask(
-                EventMask::EXPOSURE
-                    | EventMask::KEY_PRESS
-                    | EventMask::BUTTON_PRESS
-                    | EventMask::STRUCTURE_NOTIFY,
-            ),
+            .event_mask(EventMask::EXPOSURE | EventMask::KEY_PRESS | EventMask::BUTTON_PRESS | EventMask::STRUCTURE_NOTIFY),
     )?;
-    conn.change_property(
-        PropMode::REPLACE,
-        window,
-        AtomEnum::WM_CLASS,
-        AtomEnum::STRING,
-        8,
-        MENU_WM_CLASS.len() as u32,
-        MENU_WM_CLASS,
-    )?;
-    conn.change_property(
-        PropMode::REPLACE,
-        window,
-        AtomEnum::WM_NAME,
-        AtomEnum::STRING,
-        8,
-        MENU_TITLE.len() as u32,
-        MENU_TITLE,
-    )?;
+
+    conn.change_property(PropMode::REPLACE, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 8, MENU_WM_CLASS.len() as u32, MENU_WM_CLASS)?;
+    conn.change_property(PropMode::REPLACE, window, AtomEnum::WM_NAME, AtomEnum::STRING, 8, MENU_TITLE.len() as u32, MENU_TITLE)?;
     conn.map_window(window)?;
-    conn.configure_window(
-        window,
-        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-    )?;
+    conn.configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+
     if !grab_keyboard(&conn, window) {
         eprintln!("dwm-rs menu: could not grab the keyboard; typing may not reach the menu");
     }
     conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)?;
-    // Grab the pointer too (owner_events: clicks inside still reach the menu
-    // window normally) so that a click outside can close the menu.
     conn.grab_pointer(
-        true,
-        window,
-        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
-        GrabMode::ASYNC,
-        GrabMode::ASYNC,
-        x11rb::NONE,
-        x11rb::NONE,
-        x11rb::CURRENT_TIME,
-    )
-    .ok();
+        true, window, EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+        GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, x11rb::NONE, x11rb::CURRENT_TIME,
+    ).ok();
     conn.flush()?;
 
     let result = menu_loop(
-        &conn,
-        gc,
-        window,
-        &apps,
-        invocation.mode.prompt(),
-        &font,
-        &keymap(&conn)?,
-        width,
-        initial_height,
-        screen.root_depth,
-        input_h,
-        row_h,
-        max_height,
+        &conn, gc, window, &apps, invocation.mode.prompt(), &font, &keymap(&conn)?,
+        width, initial_height, screen.root_depth, input_h, row_h, max_height,
     );
 
     conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
     conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
-    conn.set_input_focus(
-        previous_focus.revert_to,
-        previous_focus.focus,
-        x11rb::CURRENT_TIME,
-    )
-    .ok();
+    conn.set_input_focus(previous_focus.revert_to, previous_focus.focus, x11rb::CURRENT_TIME).ok();
     conn.flush().ok();
     result
 }
@@ -1374,18 +1146,13 @@ mod tests {
     #[test]
     fn parses_cli() {
         let args = vec![
-            "--menu".to_owned(),
-            "apps".to_owned(),
-            "--geometry".to_owned(),
-            "10,20,400,500".to_owned(),
+            "--menu".to_owned(), "apps".to_owned(),
+            "--geometry".to_owned(), "10,20,400,500".to_owned(),
         ];
         let invocation = parse_cli(&args).unwrap().unwrap();
         assert_eq!(invocation.mode, MenuMode::Apps);
         assert_eq!(invocation.geometry, Some(Rect::new(10, 20, 400, 500)));
-        assert_eq!(
-            parse_cli(&["--commands".to_owned()]).unwrap().unwrap().mode,
-            MenuMode::Commands
-        );
+        assert_eq!(parse_cli(&["--commands".to_owned()]).unwrap().unwrap().mode, MenuMode::Commands);
         assert!(parse_cli(&["--wm".to_owned()]).is_none());
     }
 
@@ -1411,8 +1178,7 @@ Terminal=false
     fn skips_hidden_non_app_and_try_exec_failures() {
         let hidden = "[Desktop Entry]\nName=Hidden\nExec=hidden\nHidden=true\n";
         assert!(parse_desktop_entry(hidden).is_none());
-        let missing =
-            "[Desktop Entry]\nName=Missing\nExec=missing\nTryExec=definitely-not-a-real-binary\n";
+        let missing = "[Desktop Entry]\nName=Missing\nExec=missing\nTryExec=definitely-not-a-real-binary\n";
         assert!(parse_desktop_entry(missing).is_none());
         let panel = "[Desktop Entry]\nType=Application\nName=Panel\nExec=panel\nNoDisplay=true\n";
         assert!(parse_desktop_entry(panel).is_none());
@@ -1434,10 +1200,16 @@ Terminal=false
 
     #[test]
     fn fuzzy_score_prefers_prefix_matches() {
-        let prefix = fuzzy_score("Firefox Web Browser", "fir").unwrap();
-        let middle = fuzzy_score("Firefox Web Browser", "web").unwrap();
+        let fir: Vec<char> = "fir".chars().collect();
+        let web: Vec<char> = "web".chars().collect();
+        let firefox: Vec<char> = "firefox web browser".chars().collect();
+        
+        let prefix = fuzzy_score(&firefox, &fir).unwrap();
+        let middle = fuzzy_score(&firefox, &web).unwrap();
         assert!(prefix > middle);
-        assert!(fuzzy_score("Firefox", "zzz").is_none());
+        
+        let zzz: Vec<char> = "zzz".chars().collect();
+        assert!(fuzzy_score(&firefox, &zzz).is_none());
     }
 
     #[test]
@@ -1454,7 +1226,7 @@ Terminal=false
             DesktopApp::new("zebra".into(), "z".into(), "zebra".into(), false),
             DesktopApp::new("alpha".into(), "a".into(), "alpha".into(), false),
         ];
-        let ranked = ranked_indices(&apps, "");
+        let ranked = ranked_indices(&apps, &[]);
         assert_eq!(ranked, vec![1, 0]);
     }
 
@@ -1484,7 +1256,7 @@ Terminal=false
             DesktopApp::new("alpha".into(), "a".into(), "alpha".into(), false),
             DesktopApp::new("Beta".into(), "b".into(), "beta".into(), false),
         ];
-        assert_eq!(ranked_indices(&apps, ""), vec![1, 2, 0]);
+        assert_eq!(ranked_indices(&apps, &[]), vec![1, 2, 0]);
     }
 
     #[test]
@@ -1517,7 +1289,6 @@ Terminal=false
         state.insert('r', &[], 1);
         assert_eq!(state.query, "fri");
         assert_eq!(state.prefix(), "fr");
-
         state.backspace(&[], 1);
         assert_eq!(state.query, "fi");
         state.move_cursor(i32::MAX);

@@ -37,6 +37,7 @@ impl Rect {
 
 pub const NUM_TAGS: usize = 9;
 pub const TAGMASK: u32 = (1u32 << NUM_TAGS) - 1;
+
 /// The tag mask used by `view`/`tag` with argument 0: "all tags".
 pub const ALL_TAGS: u32 = TAGMASK;
 
@@ -49,30 +50,34 @@ pub const fn normalise_tags(mask: u32) -> u32 {
     }
 }
 
+/// Clamp without panicking. If `lo > hi` the upper bound wins; callers should
+/// still pass ordered bounds, but a misconfiguration must never crash the WM.
 pub const fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
-    if v < lo {
-        lo
-    } else if v > hi {
-        hi
-    } else {
-        v
-    }
+    let v = if v < lo { lo } else { v };
+    if v > hi { hi } else { v }
 }
 
-pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
-    v.clamp(lo, hi)
+/// Same contract as [`clamp_u32`]; `i32::clamp` panics on inverted bounds.
+pub const fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    let v = if v < lo { lo } else { v };
+    if v > hi { hi } else { v }
 }
 
-/// Split `area` into `n` columns of at most `count` pixels each.
+/// Split `total` into `n` parts that differ by at most 1 and sum to `total`.
 /// Used by tests and by the tile layout to avoid rounding drift.
+///
+/// The distribution is computed in `u64` so it stays lossless even for
+/// `n > u32::MAX` (the old `n.min(u32::MAX)` cast broke the sum invariant).
 pub fn split_evenly(total: u32, n: usize) -> Vec<u32> {
     if n == 0 {
         return Vec::new();
     }
-    let n_u32 = n.min(u32::MAX as usize) as u32;
-    let base = total / n_u32;
-    let rem = total % n_u32;
-    (0..n).map(|i| base + u32::from((i as u32) < rem)).collect()
+    let n64 = n as u64;
+    let base = u64::from(total) / n64;
+    let rem = u64::from(total) % n64;
+    (0..n)
+        .map(|i| (base + u64::from((i as u64) < rem)) as u32)
+        .collect()
 }
 
 #[cfg(test)]
@@ -105,6 +110,20 @@ mod tests {
                 assert_eq!(parts.iter().sum::<u32>(), total);
             }
         }
+    }
+
+    #[test]
+    fn even_split_more_parts_than_pixels() {
+        let parts = split_evenly(3, 10);
+        assert_eq!(parts.iter().sum::<u32>(), 3);
+        assert!(parts.iter().all(|&p| p <= 1));
+    }
+
+    #[test]
+    fn clamps_never_panic_on_inverted_bounds() {
+        assert_eq!(clamp_u32(5, 10, 2), 2);
+        assert_eq!(clamp_i32(5, 10, 2), 2);
+        assert_eq!(clamp_i32(-5, -10, 10), -5);
     }
 
     #[test]

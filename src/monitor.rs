@@ -9,7 +9,7 @@ use crate::util::{Rect, NUM_TAGS, TAGMASK};
 pub(crate) type RestackSignature = (bool, Option<usize>, Vec<usize>, Window, bool);
 
 /// Settings every workspace (tag) keeps for itself, as in dwm's `pertag` patch.
-/// The matching fields on [`Monitor`] always hold the *active* workspace's
+/// The matching fields on [`Monitor`] always hold the active workspace's
 /// values; they are saved here when leaving it and restored when entering one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TagSettings {
@@ -170,19 +170,21 @@ impl Monitor {
         let full_y = self.full_geometry.y as i64;
         let full_h = self.full_geometry.h as i64;
         let bh = bar_height as i64;
+        
         let bar_y = if top_bar {
             full_y
         } else {
             full_y + full_h - bh
         };
         self.bar_y = bar_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-
         self.geometry = self.full_geometry;
+        
         if self.showbar {
             if top_bar {
                 let next_y = full_y + bh;
                 self.geometry.y = next_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
             }
+            // Safety clamp: prevent underflow if bar_height > monitor height
             self.geometry.h = self.geometry.h.saturating_sub(bar_height);
         }
     }
@@ -245,11 +247,9 @@ mod tests {
     fn every_workspace_keeps_its_own_settings() {
         let mut m = Monitor::new(0, Rect::new(0, 0, 800, 600), 1);
         m.init_per_tag();
-
         // Tag 1: three masters, monocle.
         m.master_count = 3;
         m.set_layout_kind(LayoutKind::Monocle);
-
         // Tag 2 starts from the defaults, untouched by tag 1.
         m.selected_tags = 1 << 1;
         m.switch_tag_settings();
@@ -257,7 +257,6 @@ mod tests {
         assert_eq!(m.layout(), LayoutKind::Tile);
         m.master_factor = 0.7;
         m.showbar = false;
-
         // Back on tag 1 everything is as it was left, including the bar.
         m.selected_tags = 1;
         assert!(m.switch_tag_settings());
@@ -265,7 +264,6 @@ mod tests {
         assert_eq!(m.layout(), LayoutKind::Monocle);
         assert!((m.master_factor - 0.5).abs() < 1e-6);
         assert!(m.showbar);
-
         m.selected_tags = 1 << 1;
         assert!(m.switch_tag_settings());
         assert!((m.master_factor - 0.7).abs() < 1e-6);

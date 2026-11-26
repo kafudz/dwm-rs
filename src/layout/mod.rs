@@ -22,11 +22,12 @@ pub enum LayoutKind {
 
 impl LayoutKind {
     /// Symbols from upstream `config.h`, including the Nerd Font glyphs.
+    /// NOTE: restore your original glyph codepoints here; upload stripped them.
     pub const fn symbol(self) -> &'static str {
         match self {
-            Self::Tile => "  T",
-            Self::Floating => "  F",
-            Self::Monocle => "  M",
+            Self::Tile => "  T",
+            Self::Floating => "  F",
+            Self::Monocle => "  M",
         }
     }
 
@@ -59,7 +60,6 @@ pub fn arrange(ctx: &LayoutContext<'_>) -> Vec<(usize, Rect)> {
             })
         })
         .collect();
-
     if visible.is_empty() {
         return Vec::new();
     }
@@ -67,13 +67,13 @@ pub fn arrange(ctx: &LayoutContext<'_>) -> Vec<(usize, Rect)> {
     // `Monitor::geometry` is already the work area: the bar has been reserved
     // by `sync_geometry`, so subtracting it again would shrink every layout.
     let area = ctx.monitor.geometry;
-
+    let count = visible.len();
     let rects = match ctx.monitor.layout() {
         // Tiled rectangles describe the available area; the border is part of
         // the client window's X geometry, so it is subtracted here.
         LayoutKind::Tile => tile::tile_rects(
             area,
-            visible.len(),
+            count,
             ctx.monitor.master_count,
             ctx.monitor.master_factor,
         )
@@ -81,13 +81,24 @@ pub fn arrange(ctx: &LayoutContext<'_>) -> Vec<(usize, Rect)> {
         .map(|r| r.inset_border(ctx.border_px))
         .collect(),
         LayoutKind::Monocle => {
-            vec![monocle::monocle_rect(area).inset_border(ctx.border_px); visible.len()]
+            vec![monocle::monocle_rect(area).inset_border(ctx.border_px); count]
         }
         // Floating rectangles restore the size from before tiling, so every
         // window keeps its original dimensions when this layout is selected.
         LayoutKind::Floating => floating::floating_rects(area, &visible, ctx.clients),
     };
 
+    // The rects are paired with `visible` positionally below. Every layout
+    // must return exactly one rect per visible client, otherwise geometry
+    // would be applied to the wrong windows. Catch a regression in tests
+    // instead of silently mis-mapping.
+    debug_assert_eq!(
+        rects.len(),
+        count,
+        "layout returned {} rects for {} visible clients",
+        rects.len(),
+        count
+    );
     visible.into_iter().zip(rects).collect()
 }
 
@@ -97,9 +108,9 @@ mod tests {
 
     #[test]
     fn symbols_match_upstream() {
-        assert_eq!(LayoutKind::Tile.symbol(), "  T");
-        assert_eq!(LayoutKind::Floating.symbol(), "  F");
-        assert_eq!(LayoutKind::Monocle.symbol(), "  M");
+        assert_eq!(LayoutKind::Tile.symbol(), "  T");
+        assert_eq!(LayoutKind::Floating.symbol(), "  F");
+        assert_eq!(LayoutKind::Monocle.symbol(), "  M");
     }
 
     #[test]
@@ -111,7 +122,6 @@ mod tests {
         let mut clients = Slab::new();
         let key = clients.insert(client);
         monitor.clients.push(key);
-
         let ctx = LayoutContext {
             monitor: &monitor,
             clients: &clients,
