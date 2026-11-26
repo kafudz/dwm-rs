@@ -361,7 +361,7 @@ fn handle_button(
         }
         if region == Click::WinTitle {
             let symbol = wm.monitors[idx].layout().symbol();
-            let sw = wm.bar.workspace_text_width(symbol) + lrpad;
+            let sw = wm.bar.layout_text_width(symbol) + wm.bar.layout_lrpad();
             let left_end = cursor + sw as i32;
             if x < left_end {
                 region = Click::LayoutSymbol;

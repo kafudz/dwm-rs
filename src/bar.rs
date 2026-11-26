@@ -36,6 +36,18 @@ pub const BAR_WM_CLASS: &[u8] = b"dwm\0dwm\0";
 /// Upstream `STATUSGAP` from `dwm.c`.
 pub const STATUS_GAP: u32 = 12;
 
+/// Width of `text` rendered as uniform icon cells. Whitespace only separates
+/// icons, so runs of spaces do not add extra width.
+fn status_icons_width_for(text: &str, box_w: u32, gap: u32) -> u32 {
+    let count = text.chars().filter(|c| !c.is_whitespace()).count() as u32;
+    if count == 0 {
+        return 0;
+    }
+    count
+        .saturating_mul(box_w)
+        .saturating_add(count.saturating_sub(1).saturating_mul(gap))
+}
+
 pub struct Bar {
     pub gc: Gcontext,
     /// Main font, used for the clock/status text and the bar height.
@@ -161,6 +173,85 @@ impl Bar {
         self.layout_font().text_width(text)
     }
 
+    /// Padding for layout icons, which may use their own size.
+    pub fn layout_lrpad(&self) -> u32 {
+        self.layout_font().height
+    }
+
+    /// Side length of one uniform cell in the compact status icon cluster.
+    /// Derived from the bar height: bigger than the text, but still inset from
+    /// the bar edges and never taller than the bar itself.
+    fn status_icon_box(&self) -> u32 {
+        let bar = self.height.max(1);
+        bar.saturating_sub(8).max(16).min(bar)
+    }
+
+    /// Gap between two compact status icon cells.
+    fn status_icon_gap(&self) -> u32 {
+        (self.status_icon_box() / 4).max(3)
+    }
+
+    /// Horizontal padding around the compact status icon cluster.
+    fn status_icon_pad(&self) -> u32 {
+        (self.status_icon_box() / 8).max(2)
+    }
+
+    /// Width of the compact status icon cluster. Whitespace in `text` only
+    /// separates icons; it is collapsed so every icon gets the same cell.
+    pub fn status_icons_width(&self, text: &str) -> u32 {
+        if !cfg!(feature = "text") {
+            return 0;
+        }
+        let content = status_icons_width_for(text, self.status_icon_box(), self.status_icon_gap());
+        if content == 0 {
+            0
+        } else {
+            content.saturating_add(self.status_icon_pad().saturating_mul(2))
+        }
+    }
+
+    /// Right-aligned span `(x, width)` of the compact status icon cluster.
+    /// The cluster stays on the right, immediately left of the tray/status
+    /// area. `None` when there is no icon text or it would start left of the
+    /// bar.
+    pub fn network_span(&self, right: i32, text: &str) -> Option<(i32, u32)> {
+        let w = self.status_icons_width(text);
+        if w == 0 {
+            return None;
+        }
+        let x = right.saturating_sub(w as i32);
+        (x >= 0).then_some((x, w))
+    }
+
+    /// Draw the compact status icons in uniform cells, vertically centred.
+    fn draw_status_icons(
+        &self,
+        pixels: &mut [u32],
+        width: u32,
+        height: u32,
+        x: i32,
+        text: &str,
+        fg: u32,
+    ) {
+        let box_w = self.status_icon_box();
+        let gap = self.status_icon_gap();
+        let y = (height.saturating_sub(box_w) / 2) as i32;
+        let mut cx = x.saturating_add(self.status_icon_pad() as i32);
+        let mut first = true;
+        for c in text.chars() {
+            if c.is_whitespace() {
+                continue;
+            }
+            if !first {
+                cx = cx.saturating_add(gap as i32);
+            }
+            self.workspace_font()
+                .draw_icon_fitted(pixels, width, height, cx, y, box_w, box_w, c, fg);
+            cx = cx.saturating_add(box_w as i32);
+            first = false;
+        }
+    }
+
     /// Horizontal span `(x, width)` of the clock box, centred on a bar of
     /// `full_width` pixels. `None` when there is no clock text. The box is the
     /// text plus `lrpad`, like every other bar label.
@@ -174,21 +265,6 @@ impl Bar {
             .saturating_add(self.workspace_lrpad());
         let x = (full_width.saturating_sub(w) / 2) as i32;
         Some((x, w))
-    }
-
-    /// Box `(x, width)` of the network icon, right-aligned so that it ends at
-    /// `right`. `None` when there is no icon or it would start left of the bar.
-    /// The status icons (network, volume, battery) use the same Nerd Font face
-    /// and size as the clock and the workspace labels.
-    pub fn network_span(&self, right: i32, text: &str) -> Option<(i32, u32)> {
-        if text.is_empty() || !cfg!(feature = "text") {
-            return None;
-        }
-        let w = self
-            .workspace_text_width(text)
-            .saturating_add(self.workspace_lrpad());
-        let x = right.saturating_sub(w as i32);
-        (x >= 0).then_some((x, w))
     }
 
     pub fn create_window(
@@ -382,6 +458,7 @@ impl Bar {
         };
         let gap = config.status_gap.min(width) as i32;
         let status_x = (width as i32 - status_reserved as i32 - gap).max(x);
+
         if status_x > x {
             FontSet::fill_rect(
                 &mut pixels,
@@ -409,20 +486,13 @@ impl Bar {
             );
         }
 
-        // Network icon: right-aligned just left of the tray / status area.
+        // Compact status icons: right-aligned just left of the tray/status
+        // area. Each glyph is scaled into the same square cell, so the icons
+        // all have the same size regardless of their natural ink bounds.
         let mut right_limit = status_x;
         if let Some((nx, nw)) = network_span.filter(|&(nx, _)| nx >= x) {
-            text_box(
-                &mut pixels,
-                nx,
-                nw,
-                network_text,
-                c.norm_fg,
-                c.norm_bg,
-                false,
-                wfont,
-                wlrpad,
-            );
+            FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
+            self.draw_status_icons(&mut pixels, width, height, nx, network_text, c.norm_fg);
             right_limit = right_limit.min(nx);
         }
 
@@ -586,6 +656,17 @@ mod tests {
         let font = FontSet::load(config.layout_font).expect("layout font must be loadable");
         assert!((font.size() - 14.0).abs() < 0.01);
         assert!(font.text_width("T") > 0);
+    }
+
+    #[test]
+    fn status_icon_cells_are_uniform_and_compact() {
+        assert_eq!(status_icons_width_for("", 20, 5), 0);
+        assert_eq!(status_icons_width_for("   ", 20, 5), 0);
+        assert_eq!(status_icons_width_for("A", 20, 5), 20);
+        assert_eq!(status_icons_width_for("A B", 20, 5), 45);
+        // Runs of whitespace are collapsed: two spaces do not widen the gap.
+        assert_eq!(status_icons_width_for("A  B", 20, 5), 45);
+        assert_eq!(status_icons_width_for("A B C D", 20, 5), 95);
     }
 
     #[test]

@@ -30,12 +30,13 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
 - Clock in the centre of the bar (refreshed once a minute); a left click opens
   a native month-calendar popup (`dwm-rs --calendar`; arrows/PageUp/PageDown
   change month, Up/Down year, Home/`t` today, Escape or a click outside closes)
-- Network status icon at the right of the bar, left of the tray (Wi-Fi, wired,
-  connecting or offline glyph; polled every 5 s off the WM thread); a left
-  click opens a popup
-  with devices, nearby Wi-Fi networks and an "Edit connections" action
-  (`nm-connection-editor`). Needs NetworkManager's `nmcli`; without it the
-  label falls back to `/sys/class/net`
+- Compact status icons at the right of the bar, left of the tray: network
+  (Wi-Fi, wired, connecting or offline), volume, brightness and battery. They
+  are drawn in uniform square cells sized from the bar height, so every icon
+  matches. The network glyph is polled every 5 s off the WM thread; a left
+  click opens a popup with devices, nearby Wi-Fi networks and an "Edit
+  connections" action (`nm-connection-editor`). Needs NetworkManager's
+  `nmcli`; without it the label falls back to `/sys/class/net`
 - Systray/XEmbed: `_NET_SYSTEM_TRAY_S0` ownership, `MANAGER` announcement,
   XEmbed dock requests, icon reparenting/layout, pinning/spacing/icon-size
   options. The tray ends immediately before the volume status icon in the

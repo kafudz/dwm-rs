@@ -37,6 +37,12 @@ struct Glyph {
     pixels: Vec<u8>,
 }
 
+/// Cache key for a fitted icon: glyph, cell width and cell height.
+type IconKey = (char, u32, u32);
+/// Cached glyph bitmaps. `None` records a glyph that is missing from the face.
+type GlyphCache = HashMap<char, Option<Rc<Glyph>>>;
+type IconCache = HashMap<IconKey, Option<Rc<Glyph>>>;
+
 /// Upper bound on cached glyphs. Titles and status text can contain arbitrary
 /// Unicode, so an unbounded cache would be a slow memory leak in a long-running
 /// window manager. Cleared wholesale when the limit is reached.
@@ -51,7 +57,11 @@ pub struct FontSet {
     /// Equivalent of Xft's `font->ascent`, used for the baseline.
     pub ascent: i32,
     /// Shared glyphs: cache hits must not copy the rasterised bitmap.
-    cache: RefCell<HashMap<char, Option<Rc<Glyph>>>>,
+    cache: RefCell<GlyphCache>,
+    /// Scaled icon bitmaps keyed by glyph and target cell size. Status icons
+    /// are redrawn on every bar frame, so rasterising them each time would
+    /// waste CPU; this keeps the scaled versions hot.
+    icon_cache: RefCell<IconCache>,
 }
 
 impl FontSet {
@@ -130,7 +140,7 @@ impl FontSet {
         if fonts.is_empty() {
             return Err(anyhow!("failed to rasterise font {pattern:?}"));
         }
-        
+
         // Derive the same three numbers Xft exposes: ascent, descent and the
         // line height used by `drw->fonts->h` in upstream's bar code.
         // Use standard ASCII with ascenders/descenders since Nerd Font glyphs
@@ -158,6 +168,7 @@ impl FontSet {
             height: line_h,
             ascent: ascent_i32,
             cache: RefCell::new(HashMap::new()),
+            icon_cache: RefCell::new(HashMap::new()),
         })
     }
 
@@ -332,6 +343,82 @@ impl FontSet {
         right.clamp(i32::MIN as i64, i32::MAX as i64) as i32
     }
 
+    /// Draw a single glyph scaled to fit inside a `box_w` x `box_h` cell and
+    /// centred in it. Used for the compact status icons so every icon has the
+    /// same visual size regardless of its natural ink bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_icon_fitted(
+        &self,
+        buf: &mut [u32],
+        img_w: u32,
+        img_h: u32,
+        x: i32,
+        y: i32,
+        box_w: u32,
+        box_h: u32,
+        c: char,
+        fg: u32,
+    ) {
+        if box_w == 0 || box_h == 0 {
+            return;
+        }
+        let key = (c, box_w, box_h);
+        let cached = self.icon_cache.borrow().get(&key).cloned();
+        let scaled = match cached {
+            Some(glyph) => glyph,
+            None => {
+                let found = self.fonts.iter().find_map(|font| {
+                    if font.lookup_glyph_index(c) == 0 {
+                        return None;
+                    }
+                    // Probe at a large size: fontdue rounds metrics to whole
+                    // pixels, so measuring at the small display size makes the
+                    // scale estimate coarse and the final icon a pixel or two
+                    // short of the cell.
+                    let probe = 100.0f32;
+                    let base = font.metrics(c, probe);
+                    if base.width == 0 || base.height == 0 {
+                        return None;
+                    }
+                    // Scale the ink box, not the advance, so icons with a
+                    // smaller natural height still fill the same cell. Leave a
+                    // one-pixel margin so rasterisation rounding cannot make a
+                    // glyph spill into its neighbour.
+                    let target_w = box_w.saturating_sub(1).max(1) as f32;
+                    let target_h = box_h.saturating_sub(1).max(1) as f32;
+                    let scale = (target_w / base.width as f32)
+                        .min(target_h / base.height as f32)
+                        .max(0.01);
+                    let px = (probe * scale).max(1.0);
+                    let (metrics, pixels) = font.rasterize(c, px);
+                    (metrics.width > 0 && metrics.height > 0)
+                        .then(|| Rc::new(Glyph { metrics, pixels }))
+                });
+                let mut cache = self.icon_cache.borrow_mut();
+                if cache.len() >= MAX_CACHED_GLYPHS {
+                    cache.clear();
+                }
+                cache.insert(key, found.clone());
+                found
+            }
+        };
+        let Some(glyph) = scaled else { return };
+        let m = &glyph.metrics;
+        let left = x as i64 + (box_w as i64 - m.width as i64) / 2;
+        let top = y as i64 + (box_h as i64 - m.height as i64) / 2;
+        Self::blit_bitmap(
+            buf,
+            img_w,
+            img_h,
+            left,
+            top,
+            m.width,
+            m.height,
+            &glyph.pixels,
+            fg,
+        );
+    }
+
     fn blit(
         &self,
         buf: &mut [u32],
@@ -348,19 +435,45 @@ impl FontSet {
         // fontdue's y axis points up: the bitmap's bottom edge sits `ymin`
         // above the baseline, so in screen coordinates (y down) it is `- ymin`.
         let top = baseline - m.ymin as i64 - m.height as i64;
+        Self::blit_bitmap(
+            buf,
+            img_w,
+            img_h,
+            left,
+            top,
+            m.width,
+            m.height,
+            &glyph.pixels,
+            fg,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_bitmap(
+        buf: &mut [u32],
+        img_w: u32,
+        img_h: u32,
+        left: i64,
+        top: i64,
+        width: usize,
+        height: usize,
+        pixels: &[u8],
+        fg: u32,
+    ) {
         let iw = img_w as i64;
         let ih = img_h as i64;
-        for row in 0..m.height {
+        let fg = fg & 0x00ff_ffff;
+        for row in 0..height {
             let py = top + row as i64;
             if py < 0 || py >= ih {
                 continue;
             }
-            for col in 0..m.width {
+            for col in 0..width {
                 let px = left + col as i64;
                 if px < 0 || px >= iw {
                     continue;
                 }
-                let Some(&alpha_u8) = glyph.pixels.get(row * m.width + col) else {
+                let Some(&alpha_u8) = pixels.get(row * width + col) else {
                     continue;
                 };
                 let alpha = alpha_u8 as u32;
@@ -419,6 +532,66 @@ mod tests {
         if let Ok(font) = FontSet::load_sized("JetBrainsMono Nerd Font:size=12", Some(16.0)) {
             assert!((font.size() - 16.0).abs() < f32::EPSILON);
             assert!(font.height >= 16);
+        }
+    }
+
+    #[test]
+    fn fitted_icons_fill_their_cell_and_are_cached() {
+        if let Ok(font) = FontSet::load("JetBrainsMono Nerd Font:size=14") {
+            let (w, h) = (32usize, 32usize);
+            let ink = |c: char| {
+                let mut buf = vec![0u32; w * h];
+                font.draw_icon_fitted(&mut buf, w as u32, h as u32, 6, 6, 20, 20, c, 0x00ff_ffff);
+                let mut min = (w, h);
+                let mut max = (0usize, 0usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        if buf[y * w + x] != 0 {
+                            min = (min.0.min(x), min.1.min(y));
+                            max = (max.0.max(x), max.1.max(y));
+                        }
+                    }
+                }
+                (max.0 + 1 - min.0, max.1 + 1 - min.1)
+            };
+            // Two icons with different natural ink heights must both scale up
+            // to the same 20px cell.
+            for c in ['\u{f05a9}', '\u{f057e}', '\u{f05a8}', '\u{f0079}'] {
+                let (iw, ih) = ink(c);
+                assert!(
+                    iw.max(ih) >= 19 && iw.max(ih) <= 20,
+                    "icon {c:?} did not fill its cell: {iw}x{ih}"
+                );
+            }
+            // A second draw of the same glyph reuses the cached bitmap.
+            let first = font
+                .icon_cache
+                .borrow()
+                .get(&('\u{f05a9}', 20, 20))
+                .cloned()
+                .expect("first draw must cache the scaled icon");
+            let mut buf = vec![0u32; w * h];
+            font.draw_icon_fitted(
+                &mut buf,
+                w as u32,
+                h as u32,
+                6,
+                6,
+                20,
+                20,
+                '\u{f05a9}',
+                0x00ff_ffff,
+            );
+            let second = font
+                .icon_cache
+                .borrow()
+                .get(&('\u{f05a9}', 20, 20))
+                .cloned()
+                .expect("second draw must reuse the cache");
+            assert!(Rc::ptr_eq(
+                first.as_ref().expect("cached icon"),
+                second.as_ref().expect("cached icon")
+            ));
         }
     }
 
