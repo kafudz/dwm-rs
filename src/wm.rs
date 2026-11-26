@@ -138,6 +138,13 @@ impl Wm {
         .map_err(|_| anyhow!("another window manager is already running"))?;
 
         let atoms = Atoms::new(&conn)?;
+        // Keep the last published icon sequence visible immediately on a WM
+        // restart. The status ticker republishes it shortly afterwards, but
+        // the bar must not start with an empty (and therefore unclickable)
+        // status-icon region while that background connection is starting.
+        let initial_network_text = atoms
+            .get_text_opt(&conn, root, atoms.network_status)
+            .unwrap_or_default();
 
         // Upstream `setup()` gives the root window a left_ptr cursor; without
         // one the pointer can be invisible. The core "cursor" font needs no
@@ -258,7 +265,7 @@ impl Wm {
             panel_snapshot: Vec::new(),
             popup_grab: false,
             clock_text: crate::clock::clock_text(),
-            network_text: String::new(),
+            network_text: initial_network_text,
         };
         crate::clock::spawn_ticker(
             root,
@@ -2093,9 +2100,16 @@ impl Wm {
             .get_text_opt(&self.conn, self.root, self.atoms.network_status)
             .unwrap_or_default();
         if text == self.network_text {
+            // A previous tray manager may still own the selection for a short
+            // time while the old WM connection is being torn down by exec.
+            // The ticker heartbeat gives us another chance to acquire it.
+            if self.systray.as_ref().is_some_and(|tray| tray.failed) {
+                self.refresh_systray().ok();
+            }
             return;
         }
         self.network_text = text;
+        self.refresh_systray().ok();
         self.draw_all_bars();
     }
 
@@ -2582,6 +2596,17 @@ impl Wm {
     pub fn refresh_systray(&mut self) -> Result<()> {
         if !cfg!(feature = "systray") {
             return Ok(());
+        }
+        // On a fast `exec` restart the previous X connection can take a short
+        // moment to release _NET_SYSTEM_TRAY_S0. Do not leave the tray
+        // permanently disabled after one failed startup attempt: the status
+        // ticker heartbeat calls this method again and lets us retry.
+        if self.systray.as_ref().is_some_and(|tray| tray.failed) {
+            match Systray::start(&self.conn, &self.atoms, self.root, self.config) {
+                Ok(Some(tray)) => self.systray = Some(tray),
+                Ok(None) => self.systray = None,
+                Err(error) => tracing::warn!("could not retry system tray startup: {error}"),
+            }
         }
         let target = self.systray.as_ref().and_then(|tray| {
             tray.target_monitor_index(&self.monitors, self.focused_monitor, self.config)

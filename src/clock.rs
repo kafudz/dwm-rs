@@ -63,29 +63,53 @@ fn unix_secs() -> u64 {
 }
 
 /// Start a detached thread that drives the bar's periodic updates. It owns
-/// its own X connection and exits quietly if that connection dies.
+/// its own X connection and reconnects if the X server or connection restarts.
 ///
-/// * Every [`POLL_SECS`] it polls the network status (this may block on
-///   `nmcli`, which is why it does not run on the WM thread) and, when the
-///   label changed, publishes it as a UTF-8 property `network_atom` on the
-///   root window.
+/// * Every [`POLL_SECS`] it polls the network status off the WM thread and
+///   republishes the value on the root window. Publishing even an unchanged
+///   value acts as a heartbeat: a WM that has just restarted can resynchronise
+///   its bar from the cached property, and a previously failed tray can retry
+///   acquiring the selection.
 /// * At every minute boundary, and once at start, it touches `tick_atom`.
 ///
 /// The WM already selects `PropertyChange` on the root, so either property
-/// notification wakes its blocking event loop.
+/// notification wakes its blocking event loop. Connection failures are
+/// retried with bounded backoff instead of silently killing the ticker thread.
 pub fn spawn_ticker(root: Window, tick_atom: Atom, network_atom: Atom, utf8_atom: Atom) {
     let spawned = std::thread::Builder::new()
         .name("dwm-rs-ticker".into())
         .spawn(move || {
-            let Ok((conn, _)) = RustConnection::connect(None) else {
-                return;
-            };
-            let mut last_network: Option<String> = None;
-            let mut minute_tick = true;
+            let mut conn: Option<RustConnection> = None;
+            let mut reconnect_delay = Duration::from_millis(250);
+            let mut last_clock_minute: Option<u64> = None;
+
             loop {
+                if conn.is_none() {
+                    match RustConnection::connect(None) {
+                        Ok((connection, _)) => {
+                            conn = Some(connection);
+                            reconnect_delay = Duration::from_millis(250);
+                        }
+                        Err(error) => {
+                            tracing::warn!("status ticker could not connect to X: {error}");
+                            std::thread::sleep(reconnect_delay);
+                            reconnect_delay = reconnect_delay
+                                .saturating_mul(2)
+                                .min(Duration::from_secs(5));
+                            continue;
+                        }
+                    }
+                }
+
+                // Never let status queries block the WM event loop. Their
+                // command helpers have deadlines and fallbacks of their own.
                 let network = crate::network::status_text();
-                if last_network.as_deref() != Some(network.as_str()) {
-                    let sent = conn
+                let now = unix_secs();
+                let minute = now / 60;
+                let tick_due = last_clock_minute != Some(minute);
+
+                let send_ok = if let Some(connection) = conn.as_ref() {
+                    let network_ok = connection
                         .change_property8(
                             PropMode::REPLACE,
                             root,
@@ -94,30 +118,35 @@ pub fn spawn_ticker(root: Window, tick_atom: Atom, network_atom: Atom, utf8_atom
                             network.as_bytes(),
                         )
                         .is_ok();
-                    if !sent {
-                        return;
-                    }
-                    last_network = Some(network);
+                    let tick_ok = !tick_due
+                        || connection
+                            .change_property32(
+                                PropMode::REPLACE,
+                                root,
+                                tick_atom,
+                                AtomEnum::CARDINAL,
+                                &[0],
+                            )
+                            .is_ok();
+                    network_ok && tick_ok && connection.flush().is_ok()
+                } else {
+                    false
+                };
+
+                if !send_ok {
+                    tracing::warn!("status ticker lost its X connection; reconnecting");
+                    conn = None;
+                    std::thread::sleep(reconnect_delay);
+                    reconnect_delay = reconnect_delay
+                        .saturating_mul(2)
+                        .min(Duration::from_secs(5));
+                    continue;
                 }
-                if minute_tick {
-                    let sent = conn
-                        .change_property32(
-                            PropMode::REPLACE,
-                            root,
-                            tick_atom,
-                            AtomEnum::CARDINAL,
-                            &[0],
-                        )
-                        .is_ok();
-                    if !sent {
-                        return;
-                    }
-                }
-                if conn.flush().is_err() {
-                    return;
+
+                if tick_due {
+                    last_clock_minute = Some(minute);
                 }
                 std::thread::sleep(Duration::from_secs(seconds_to_next_poll(unix_secs())));
-                minute_tick = unix_secs() % 60 < POLL_SECS;
             }
         });
     if let Err(err) = spawned {

@@ -42,7 +42,11 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
   Systray icons use 14 px internal/edge spacing. The clock glyph is rendered
   separately at 16 px; the clock time and workspace labels both use a 16 px
   font by default. The network glyph is
-  polled every 5 s off the WM thread; clicking the network or
+  polled every 5 s off the WM thread; the ticker reconnects after X-connection
+  failures and republishes a heartbeat so a restarted WM can recover the bar
+  state. The previous icon sequence is loaded from the root property at startup
+  to keep the status area visible and clickable immediately. A failed systray
+  selection acquisition is retried on those heartbeats. Clicking the network or
   power icon opens the same popup with devices,
   nearby Wi-Fi networks and an "Edit connections" action
   (`nm-connection-editor`). Only one built-in modal popup (calendar or system)
