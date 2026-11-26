@@ -59,11 +59,12 @@ mod tests {
     fn stale_keys_are_skipped_without_panic() {
         let area = Rect::new(0, 20, 1000, 700);
         let mut clients = Slab::new();
-        let k = clients.insert(Client::test(1, Rect::new(10, 10, 100, 100)));
+        let k = clients.insert(Client::test(1, Rect::new(10, 30, 100, 100)));
+        // The geometry lies inside `area`, so clamping leaves it untouched.
         // Key 99 does not exist; the old indexing version would panic here.
         assert_eq!(
             floating_rects(area, &[99, k], &clients),
-            vec![Rect::new(10, 10, 100, 100)]
+            vec![Rect::new(10, 30, 100, 100)]
         );
     }
 }
