@@ -34,7 +34,15 @@ const NET_TITLE: &[u8] = b"dwm-rs network";
 const XK_ESCAPE: u32 = 0xff1b;
 const ASCII_Q: u32 = 0x0071;
 
-const PAD: u32 = 10;
+const PAD: u32 = 12;
+/// Vertical space inserted above every section after the first. The hairline
+/// separator is centred in this gap, so sections breathe instead of touching.
+const SECTION_GAP: u32 = 10;
+/// Extra height for rows that draw a slider or the battery track, so the bar
+/// is not cramped against the row above and below.
+const TRACK_ROW_EXTRA: u32 = 6;
+/// Extra height for the standalone footer action, giving it a button-like feel.
+const ACTION_ROW_EXTRA: u32 = 4;
 /// Width of the symbol column at the left of every popup row. It is wider than
 /// the glyphs on purpose: the slack is the gap between symbol and text.
 const ICON_COL: u32 = 34;
@@ -641,23 +649,70 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) ->
 struct Metrics {
     width: u32,
     height: u32,
-    row_h: u32,
+    /// Vertical span of every popup row, parallel to the `lines` slice.
+    rows: Vec<RowSpan>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowSpan {
+    top: u32,
+    height: u32,
+}
+
+/// Rows that begin a new section (or the footer action) get space above them
+/// and a separator line.
+fn is_section_start(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Header | Kind::VolumeHeader | Kind::BrightnessHeader | Kind::Action
+    )
+}
+
+/// Rows whose content is a horizontal track rather than text.
+fn is_track(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::VolumeSlider | Kind::BrightnessSlider | Kind::BatteryBar
+    )
 }
 
 impl Metrics {
-    fn new(font: &FontSet, rows: usize) -> Self {
-        let row_h = font.height + 8;
+    fn new(font: &FontSet, lines: &[Line]) -> Self {
+        let base = font.height + 8;
+        let mut rows = Vec::with_capacity(lines.len());
+        let mut y = PAD;
+        for (i, l) in lines.iter().enumerate() {
+            if i > 0 && is_section_start(l.kind) {
+                y = y.saturating_add(SECTION_GAP);
+            }
+            let height = if is_track(l.kind) {
+                base.saturating_add(TRACK_ROW_EXTRA)
+            } else if l.kind == Kind::Action {
+                base.saturating_add(ACTION_ROW_EXTRA)
+            } else {
+                base
+            };
+            rows.push(RowSpan { top: y, height });
+            y = y.saturating_add(height);
+        }
+        let height = if rows.is_empty() { PAD * 2 } else { y + PAD };
         Self {
             width: WIDTH,
-            height: PAD * 2 + row_h * rows as u32,
-            row_h,
+            height,
+            rows,
         }
     }
 
-    /// Row index under a y coordinate inside the popup.
+    /// Row index under a y coordinate inside the popup. Gaps between sections
+    /// and the padding bands return `None`.
     fn row_at(&self, y: i32) -> Option<usize> {
-        let top = PAD as i32;
-        (y >= top).then(|| ((y - top) as u32 / self.row_h) as usize)
+        if y < PAD as i32 {
+            return None;
+        }
+        let y = y as u32;
+        self.rows
+            .iter()
+            .position(|r| y >= r.top && y < r.top.saturating_add(r.height))
     }
 
     fn contains(&self, x: i32, y: i32) -> bool {
@@ -736,7 +791,16 @@ fn popup_origin(
 fn fill_circle(pixels: &mut [u32], w: u32, h: u32, cx: i32, cy: i32, r: i32, color: u32) {
     for dy in -r..=r {
         let dx = ((r * r - dy * dy) as f32).sqrt().round() as i32;
-        FontSet::fill_rect(pixels, w, h, cx - dx, cy + dy, (2 * dx + 1) as u32, 1, color);
+        FontSet::fill_rect(
+            pixels,
+            w,
+            h,
+            cx - dx,
+            cy + dy,
+            (2 * dx + 1) as u32,
+            1,
+            color,
+        );
     }
 }
 
@@ -783,6 +847,7 @@ fn draw(
     let accent = colors.sel_bg & 0x00ff_ffff;
     let border = mix(colors.norm_border, accent, 0.6);
     let rule = mix(bg, colors.norm_fg, 0.18);
+    let action_bg = mix(bg, colors.norm_fg, 0.09);
     let empty = mix(bg, colors.norm_fg, 0.22);
     let bright_fill = mix(accent, colors.sel_fg, 0.5);
     let (w, h) = (m.width, m.height);
@@ -797,23 +862,25 @@ fn draw(
     let right_edge = (w - PAD) as i32;
     let bounds = track_bounds(m);
     for (i, l) in lines.iter().enumerate() {
-        let top = PAD as i32 + (i as u32 * m.row_h) as i32;
-        let mid = top + (m.row_h as i32 - 2) / 2;
+        let Some(row) = m.rows.get(i) else {
+            continue;
+        };
+        let top = row.top as i32;
+        let row_h = row.height;
+        let mid = top + row_h as i32 / 2;
         let fg = match l.kind {
             Kind::Header | Kind::VolumeHeader | Kind::BrightnessHeader | Kind::Active => {
                 colors.sel_fg
             }
             Kind::Dim => dim,
+            Kind::Action => colors.sel_fg,
             _ => colors.norm_fg,
         };
-        // A hairline separates sections.
-        if i > 0
-            && matches!(
-                l.kind,
-                Kind::Header | Kind::VolumeHeader | Kind::BrightnessHeader | Kind::Action
-            )
-        {
-            FontSet::fill_rect(&mut pixels, w, h, PAD as i32, top, w - 2 * PAD, 1, rule);
+        // A hairline separates sections; it sits in the middle of the vertical
+        // gap reserved above the section heading.
+        if i > 0 && is_section_start(l.kind) {
+            let sep_y = top - (SECTION_GAP as i32 / 2);
+            FontSet::fill_rect(&mut pixels, w, h, PAD as i32, sep_y, w - 2 * PAD, 1, rule);
         }
 
         let track = match l.kind {
@@ -852,12 +919,20 @@ fn draw(
 
         if l.kind == Kind::Active {
             let row_w = w - 2 * (PAD / 2);
-            let row_h = m.row_h - 2;
+            let rh = row_h.saturating_sub(2);
             let rx = (PAD / 2) as i32;
-            FontSet::fill_rect(&mut pixels, w, h, rx, top, row_w, row_h, accent);
-            round_corners(&mut pixels, w, h, rx, top, row_w, row_h, bg);
+            FontSet::fill_rect(&mut pixels, w, h, rx, top, row_w, rh, accent);
+            round_corners(&mut pixels, w, h, rx, top, row_w, rh, bg);
+        } else if l.kind == Kind::Action {
+            // Soft rounded button behind the footer action.
+            let row_w = w - 2 * (PAD / 2);
+            let rh = row_h.saturating_sub(6);
+            let rx = (PAD / 2) as i32;
+            let ry = top + 3;
+            FontSet::fill_rect(&mut pixels, w, h, rx, ry, row_w, rh, action_bg);
+            round_corners(&mut pixels, w, h, rx, ry, row_w, rh, bg);
         }
-        let y = top + (m.row_h.saturating_sub(font.height) / 2) as i32 - 1;
+        let y = top + (row_h.saturating_sub(font.height) / 2) as i32 - 1;
         if !l.icon.is_empty() {
             font.draw_text_at(&mut pixels, w, h, PAD as i32, y, ICON_COL, 0, l.icon, fg);
         }
@@ -933,7 +1008,11 @@ fn popup_loop(
         match conn.wait_for_event()? {
             Event::MotionNotify(e) => {
                 if let Some(target) = dragging {
-                    apply_target(panel, target, slider_percent(i32::from(e.event_x), tx0, tx1));
+                    apply_target(
+                        panel,
+                        target,
+                        slider_percent(i32::from(e.event_x), tx0, tx1),
+                    );
                 }
             }
             Event::ButtonRelease(_) => dragging = None,
@@ -969,7 +1048,11 @@ fn popup_loop(
                     4 | 5 => {
                         if let Some(target) = kind.and_then(slider_target) {
                             if let Some(now) = current_percent(panel, target) {
-                                let delta = if e.detail == 4 { WHEEL_STEP } else { -WHEEL_STEP };
+                                let delta = if e.detail == 4 {
+                                    WHEEL_STEP
+                                } else {
+                                    -WHEEL_STEP
+                                };
                                 let next = (now as i32 + delta).clamp(0, 100) as u32;
                                 apply_target(panel, target, next);
                             }
@@ -1038,7 +1121,7 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         .unwrap_or_else(|| Rect::new(0, 0, screen_w, screen_h));
 
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX))?;
-    let m = Metrics::new(&font, lines.len());
+    let m = Metrics::new(&font, &lines);
     let (x, y) = popup_origin(
         area,
         invocation.bottom,
@@ -1237,7 +1320,10 @@ mod tests {
         let vol = "Volume: front-left: 27525 /  42% / -22.36 dB,   front-right: 27525 /  42% / -22.36 dB\n";
         assert_eq!(
             parse_volume(vol, "Mute: no\n"),
-            Some(Volume { percent: 42, muted: false })
+            Some(Volume {
+                percent: 42,
+                muted: false
+            })
         );
         assert_eq!(parse_volume(vol, "Mute: yes").map(|v| v.muted), Some(true));
         assert_eq!(parse_volume("", "Mute: no"), None);
@@ -1263,9 +1349,15 @@ mod tests {
                 state: "Discharging"
             })
         );
-        assert_eq!(parse_battery("5", "weird").map(|b| b.state), Some("Unknown"));
+        assert_eq!(
+            parse_battery("5", "weird").map(|b| b.state),
+            Some("Unknown")
+        );
         assert_eq!(parse_battery("100", "Full").map(|b| b.charging), Some(true));
-        assert_eq!(parse_battery("55", "Charging").map(|b| b.charging), Some(true));
+        assert_eq!(
+            parse_battery("55", "Charging").map(|b| b.charging),
+            Some(true)
+        );
         assert_eq!(parse_battery("x", "Charging"), None);
     }
 
@@ -1291,7 +1383,14 @@ mod tests {
             charging: false,
             state: "Discharging",
         });
-        let with = build_lines(None, &[], Panel { battery, ..Panel::default() });
+        let with = build_lines(
+            None,
+            &[],
+            Panel {
+                battery,
+                ..Panel::default()
+            },
+        );
         assert!(with.iter().any(|l| l.kind == Kind::BatteryBar));
         assert!(with
             .iter()
@@ -1316,9 +1415,18 @@ mod tests {
             percent: 30,
             muted: false,
         });
-        let with = build_lines(None, &[], Panel { vol, ..Panel::default() });
+        let with = build_lines(
+            None,
+            &[],
+            Panel {
+                vol,
+                ..Panel::default()
+            },
+        );
         assert!(with.iter().any(|l| l.kind == Kind::VolumeSlider));
-        assert!(with.iter().any(|l| l.kind == Kind::VolumeHeader && l.detail == "30%"));
+        assert!(with
+            .iter()
+            .any(|l| l.kind == Kind::VolumeHeader && l.detail == "30%"));
         let without = build_lines(None, &[], Panel::default());
         assert!(!without.iter().any(|l| l.kind == Kind::VolumeSlider));
     }
@@ -1355,7 +1463,10 @@ mod tests {
     fn sliders_map_rows_to_targets() {
         assert_eq!(slider_target(Kind::VolumeHeader), Some(Target::Volume));
         assert_eq!(slider_target(Kind::VolumeSlider), Some(Target::Volume));
-        assert_eq!(slider_target(Kind::BrightnessSlider), Some(Target::Brightness));
+        assert_eq!(
+            slider_target(Kind::BrightnessSlider),
+            Some(Target::Brightness)
+        );
         assert_eq!(slider_target(Kind::Header), None);
         assert_eq!(slider_target(Kind::BatteryBar), None);
     }
@@ -1406,10 +1517,7 @@ mod tests {
             .iter()
             .any(|l| l.kind == Kind::Header && l.icon == ICON_WIFI && l.text == "Wi-Fi"));
         assert!(lines.iter().any(|l| {
-            l.kind == Kind::Active
-                && l.icon == ICON_CHECK
-                && l.text == "Home"
-                && l.detail == "70%"
+            l.kind == Kind::Active && l.icon == ICON_CHECK && l.text == "Home" && l.detail == "70%"
         }));
         let open = [AccessPoint {
             in_use: false,
@@ -1437,12 +1545,56 @@ mod tests {
         let m = Metrics {
             width: 320,
             height: 200,
-            row_h: 24,
+            rows: vec![
+                RowSpan {
+                    top: PAD,
+                    height: 24,
+                },
+                RowSpan {
+                    top: PAD + 24,
+                    height: 24,
+                },
+            ],
         };
         assert_eq!(m.row_at(PAD as i32 - 1), None);
         assert_eq!(m.row_at(PAD as i32), Some(0));
+        assert_eq!(m.row_at(PAD as i32 + 23), Some(0));
         assert_eq!(m.row_at(PAD as i32 + 24), Some(1));
+        assert_eq!(m.row_at(PAD as i32 + 48), None);
         assert!(m.contains(0, 0) && !m.contains(320, 10) && !m.contains(10, -1));
+    }
+
+    #[test]
+    fn section_gaps_and_track_rows_add_vertical_space() {
+        let lines = vec![
+            line(Kind::VolumeHeader, "", "Volume"),
+            line(Kind::VolumeSlider, "", ""),
+            line(Kind::Header, "", "Network"),
+            line(Kind::Normal, "", "wlan0"),
+            line(Kind::Action, "", "Edit connections"),
+        ];
+        let font = match FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX)) {
+            Ok(font) => font,
+            Err(_) => return,
+        };
+        let m = Metrics::new(&font, &lines);
+        assert_eq!(m.rows.len(), lines.len());
+        // The first section starts at the outer padding.
+        assert_eq!(m.rows[0].top, PAD);
+        // The slider is taller than a plain text row.
+        assert!(m.rows[1].height > m.rows[0].height);
+        // The Network header is pushed down by a full section gap.
+        assert_eq!(
+            m.rows[2].top,
+            m.rows[1].top + m.rows[1].height + SECTION_GAP
+        );
+        // Gaps between sections are not clickable rows.
+        assert_eq!(m.row_at(m.rows[2].top as i32 - 1), None);
+        // The footer action gets its own extra height.
+        let action = m.rows.last().expect("action row");
+        assert!(action.height > font.height + 8);
+        // The popup ends with the outer padding.
+        assert_eq!(m.height, action.top + action.height + PAD);
     }
 
     #[test]
@@ -1460,7 +1612,7 @@ mod tests {
         let m = Metrics {
             width: 320,
             height: 200,
-            row_h: 24,
+            rows: Vec::new(),
         };
         let area = Rect::new(0, 30, 1920, 1050);
         // Right edge aligned with the icon's right edge, just under the bar.
