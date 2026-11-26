@@ -1,0 +1,70 @@
+# Woodpecker CI (https://ci.codeberg.org)
+#
+# Placement: `.woodpecker.yaml` / `.woodpecker.yml` at the repo root, or any
+# file inside `.woodpecker/`. (`.forgejo/workflows/` is Forgejo Actions — a
+# different CI system.)
+#
+# Arch Linux base image: Rust, fonts and tooling are installed with pacman.
+# Steps run sequentially via `depends_on`, so every step reuses the shared
+# workspace's `target/` directory.
+
+when:
+  # `branch` is not evaluated for tag events, so tags get their own entry.
+  - event: [push, pull_request]
+    branch: [main, develop]
+  - event: [tag, manual]
+
+variables:
+  - &arch_image docker.io/library/archlinux:latest
+  - &cargo_env
+    CARGO_TERM_COLOR: always
+    CARGO_INCREMENTAL: "0"
+
+steps:
+  fmt:
+    image: *arch_image
+    environment: *cargo_env
+    commands:
+      - pacman -Syu --noconfirm --needed rust rustfmt
+      - cargo fmt --all -- --check
+
+  clippy:
+    image: *arch_image
+    environment: *cargo_env
+    depends_on: [fmt]
+    commands:
+      - pacman -Syu --noconfirm --needed rust clippy
+      - cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    image: *arch_image
+    environment: *cargo_env
+    depends_on: [clippy]
+    commands:
+      # bar.rs font tests call FontSet::load(...).expect(...). The bare Arch
+      # image ships no fonts; DejaVu + fontconfig give fontdb a resolvable face.
+      - pacman -Syu --noconfirm --needed rust fontconfig ttf-dejavu
+      - cargo test --locked --all-targets
+
+  # The Cargo features only toggle `cfg!` branches, so every subset must still
+  # compile on its own.
+  feature-matrix:
+    image: *arch_image
+    environment: *cargo_env
+    depends_on: [test]
+    commands:
+      - pacman -Syu --noconfirm --needed rust
+      - |
+        for feature in systray xembed text multi-monitor mouse rules dwmstatus dwmstatus-panel refresh-rate refresh_rate; do
+          echo "=== --no-default-features --features $feature"
+          cargo check --locked --no-default-features --features "$feature" --all-targets || exit 1
+        done
+      - cargo check --locked --no-default-features --all-targets
+
+  build:
+    image: *arch_image
+    environment: *cargo_env
+    depends_on: [feature-matrix]
+    commands:
+      - pacman -Syu --noconfirm --needed rust
+      - cargo build --locked --release
