@@ -215,10 +215,10 @@ impl Bar {
         STATUS_ICON_BOX.min(self.height.max(1))
     }
 
-    /// Gap between two compact status icon cells. Doubled from the original
-    /// quarter-cell spacing so the icons read as separate elements.
+    /// Gap between two compact status icon cells.
+    /// A fixed 10 px gap gives the right-side icons more breathing room.
     fn status_icon_gap(&self) -> u32 {
-        (self.status_icon_box() / 4).max(3).saturating_mul(2)
+        10
     }
 
     /// Horizontal padding around the compact status icon cluster, also doubled
@@ -730,11 +730,11 @@ mod tests {
 
     #[test]
     fn power_button_is_the_last_cell() {
-        // Four icons in 14 px cells with 6 px gaps and 4 px cluster padding:
+        // Four icons in 14 px cells with 10 px gaps and 4 px cluster padding:
         // the last cell starts after three cells plus three gaps.
-        let (x, w) = power_span_for((100, 82), "A B C D", 14, 6, 4).expect("power span");
-        assert_eq!((x, w), (100 + 4 + 3 * 20, 14));
-        assert!(power_span_for((100, 0), "   ", 14, 6, 4).is_none());
+        let (x, w) = power_span_for((100, 82), "A B C D", 14, 10, 4).expect("power span");
+        assert_eq!((x, w), (100 + 4 + 3 * 24, 14));
+        assert!(power_span_for((100, 0), "   ", 14, 10, 4).is_none());
     }
 
     #[test]
