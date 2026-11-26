@@ -25,11 +25,17 @@ pub const CLOCK_ICON_SIZE: u32 = 16;
 /// Current local time as bar text, e.g. ` 16:51`. Empty when `date` is
 /// unavailable, in which case the bar simply shows no clock.
 pub fn clock_text() -> String {
-    let time = date_output(CLOCK_FORMAT);
+    with_clock_icon(&date_output(CLOCK_FORMAT))
+}
+
+/// Keep a single text-space between the 16 px clock glyph and the time.
+/// The bar renderer measures and draws this same string, so the clock's
+/// visual spacing and click target remain in sync.
+fn with_clock_icon(time: &str) -> String {
     if time.is_empty() {
-        time
+        String::new()
     } else {
-        format!("{CLOCK_ICON}  {time}")
+        format!("{CLOCK_ICON} {time}")
     }
 }
 
@@ -163,6 +169,12 @@ mod tests {
         assert_eq!(CLOCK_ICON.chars().count(), 1);
         assert_eq!(CLOCK_ICON_SIZE, 16);
         assert_eq!(CLOCK_FORMAT, "+%H:%M");
+    }
+
+    #[test]
+    fn clock_icon_uses_one_space_before_time() {
+        assert_eq!(with_clock_icon("21:45"), format!("{CLOCK_ICON} 21:45"));
+        assert!(with_clock_icon("").is_empty());
     }
 
     #[test]
