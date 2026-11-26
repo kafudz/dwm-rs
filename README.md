@@ -40,8 +40,8 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
   in uniform 16 px square cells with 16 px gaps. The leading inset is 2 px;
   the systray-to-system-icon gap is 10 px and status-text separation is 6 px.
   Systray icons use 14 px internal/edge spacing. The clock glyph is rendered
-  separately at 16 px; the time text retains the configured workspace font.
-  The network glyph is
+  separately at 16 px; the clock time and workspace labels both use a 16 px
+  font by default. The network glyph is
   polled every 5 s off the WM thread; clicking the network or
   power icon opens the same popup with devices,
   nearby Wi-Fi networks and an "Edit connections" action
@@ -133,8 +133,8 @@ It can also be invoked manually:
 There is deliberately no runtime `config.toml`: upstream is configured by
 editing `config.h` and recompiling, so this port mirrors that model in
 `src/config.rs`. Workspace/tag numbers use `workspace_font` (currently
-`JetBrainsMono Nerd Font:size=14`), and the tile/float/monocle layout icons use `layout_font`
-(currently `JetBrainsMono Nerd Font:size=14`); leave either empty to inherit the main `font`.
+`JetBrainsMono Nerd Font:size=16`), which also sets the clock text size to
+16 px; the tile/float/monocle layout icons use `layout_font` (currently `JetBrainsMono Nerd Font:size=14`); leave either empty to inherit the main `font`.
 Status text keeps the main font. Alt+Shift+R restarts the WM, matching upstream.
 
 ## Build

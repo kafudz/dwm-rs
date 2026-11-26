@@ -318,7 +318,7 @@ impl Bar {
             return None;
         }
         // The clock glyph is rendered in its own fixed 16 px cell; the time
-        // and its existing separator keep the workspace font's configured size.
+        // and its existing separator use the 16 px workspace font size.
         let content_width = text.strip_prefix(CLOCK_ICON).map_or_else(
             || self.workspace_text_width(text),
             |tail| CLOCK_ICON_SIZE.saturating_add(self.workspace_text_width(tail)),
@@ -768,7 +768,7 @@ mod tests {
     fn workspace_font_pattern_loads_at_configured_size() {
         let config = &crate::config::DEFAULT_CONFIG;
         let font = FontSet::load(config.workspace_font).expect("workspace font must be loadable");
-        assert!((font.size() - 14.0).abs() < 0.01);
+        assert!((font.size() - 16.0).abs() < 0.01);
         assert!(font.text_width("1") > 0);
     }
 

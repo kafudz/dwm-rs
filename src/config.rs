@@ -316,7 +316,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     bar_height: 32,
     status_gap: 6,
     font: "JetBrainsMono Nerd Font:size=12",
-    workspace_font: "JetBrainsMono Nerd Font:size=14",
+    workspace_font: "JetBrainsMono Nerd Font:size=16",
     workspace_font_size: None,
     layout_font: "JetBrainsMono Nerd Font:size=14",
     colors: Colors {
@@ -466,7 +466,7 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.refresh_rate, 60);
         assert_eq!(
             DEFAULT_CONFIG.workspace_font,
-            "JetBrainsMono Nerd Font:size=14"
+            "JetBrainsMono Nerd Font:size=16"
         );
         assert_eq!(DEFAULT_CONFIG.workspace_font_size, None);
         assert_eq!(
