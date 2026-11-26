@@ -37,6 +37,29 @@ pub const XEMBED_MAPPED: u32 = 1;
 const UNMAP_STRIKE_LIMIT: u8 = 3;
 /// Strikes older than this decay, so a legitimate hide much later still works.
 const UNMAP_STRIKE_WINDOW: Duration = Duration::from_secs(2);
+/// Spacing units between the centred clock and the tray when it follows it.
+const CLOCK_TRAY_GAP_SPACES: u32 = 2;
+
+/// Left edge of the tray window in screen coordinates. With
+/// `systray_after_clock`, the tray follows the centred clock by two spacing
+/// units and stays clear of the status panel; otherwise it hugs the right edge
+/// of the monitor.
+fn tray_x(
+    mon: Rect,
+    total: u32,
+    status_width: u32,
+    clock_right: Option<i32>,
+    config: &Config,
+) -> i32 {
+    let right = mon.x + mon.w as i32 - total as i32;
+    if !config.systray_after_clock {
+        return right.max(mon.x);
+    }
+    let gap = config.systray_spacing.saturating_mul(CLOCK_TRAY_GAP_SPACES) as i32;
+    let after_clock = clock_right.map_or(right, |clock| mon.x + clock + gap);
+    let limit = right - status_width.min(mon.w) as i32;
+    after_clock.min(limit).max(mon.x)
+}
 
 #[derive(Debug, Clone)]
 pub struct Icon {
@@ -52,7 +75,7 @@ pub struct Icon {
     last_unmap: Option<Instant>,
 }
 
-type AppliedLayout = (usize, Rect, u32, Vec<(Window, u32, u32, bool)>);
+type AppliedLayout = (usize, Rect, u32, Option<i32>, Vec<(Window, u32, u32, bool)>);
 
 #[derive(Debug)]
 pub struct Systray {
@@ -438,9 +461,7 @@ impl Systray {
             icon.unmap_strikes.saturating_add(1)
         };
         if icon.unmap_strikes > UNMAP_STRIKE_LIMIT {
-            tracing::warn!(
-                "tray icon {window:#x} keeps unmapping itself; deactivating it"
-            );
+            tracing::warn!("tray icon {window:#x} keeps unmapping itself; deactivating it");
             icon.active = false;
             self.dirty = true;
             return false;
@@ -494,17 +515,6 @@ impl Systray {
         })
     }
 
-    /// Pick the monitor the tray belongs to (pinning or selected monitor).
-    pub fn target_monitor<'a>(
-        &self,
-        monitors: &'a [Monitor],
-        focused: usize,
-        config: &Config,
-    ) -> Option<&'a Monitor> {
-        self.target_monitor_index(monitors, focused, config)
-            .and_then(|idx| monitors.get(idx))
-    }
-
     /// Re-position the tray and every icon after a geometry or icon change.
     pub fn refresh(
         &mut self,
@@ -514,6 +524,7 @@ impl Systray {
         config: &Config,
         bar_height: u32,
         status_width: u32,
+        clock_right: Option<i32>,
     ) -> Result<()> {
         if self.failed {
             // Owns no X resources; issuing requests here would target a
@@ -550,11 +561,11 @@ impl Systray {
             return Ok(());
         }
 
-        let is_selected = target_idx == Some(focused);
         let signature = (
             target_idx.unwrap_or(usize::MAX),
             mon,
             status_width,
+            clock_right,
             self.icons
                 .iter()
                 .map(|i| (i.window, i.width, i.height, i.active))
@@ -565,14 +576,7 @@ impl Systray {
         }
 
         let total = self.width(config).min(mon.w.max(1)).max(1);
-        let mut x = mon.x + mon.w as i32 - total as i32;
-        if config.systray_on_left && is_selected {
-            // `systrayonleft` means left of the dwmstatus panel, not left of
-            // the monitor. The volume glyph is the panel's first segment, so
-            // the tray ends immediately before the volume status icon.
-            x -= status_width.min(mon.w) as i32;
-            x = x.max(mon.x);
-        }
+        let x = tray_x(mon, total, status_width, clock_right, config);
 
         conn.configure_window(
             self.window,
@@ -685,6 +689,28 @@ mod tests {
         let mut t = tray(vec![]);
         t.failed = true;
         assert_eq!(t.width(&crate::config::DEFAULT_CONFIG), 1);
+    }
+
+    #[test]
+    fn tray_follows_the_clock_by_two_spaces() {
+        let config = &crate::config::DEFAULT_CONFIG;
+        let mon = Rect::new(0, 0, 1920, 30);
+        // Two spacing units after the clock's right edge.
+        let x = tray_x(mon, 64, 40, Some(990), config);
+        assert_eq!(x, 990 + 2 * config.systray_spacing as i32);
+        // Without a clock it falls back to the right edge, clear of the status
+        // panel.
+        assert_eq!(tray_x(mon, 64, 40, None, config), 1920 - 64 - 40);
+        // A clock pushed too far right never overlaps the status panel.
+        assert_eq!(tray_x(mon, 64, 40, Some(2000), config), 1920 - 64 - 40);
+    }
+
+    #[test]
+    fn tray_stays_at_the_far_right_when_not_following_the_clock() {
+        let mut config = crate::config::DEFAULT_CONFIG;
+        config.systray_after_clock = false;
+        let mon = Rect::new(100, 0, 1000, 30);
+        assert_eq!(tray_x(mon, 50, 30, Some(450), &config), 100 + 1000 - 50);
     }
 
     #[test]

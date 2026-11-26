@@ -1976,14 +1976,16 @@ impl Wm {
             0
         };
         let gap = self.config.status_gap.min(full) as i32;
-        let (width, tray_left) = if self.config.systray_on_left {
-            (full, full as i32 - tray as i32 - reserved as i32)
+        // The tray either overlays the bar next to the clock (full-width bar) or
+        // sits past the right edge (shorter bar window). Neither case pushes the
+        // status cluster, which always hugs the status text.
+        let width = if self.config.systray_after_clock {
+            full
         } else {
-            (full.saturating_sub(tray), i32::MAX)
+            full.saturating_sub(tray)
         };
         let status_x = width as i32 - reserved as i32 - gap;
-        self.bar
-            .network_span(status_x.min(tray_left), &self.network_text)
+        self.bar.network_span(status_x, &self.network_text)
     }
 
     /// Box `(x, width)` of the power/session button: the last icon in the
@@ -2026,6 +2028,7 @@ impl Wm {
             return;
         }
         self.clock_text = text;
+        self.refresh_systray().ok();
         self.draw_all_bars();
     }
 
@@ -2498,14 +2501,19 @@ impl Wm {
         if !cfg!(feature = "systray") {
             return Ok(());
         }
-        let status_width = self
-            .systray
-            .as_ref()
-            .and_then(|tray| {
-                tray.target_monitor(&self.monitors, self.focused_monitor, self.config)
-                    .map(|mon| self.status_width(mon.num))
-            })
-            .unwrap_or_else(|| self.status_width(self.focused_monitor));
+        let target = self.systray.as_ref().and_then(|tray| {
+            tray.target_monitor_index(&self.monitors, self.focused_monitor, self.config)
+        });
+        let (status_width, clock_right) =
+            match target.and_then(|idx| self.monitors.get(idx).map(|mon| (idx, mon))) {
+                Some((idx, mon)) => (
+                    self.status_width(idx),
+                    self.bar
+                        .clock_span(mon.bar_width, &self.clock_text)
+                        .map(|(x, w)| x + w as i32),
+                ),
+                None => (self.status_width(self.focused_monitor), None),
+            };
         if let Some(tray) = self.systray.as_mut() {
             tray.refresh(
                 &self.conn,
@@ -2514,6 +2522,7 @@ impl Wm {
                 self.config,
                 self.bar.height,
                 status_width,
+                clock_right,
             )?;
         }
         Ok(())

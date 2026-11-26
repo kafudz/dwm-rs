@@ -395,7 +395,7 @@ impl Bar {
         let tray = systray_width.min(full_width);
         // Upstream's resizebarwin() excludes a right-hand tray from the bar
         // window itself; a left-hand tray is stacked on top of the full bar.
-        let width = if config.systray_on_left {
+        let width = if config.systray_after_clock {
             full_width
         } else {
             full_width.saturating_sub(tray)

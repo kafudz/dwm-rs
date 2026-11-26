@@ -368,7 +368,7 @@ fn handle_button(
             } else {
                 // A right-hand tray shrinks the bar window; a left-hand tray
                 // does not. This mirrors upstream's `buttonpress()`.
-                let tray = if wm.config.systray_on_left {
+                let tray = if wm.config.systray_after_clock {
                     0
                 } else {
                     wm.systray_width_for(idx)

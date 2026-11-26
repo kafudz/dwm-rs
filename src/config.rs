@@ -74,10 +74,10 @@ pub struct Config {
     pub show_systray: bool,
     /// `None` means "follow the selected monitor"; `Some(n)` pins to monitor n.
     pub systray_pinning: Option<usize>,
-    /// Place the tray immediately left of the dwmstatus right panel. With the
-    /// volume glyph first in that panel, this puts the tray to the left of the
-    /// volume status icon.
-    pub systray_on_left: bool,
+    /// Place the tray immediately to the right of the centred clock, separated
+    /// by two spacing units. When false, the tray is pinned to the far right
+    /// and the bar window shrinks to make room for it.
+    pub systray_after_clock: bool,
     pub systray_spacing: u32,
     pub systray_icon_size: u32,
     pub systray_pinning_fail_first: bool,
@@ -363,7 +363,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     refresh_rate: 60,
     show_systray: true,
     systray_pinning: None,
-    systray_on_left: true,
+    systray_after_clock: true,
     systray_spacing: 8,
     systray_icon_size: 16,
     systray_pinning_fail_first: true,
