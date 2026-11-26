@@ -32,11 +32,11 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
   change month, Up/Down year, Home/`t` today, Escape or a click outside closes)
 - Compact status icons at the right of the bar, left of the tray: network
   (Wi-Fi, wired, connecting or offline), volume, brightness and battery. They
-  are drawn in uniform square cells sized from the bar height, so every icon
-  matches. The network glyph is polled every 5 s off the WM thread; a left
-  click opens a popup with devices, nearby Wi-Fi networks and an "Edit
-  connections" action (`nm-connection-editor`). Needs NetworkManager's
-  `nmcli`; without it the label falls back to `/sys/class/net`
+  are drawn in uniform 14 px square cells, so every icon matches. The network
+  glyph is polled every 5 s off the WM thread; a left click opens a popup with
+  devices, nearby Wi-Fi networks and an "Edit connections" action
+  (`nm-connection-editor`). Needs NetworkManager's `nmcli`; without it the
+  label falls back to `/sys/class/net`
 - Systray/XEmbed: `_NET_SYSTEM_TRAY_S0` ownership, `MANAGER` announcement,
   XEmbed dock requests, icon reparenting/layout, pinning/spacing/icon-size
   options. The tray ends immediately before the volume status icon in the

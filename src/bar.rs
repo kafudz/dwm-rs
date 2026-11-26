@@ -36,6 +36,10 @@ pub const BAR_WM_CLASS: &[u8] = b"dwm\0dwm\0";
 /// Upstream `STATUSGAP` from `dwm.c`.
 pub const STATUS_GAP: u32 = 12;
 
+/// Side length of one compact status icon cell, in pixels. Fixed so every
+/// status glyph is rendered at exactly the same size.
+const STATUS_ICON_BOX: u32 = 14;
+
 /// Width of `text` rendered as uniform icon cells. Whitespace only separates
 /// icons, so runs of spaces do not add extra width.
 fn status_icons_width_for(text: &str, box_w: u32, gap: u32) -> u32 {
@@ -179,11 +183,10 @@ impl Bar {
     }
 
     /// Side length of one uniform cell in the compact status icon cluster.
-    /// Derived from the bar height: bigger than the text, but still inset from
-    /// the bar edges and never taller than the bar itself.
+    /// Fixed at [`STATUS_ICON_BOX`], capped by the bar height so a very short
+    /// bar cannot clip the icons.
     fn status_icon_box(&self) -> u32 {
-        let bar = self.height.max(1);
-        bar.saturating_sub(8).max(16).min(bar)
+        STATUS_ICON_BOX.min(self.height.max(1))
     }
 
     /// Gap between two compact status icon cells.
