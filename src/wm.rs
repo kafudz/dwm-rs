@@ -2189,14 +2189,14 @@ impl Wm {
         self.spawn_popup("--network", anchor);
     }
 
-    /// Open the system popup (weather, calendar and power actions), anchored to
-    /// the power button so it hangs directly below it.
+    /// Open the unified system popup (network controls and power actions),
+    /// anchored to the power button so it hangs directly below it.
     pub fn spawn_power(&mut self) {
         let anchor = self.monitors.get(self.focused_monitor).and_then(|mon| {
             self.power_span(self.focused_monitor)
                 .map(|(x, w)| mon.full_geometry.x + x + w as i32)
         });
-        self.spawn_popup("--calendar", anchor);
+        self.spawn_popup("--network", anchor);
     }
 
     /// Start `dwm-rs <flag> --geometry <work area> [--bottom]` as a child.

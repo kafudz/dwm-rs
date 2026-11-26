@@ -35,15 +35,15 @@ interoperability mirror `config.h`/`dwm.c`; configuration stays compile-time in
   a click outside closes
 - Compact status icons at the right of the bar, left of the tray: network
   (Wi-Fi, wired, connecting or offline), volume, brightness, battery and a red
-  power button. They are drawn in uniform 14 px square cells, so every icon
-  matches. The network glyph is polled every 5 s off the WM thread; a left click
-  on the cluster opens a popup with devices, nearby Wi-Fi networks and an "Edit
-  connections" action (`nm-connection-editor`). Needs NetworkManager's `nmcli`;
-  without it the label falls back to `/sys/class/net`
-- Power button: the last status icon opens the system popup anchored below it.
-  Its power section has Lock (`i3lock`), Log out (`loginctl terminate-session`),
-  Reboot (`systemctl reboot`) and Shut down (`systemctl poweroff`); destructive
-  actions require a second click to confirm
+  power button. They are drawn in uniform 14 px square cells with 12 px gaps,
+  so every icon matches. The network glyph is polled every 5 s off the WM
+  thread; clicking the network or power icon opens the same popup with devices,
+  nearby Wi-Fi networks and an "Edit connections" action
+  (`nm-connection-editor`). The bottom of that popup contains Lock (`i3lock`),
+  Log out (`loginctl terminate-session`), Reboot (`systemctl reboot`) and Shut
+  down (`systemctl poweroff`); destructive actions require a second click to
+  confirm. Needs NetworkManager's `nmcli`; without it the label falls back to
+  `/sys/class/net`
 - Systray/XEmbed: `_NET_SYSTEM_TRAY_S0` ownership, `MANAGER` announcement,
   XEmbed dock requests, icon reparenting/layout, pinning/spacing/icon-size
   options. The tray follows the centred clock, two spacing units to its right;

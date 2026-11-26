@@ -43,6 +43,13 @@ const SECTION_GAP: u32 = 10;
 const TRACK_ROW_EXTRA: u32 = 6;
 /// Extra height for the standalone footer action, giving it a button-like feel.
 const ACTION_ROW_EXTRA: u32 = 4;
+/// Two-column power buttons at the bottom of the system popup.
+const POWER_BUTTON_GAP: u32 = 8;
+const POWER_BUTTON_TEXT_GAP: u32 = 8;
+const POWER_BUTTON_COLS: u32 = 2;
+const POWER_BUTTON_ROWS: u32 = 2;
+/// Tint used while confirming a destructive session action.
+const DANGER: u32 = 0x00d0_5050;
 /// Width of the symbol column at the left of every popup row. It is wider than
 /// the glyphs on purpose: the slack is the gap between symbol and text.
 const ICON_COL: u32 = 34;
@@ -482,6 +489,10 @@ pub fn status_text() -> String {
 enum Kind {
     /// Section title: symbol, name, and a value at the right edge.
     Header,
+    /// Power/session section title.
+    PowerHeader,
+    /// Container row for the two-by-two power button grid.
+    PowerButtons,
     /// Header of the volume section (clicking its symbol mutes).
     VolumeHeader,
     /// Header of the brightness section.
@@ -495,6 +506,79 @@ enum Kind {
     BrightnessSlider,
     /// Read-only battery level bar.
     BatteryBar,
+}
+
+/// Session actions shown at the bottom of the system popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Power {
+    Lock,
+    Logout,
+    Reboot,
+    Shutdown,
+}
+
+impl Power {
+    /// Grid order: Lock / Log out on the first row, Reboot / Shut down below.
+    const ALL: [Power; 4] = [Power::Lock, Power::Logout, Power::Reboot, Power::Shutdown];
+
+    fn label(self) -> &'static str {
+        match self {
+            Power::Lock => "Lock",
+            Power::Logout => "Log out",
+            Power::Reboot => "Reboot",
+            Power::Shutdown => "Shut down",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Power::Lock => "\u{f023}",
+            Power::Logout => "\u{f08b}",
+            Power::Reboot => "\u{f021}",
+            Power::Shutdown => "\u{f0425}",
+        }
+    }
+
+    /// Destructive actions need a second click to confirm.
+    fn destructive(self) -> bool {
+        !matches!(self, Power::Lock)
+    }
+}
+
+/// Spawn the selected action. The popup closes immediately afterwards.
+fn run_power(action: Power) {
+    let mut cmd = match action {
+        Power::Lock => Command::new("i3lock"),
+        Power::Logout => {
+            let mut cmd = Command::new("loginctl");
+            match std::env::var("XDG_SESSION_ID") {
+                Ok(id) if !id.is_empty() => cmd.args(["terminate-session", &id]),
+                _ => {
+                    let user = std::env::var("USER").unwrap_or_default();
+                    if user.is_empty() {
+                        return;
+                    }
+                    cmd.args(["terminate-user", &user])
+                }
+            };
+            cmd
+        }
+        Power::Reboot => {
+            let mut cmd = Command::new("systemctl");
+            cmd.arg("reboot");
+            cmd
+        }
+        Power::Shutdown => {
+            let mut cmd = Command::new("systemctl");
+            cmd.arg("poweroff");
+            cmd
+        }
+    };
+    let _ = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 /// Live values shown in the popup's top sections. `None` hides a section.
@@ -557,7 +641,8 @@ fn short_state(state: &str) -> &str {
 }
 
 /// Build the popup rows, one section after another: volume, brightness,
-/// battery, network, Wi-Fi. `devices` is `None` when `nmcli` is unavailable.
+/// battery, network, Wi-Fi, connection editor, and power actions. `devices`
+/// is `None` when `nmcli` is unavailable.
 fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) -> Vec<Line> {
     let mut lines = Vec::new();
     if let Some(v) = panel.vol {
@@ -649,6 +734,8 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) ->
         }
     }
     lines.push(line(Kind::Action, ICON_COG, "Edit connections"));
+    lines.push(line(Kind::PowerHeader, ICON_POWER, "Power"));
+    lines.push(line(Kind::PowerButtons, "", ""));
     lines
 }
 
@@ -670,7 +757,11 @@ struct RowSpan {
 fn is_section_start(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Header | Kind::VolumeHeader | Kind::BrightnessHeader | Kind::Action
+        Kind::Header
+            | Kind::VolumeHeader
+            | Kind::BrightnessHeader
+            | Kind::Action
+            | Kind::PowerHeader
     )
 }
 
@@ -695,6 +786,10 @@ impl Metrics {
                 base.saturating_add(TRACK_ROW_EXTRA)
             } else if l.kind == Kind::Action {
                 base.saturating_add(ACTION_ROW_EXTRA)
+            } else if l.kind == Kind::PowerButtons {
+                (font.height + 14) * POWER_BUTTON_ROWS
+                    + POWER_BUTTON_GAP * (POWER_BUTTON_ROWS - 1)
+                    + 8
             } else {
                 base
             };
@@ -836,6 +931,39 @@ fn draw_track(
     }
 }
 
+/// Rectangle of one power button inside the `PowerButtons` row.
+fn power_button_rect(
+    m: &Metrics,
+    row_index: usize,
+    index: usize,
+    font_height: u32,
+) -> Option<(i32, i32, u32, u32)> {
+    let row = *m.rows.get(row_index)?;
+    let col = index as u32 % POWER_BUTTON_COLS;
+    let button_row = index as u32 / POWER_BUTTON_COLS;
+    let gap = POWER_BUTTON_GAP * (POWER_BUTTON_COLS - 1);
+    let button_w = m.width.saturating_sub(PAD * 2 + gap) / POWER_BUTTON_COLS;
+    let button_h = font_height + 14;
+    let x = PAD + col * (button_w + POWER_BUTTON_GAP);
+    let y = row.top + 4 + button_row * (button_h + POWER_BUTTON_GAP);
+    Some((x as i32, y as i32, button_w, button_h))
+}
+
+/// Power action under the pointer, if it is inside one of the four buttons.
+fn power_action_at(
+    m: &Metrics,
+    row_index: usize,
+    x: i32,
+    y: i32,
+    font_height: u32,
+) -> Option<Power> {
+    Power::ALL.iter().enumerate().find_map(|(i, action)| {
+        let (bx, by, bw, bh) = power_button_rect(m, row_index, i, font_height)?;
+        (x >= bx && x < bx + bw as i32 && y >= by && y < by + bh as i32)
+            .then_some(*action)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     conn: &RustConnection,
@@ -845,6 +973,7 @@ fn draw(
     m: &Metrics,
     lines: &[Line],
     panel: Panel,
+    pending_power: Option<Power>,
     root_depth: u8,
 ) -> Result<()> {
     let colors = DEFAULT_CONFIG.colors;
@@ -875,7 +1004,11 @@ fn draw(
         let row_h = row.height;
         let mid = top + row_h as i32 / 2;
         let fg = match l.kind {
-            Kind::Header | Kind::VolumeHeader | Kind::BrightnessHeader | Kind::Active => {
+            Kind::Header
+            | Kind::PowerHeader
+            | Kind::VolumeHeader
+            | Kind::BrightnessHeader
+            | Kind::Active => {
                 colors.sel_fg
             }
             Kind::Dim => dim,
@@ -920,6 +1053,44 @@ fn draw(
         if let Some((percent, fill, knob)) = track {
             let knob = knob.then_some(colors.sel_fg);
             draw_track(&mut pixels, w, h, bounds, mid, percent, fill, empty, knob);
+            continue;
+        }
+
+        if l.kind == Kind::PowerButtons {
+            for (button_index, action) in Power::ALL.iter().enumerate() {
+                let Some((bx, by, bw, bh)) =
+                    power_button_rect(m, i, button_index, font.height)
+                else {
+                    continue;
+                };
+                let active = pending_power == Some(*action);
+                let button_bg = if active {
+                    mix(bg, DANGER, 0.45)
+                } else {
+                    action_bg
+                };
+                FontSet::fill_rect(&mut pixels, w, h, bx, by, bw, bh, button_bg);
+                round_corners(&mut pixels, w, h, bx, by, bw, bh, bg);
+                let fg = if active { 0x00ff_ffff } else { colors.sel_fg };
+                let label = if active { "Confirm?" } else { action.label() };
+                let icon_w = font.text_width(action.icon());
+                let label_w = font.text_width(label);
+                let total = icon_w + POWER_BUTTON_TEXT_GAP + label_w;
+                let start = bx + (bw.saturating_sub(total) / 2) as i32;
+                let ty = by + (bh.saturating_sub(font.height) / 2) as i32;
+                font.draw_text_at(&mut pixels, w, h, start, ty, icon_w + 2, 0, action.icon(), fg);
+                font.draw_text_at(
+                    &mut pixels,
+                    w,
+                    h,
+                    start + icon_w as i32 + POWER_BUTTON_TEXT_GAP as i32,
+                    ty,
+                    label_w + 2,
+                    0,
+                    label,
+                    fg,
+                );
+            }
             continue;
         }
 
@@ -1008,8 +1179,19 @@ fn popup_loop(
     let (tx0, tx1) = track_bounds(m);
     let icon_edge = (PAD + ICON_COL) as i32;
     let mut dragging: Option<Target> = None;
+    let mut pending_power: Option<Power> = None;
     loop {
-        draw(conn, gc, window, font, m, lines, *panel, root_depth)?;
+        draw(
+            conn,
+            gc,
+            window,
+            font,
+            m,
+            lines,
+            *panel,
+            pending_power,
+            root_depth,
+        )?;
         conn.flush()?;
         match conn.wait_for_event()? {
             Event::MotionNotify(e) => {
@@ -1032,11 +1214,26 @@ fn popup_loop(
                 if e.event != window || !m.contains(x, y) {
                     return Ok(false);
                 }
-                let kind = m.row_at(y).and_then(|row| lines.get(row)).map(|l| l.kind);
+                let row_index = m.row_at(y).filter(|&row| row < lines.len());
+                let kind = row_index.and_then(|row| lines.get(row)).map(|l| l.kind);
                 match e.detail {
                     1 => match kind {
                         Some(Kind::Action) => return Ok(true),
+                        Some(Kind::PowerButtons) => {
+                            if let Some(action) = row_index.and_then(|row| {
+                                power_action_at(m, row, x, y, font.height)
+                            }) {
+                                if !action.destructive() || pending_power == Some(action) {
+                                    run_power(action);
+                                    return Ok(false);
+                                }
+                                pending_power = Some(action);
+                            } else {
+                                pending_power = None;
+                            }
+                        }
                         Some(Kind::VolumeHeader) if x < icon_edge => {
+                            pending_power = None;
                             // Click on the speaker symbol: mute.
                             if let Some(v) = panel.vol.as_mut() {
                                 toggle_mute();
@@ -1044,14 +1241,16 @@ fn popup_loop(
                             }
                         }
                         Some(k @ (Kind::VolumeSlider | Kind::BrightnessSlider)) => {
+                            pending_power = None;
                             if let Some(target) = slider_target(k) {
                                 dragging = Some(target);
                                 apply_target(panel, target, slider_percent(x, tx0, tx1));
                             }
                         }
-                        _ => {}
+                        _ => pending_power = None,
                     },
                     4 | 5 => {
+                        pending_power = None;
                         if let Some(target) = kind.and_then(slider_target) {
                             if let Some(now) = current_percent(panel, target) {
                                 let delta = if e.detail == 4 {
@@ -1509,7 +1708,8 @@ mod tests {
         let lines = build_lines(None, &[], Panel::default());
         assert_eq!(lines.first().map(|l| l.kind), Some(Kind::Header));
         assert!(lines.iter().any(|l| l.text.contains("not available")));
-        assert_eq!(lines.last().map(|l| l.kind), Some(Kind::Action));
+        assert_eq!(lines.last().map(|l| l.kind), Some(Kind::PowerButtons));
+        assert!(lines.iter().any(|l| l.kind == Kind::PowerHeader && l.text == "Power"));
 
         let devices = [dev("wlan0", "wifi", "connected", "Home")];
         let aps = [AccessPoint {
@@ -1545,6 +1745,55 @@ mod tests {
         assert!(build_lines(Some(&devices), &locked, Panel::default())
             .iter()
             .any(|l| l.icon == ICON_LOCK));
+    }
+
+    #[test]
+    fn power_actions_have_distinct_labels_and_icons() {
+        let mut labels = Vec::new();
+        for action in Power::ALL {
+            assert!(!labels.contains(&action.label()));
+            labels.push(action.label());
+            assert_eq!(action.icon().chars().count(), 1);
+        }
+        assert!(!Power::Lock.destructive());
+        assert!(Power::Logout.destructive());
+        assert!(Power::Reboot.destructive());
+        assert!(Power::Shutdown.destructive());
+    }
+
+    #[test]
+    fn power_actions_follow_the_network_and_wifi_sections() {
+        let devices = [dev("wlan0", "wifi", "connected", "Home")];
+        let aps = [AccessPoint {
+            in_use: true,
+            ssid: "Home".into(),
+            signal: 70,
+            security: "WPA2".into(),
+        }];
+        let lines = build_lines(Some(&devices), &aps, Panel::default());
+        let wifi = lines
+            .iter()
+            .position(|l| l.kind == Kind::Header && l.text == "Wi-Fi")
+            .unwrap();
+        let edit = lines.iter().position(|l| l.kind == Kind::Action).unwrap();
+        let power = lines.iter().position(|l| l.kind == Kind::PowerHeader).unwrap();
+        let buttons = lines.iter().position(|l| l.kind == Kind::PowerButtons).unwrap();
+        assert!(wifi < edit && edit < power && power < buttons);
+        assert_eq!(lines[buttons].text, "");
+    }
+
+    #[test]
+    fn power_buttons_are_hit_tested_in_a_two_by_two_grid() {
+        let m = Metrics {
+            width: WIDTH,
+            height: 100,
+            rows: vec![RowSpan { top: PAD, height: 70 }],
+        };
+        assert_eq!(power_action_at(&m, 0, 20, 20, 13), Some(Power::Lock));
+        assert_eq!(power_action_at(&m, 0, 170, 20, 13), Some(Power::Logout));
+        assert_eq!(power_action_at(&m, 0, 20, 55, 13), Some(Power::Reboot));
+        assert_eq!(power_action_at(&m, 0, 170, 55, 13), Some(Power::Shutdown));
+        assert_eq!(power_action_at(&m, 0, 160, 20, 13), None);
     }
 
     #[test]

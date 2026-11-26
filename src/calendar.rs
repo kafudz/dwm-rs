@@ -31,7 +31,7 @@ use crate::clock::date_output;
 use crate::config::DEFAULT_CONFIG;
 use crate::font::FontSet;
 use crate::keys::KeyMap;
-use crate::menu::{grab_keyboard, keymap, mix, parse_rect, round_corners};
+use crate::menu::{grab_keyboard, keymap, mix, parse_rect};
 use crate::util::Rect;
 
 const CAL_WM_CLASS: &[u8] = b"dwm-rs-calendar\0dwm-rs-calendar\0";
@@ -68,19 +68,6 @@ const WEATHER_URL: &str = "https://wttr.in/?format=%C%7C%t%7C%l";
 const WEATHER_TTL: Duration = Duration::from_secs(15 * 60);
 /// Network timeout for the weather request, in seconds.
 const WEATHER_TIMEOUT: &str = "3";
-
-/// Gap between the calendar grid and the power section.
-const POWER_GAP: u32 = 10;
-/// Gap between the "Power" title and the button grid.
-const POWER_TITLE_GAP: u32 = 4;
-/// Gap between power buttons.
-const BUTTON_GAP: u32 = 8;
-/// Gap between a button's icon and its label.
-const BUTTON_TEXT_GAP: u32 = 8;
-const BUTTON_COLS: u32 = 2;
-const BUTTON_ROWS: u32 = 2;
-/// Tint used for a destructive action awaiting confirmation.
-const DANGER: u32 = 0x00d0_5050;
 
 const MONTHS: [&str; 12] = [
     "January",
@@ -259,82 +246,6 @@ fn weather_now() -> Weather {
     stale_cached_weather().unwrap_or_else(Weather::unavailable)
 }
 
-/// Power/session actions shown at the bottom of the popup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Power {
-    Lock,
-    Logout,
-    Reboot,
-    Shutdown,
-}
-
-impl Power {
-    /// Grid order: Lock / Log out on the first row, Reboot / Shut down below.
-    const ALL: [Power; 4] = [Power::Lock, Power::Logout, Power::Reboot, Power::Shutdown];
-
-    fn label(self) -> &'static str {
-        match self {
-            Power::Lock => "Lock",
-            Power::Logout => "Log out",
-            Power::Reboot => "Reboot",
-            Power::Shutdown => "Shut down",
-        }
-    }
-
-    fn icon(self) -> &'static str {
-        match self {
-            Power::Lock => "\u{f023}",
-            Power::Logout => "\u{f08b}",
-            Power::Reboot => "\u{f021}",
-            Power::Shutdown => "\u{f0425}",
-        }
-    }
-
-    /// Destructive actions need a second click to confirm.
-    fn destructive(self) -> bool {
-        !matches!(self, Power::Lock)
-    }
-}
-
-/// Spawn the selected action. The popup closes immediately afterwards; the
-/// child keeps running (i3lock, logind, systemd).
-fn run_power(action: Power) {
-    let mut cmd = match action {
-        Power::Lock => Command::new("i3lock"),
-        Power::Logout => {
-            let mut cmd = Command::new("loginctl");
-            match std::env::var("XDG_SESSION_ID") {
-                Ok(id) if !id.is_empty() => {
-                    cmd.args(["terminate-session", &id]);
-                }
-                _ => {
-                    let user = std::env::var("USER").unwrap_or_default();
-                    if user.is_empty() {
-                        return;
-                    }
-                    cmd.args(["terminate-user", &user]);
-                }
-            }
-            cmd
-        }
-        Power::Reboot => {
-            let mut cmd = Command::new("systemctl");
-            cmd.arg("reboot");
-            cmd
-        }
-        Power::Shutdown => {
-            let mut cmd = Command::new("systemctl");
-            cmd.arg("poweroff");
-            cmd
-        }
-    };
-    let _ = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-}
-
 /// Parsed command line for the calendar child process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CalendarInvocation {
@@ -487,10 +398,6 @@ struct Metrics {
     weather_h: u32,
     /// Top of the calendar header, below the weather block.
     header_top: u32,
-    /// Top of the power section, below the calendar grid.
-    power_top: u32,
-    power_title_h: u32,
-    power_btn_h: u32,
 }
 
 impl Metrics {
@@ -499,38 +406,14 @@ impl Metrics {
         let header_h = font.height + 18;
         let weather_h = font.height * 2 + 12;
         let header_top = PAD + weather_h + WEATHER_GAP;
-        let power_top = header_top + header_h + cell_h * (WEEK_ROWS + 1) + POWER_GAP;
-        let power_title_h = font.height + 10;
-        let power_btn_h = font.height + 14;
-        let power_h = power_title_h
-            + POWER_TITLE_GAP
-            + power_btn_h * BUTTON_ROWS
-            + BUTTON_GAP * (BUTTON_ROWS - 1);
         Self {
             width: PAD * 2 + CELL_W * 7,
-            height: power_top + power_h + PAD,
+            height: header_top + header_h + cell_h * (WEEK_ROWS + 1) + PAD,
             cell_h,
             header_h,
             weather_h,
             header_top,
-            power_top,
-            power_title_h,
-            power_btn_h,
         }
-    }
-
-    /// `(x, y, width, height)` of power button `index` in the 2x2 grid.
-    fn power_button_rect(&self, index: usize) -> (i32, i32, u32, u32) {
-        let col = index as u32 % BUTTON_COLS;
-        let row = index as u32 / BUTTON_COLS;
-        let total_gap = BUTTON_GAP * (BUTTON_COLS - 1);
-        let btn_w = (self.width.saturating_sub(PAD * 2 + total_gap)) / BUTTON_COLS;
-        let x = PAD + col * (btn_w + BUTTON_GAP);
-        let y = self.power_top
-            + self.power_title_h
-            + POWER_TITLE_GAP
-            + row * (self.power_btn_h + BUTTON_GAP);
-        (x as i32, y as i32, btn_w, self.power_btn_h)
     }
 }
 
@@ -540,22 +423,15 @@ enum Hit {
     Title,
     /// The weather block: no action.
     Weather,
-    Power(Power),
     Outside,
 }
 
-/// Classify a click inside the popup. The header and the power buttons are
-/// interactive; clicks elsewhere keep the existing "jump to today" behaviour.
+/// Classify a click inside the popup. The calendar header is interactive;
+/// clicks elsewhere keep the existing "jump to today" behaviour.
 fn hit_test(m: &Metrics, x: i32, y: i32) -> Hit {
     let inside = x >= 0 && y >= 0 && x < m.width as i32 && y < m.height as i32;
     if !inside {
         return Hit::Outside;
-    }
-    for (i, action) in Power::ALL.iter().enumerate() {
-        let (bx, by, bw, bh) = m.power_button_rect(i);
-        if x >= bx && x < bx + bw as i32 && y >= by && y < by + bh as i32 {
-            return Hit::Power(*action);
-        }
     }
     let header_top = m.header_top as i32;
     if y < header_top {
@@ -633,7 +509,6 @@ fn draw(
     view: View,
     today: (i32, u32, u32),
     weather: &Weather,
-    pending: Option<Power>,
     root_depth: u8,
 ) -> Result<()> {
     let colors = DEFAULT_CONFIG.colors;
@@ -642,7 +517,6 @@ fn draw(
     let accent = colors.sel_bg & 0x00ff_ffff;
     let border = mix(colors.norm_border, accent, 0.6);
     let rule = mix(bg, colors.norm_fg, 0.18);
-    let action_bg = mix(bg, colors.norm_fg, 0.09);
     let (w, h) = (m.width, m.height);
 
     pixels.clear();
@@ -806,62 +680,6 @@ fn draw(
         );
     }
 
-    // Power section: a title and a 2x2 grid of session actions. Destructive
-    // actions turn into "Confirm?" on the first click.
-    let power_top = m.power_top as i32;
-    FontSet::fill_rect(
-        pixels,
-        w,
-        h,
-        PAD as i32,
-        power_top - (POWER_GAP as i32 / 2),
-        w - 2 * PAD,
-        1,
-        rule,
-    );
-    centered(
-        font,
-        pixels,
-        m,
-        PAD as i32,
-        w - 2 * PAD,
-        power_top,
-        m.power_title_h,
-        "Power",
-        colors.sel_fg,
-    );
-    for (i, action) in Power::ALL.iter().enumerate() {
-        let (bx, by, bw, bh) = m.power_button_rect(i);
-        let active = pending == Some(*action);
-        let button_bg = if active {
-            mix(bg, DANGER, 0.45)
-        } else {
-            action_bg
-        };
-        FontSet::fill_rect(pixels, w, h, bx, by, bw, bh, button_bg);
-        round_corners(pixels, w, h, bx, by, bw, bh, bg);
-        let fg = if active { 0x00ff_ffff } else { colors.sel_fg };
-        let label = if active { "Confirm?" } else { action.label() };
-        let icon = action.icon();
-        let icon_w = font.text_width(icon);
-        let label_w = font.text_width(label);
-        let total = icon_w + BUTTON_TEXT_GAP + label_w;
-        let start = bx + (bw.saturating_sub(total) / 2) as i32;
-        let ty = by + (bh.saturating_sub(font.height) / 2) as i32;
-        font.draw_text_at(pixels, w, h, start, ty, icon_w + 2, 0, icon, fg);
-        font.draw_text_at(
-            pixels,
-            w,
-            h,
-            start + icon_w as i32 + BUTTON_TEXT_GAP as i32,
-            ty,
-            label_w + 2,
-            0,
-            label,
-            fg,
-        );
-    }
-
     let needs_buffer = image
         .as_ref()
         .is_none_or(|img| img.width() != w as u16 || img.height() != h as u16);
@@ -899,7 +717,6 @@ fn calendar_loop(
     let mut view = home;
     let mut pixels = Vec::new();
     let mut image = None;
-    let mut pending: Option<Power> = None;
 
     loop {
         draw(
@@ -913,14 +730,12 @@ fn calendar_loop(
             view,
             today,
             weather,
-            pending,
             root_depth,
         )?;
         conn.flush()?;
 
         match conn.wait_for_event()? {
             Event::KeyPress(e) => {
-                pending = None;
                 let sym = map.lookup(e.detail, 0).unwrap_or(0);
                 match sym {
                     XK_ESCAPE | ASCII_Q => break,
@@ -942,27 +757,10 @@ fn calendar_loop(
                 };
                 match (e.detail, hit) {
                     (_, Hit::Outside) => break,
-                    (1, Hit::Power(action)) => {
-                        if !action.destructive() || pending == Some(action) {
-                            run_power(action);
-                            break;
-                        }
-                        pending = Some(action);
-                    }
-                    (_, Hit::Power(_)) => {}
-                    (1, Hit::Prev) | (4, _) => {
-                        pending = None;
-                        view.shift_months(-1);
-                    }
-                    (1, Hit::Next) | (5, _) => {
-                        pending = None;
-                        view.shift_months(1);
-                    }
-                    (1, Hit::Title) => {
-                        pending = None;
-                        view = home;
-                    }
-                    _ => pending = None,
+                    (1, Hit::Prev) | (4, _) => view.shift_months(-1),
+                    (1, Hit::Next) | (5, _) => view.shift_months(1),
+                    (1, Hit::Title) => view = home,
+                    _ => {}
                 }
             }
             _ => {}
@@ -1205,14 +1003,11 @@ mod tests {
     fn test_metrics() -> Metrics {
         Metrics {
             width: 336,
-            height: 446,
+            height: 356,
             cell_h: 30,
             header_h: 34,
             weather_h: 50,
             header_top: 74,
-            power_top: 328,
-            power_title_h: 28,
-            power_btn_h: 32,
         }
     }
 
@@ -1223,11 +1018,11 @@ mod tests {
         let (x, y) = popup_origin(area, false, None, &m, 1920, 1080);
         assert_eq!((i32::from(x), i32::from(y)), ((1920 - 336) / 2, 34));
         let (_, y) = popup_origin(area, true, None, &m, 1920, 1080);
-        assert_eq!(i32::from(y), 30 + 1050 - 450);
+        assert_eq!(i32::from(y), 30 + 1050 - 360);
         let tiny = Rect::new(0, 0, 100, 100);
         let (x, y) = popup_origin(tiny, false, None, &m, 100, 100);
         assert_eq!((x, y), (0, 0));
-        // The power button anchors the popup under itself.
+        // An explicit anchor aligns the popup under the invoking bar item.
         let (x, y) = popup_origin(area, false, Some(1900), &m, 1920, 1080);
         assert_eq!((i32::from(x), i32::from(y)), (1900 - 336, 34));
     }
@@ -1241,17 +1036,6 @@ mod tests {
         assert!(matches!(hit_test(&m, 20, 20), Hit::Weather));
         assert!(matches!(hit_test(&m, -1, 20), Hit::Outside));
         assert!(matches!(hit_test(&m, 336, 20), Hit::Outside));
-    }
-
-    #[test]
-    fn power_buttons_are_hit_tested_in_the_grid() {
-        let m = test_metrics();
-        // First button: Lock. Last button: Shut down.
-        assert!(matches!(hit_test(&m, 20, 370), Hit::Power(Power::Lock)));
-        assert!(matches!(
-            hit_test(&m, 180, 410),
-            Hit::Power(Power::Shutdown)
-        ));
     }
 
     #[test]
@@ -1312,17 +1096,5 @@ mod tests {
         assert_eq!(Weather::unavailable().subtitle(), "");
     }
 
-    #[test]
-    fn power_actions_have_distinct_labels_and_icons() {
-        let mut labels = Vec::new();
-        for action in Power::ALL {
-            assert!(!labels.contains(&action.label()));
-            labels.push(action.label());
-            assert_eq!(action.icon().chars().count(), 1);
-        }
-        assert!(!Power::Lock.destructive());
-        assert!(Power::Logout.destructive());
-        assert!(Power::Reboot.destructive());
-        assert!(Power::Shutdown.destructive());
-    }
+
 }
