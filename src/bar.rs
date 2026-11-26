@@ -189,14 +189,16 @@ impl Bar {
         STATUS_ICON_BOX.min(self.height.max(1))
     }
 
-    /// Gap between two compact status icon cells.
+    /// Gap between two compact status icon cells. Doubled from the original
+    /// quarter-cell spacing so the icons read as separate elements.
     fn status_icon_gap(&self) -> u32 {
-        (self.status_icon_box() / 4).max(3)
+        (self.status_icon_box() / 4).max(3).saturating_mul(2)
     }
 
-    /// Horizontal padding around the compact status icon cluster.
+    /// Horizontal padding around the compact status icon cluster, also doubled
+    /// so the cluster is not cramped against the tray or the clock.
     fn status_icon_pad(&self) -> u32 {
-        (self.status_icon_box() / 8).max(2)
+        (self.status_icon_box() / 8).max(2).saturating_mul(2)
     }
 
     /// Width of the compact status icon cluster. Whitespace in `text` only
