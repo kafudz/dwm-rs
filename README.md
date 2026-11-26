@@ -108,8 +108,8 @@ It can also be invoked manually:
 There is deliberately no runtime `config.toml`: upstream is configured by
 editing `config.h` and recompiling, so this port mirrors that model in
 `src/config.rs`. Workspace/tag numbers use `workspace_font` (currently
-`Cairo:size=17`), and the tile/float/monocle layout icons use `layout_font`
-(currently `Cairo:size=17`); leave either empty to inherit the main `font`.
+`JetBrainsMono Nerd Font:size=14`), and the tile/float/monocle layout icons use `layout_font`
+(currently `JetBrainsMono Nerd Font:size=14`); leave either empty to inherit the main `font`.
 Status text keeps the main font. Alt+Shift+R restarts the WM, matching upstream.
 
 ## Build

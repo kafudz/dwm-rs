@@ -43,15 +43,15 @@ const FONT_PX: f32 = 15.0;
 const MAX_APS: usize = 8;
 const EDITOR: &str = "nm-connection-editor";
 
-// Bar icons (Font Awesome 4 range of the Nerd Font used for the bar text).
-/// Connected over Wi-Fi.
-pub const ICON_WIFI: &str = "\u{f1eb}";
-/// Connected over Ethernet (plug).
-pub const ICON_WIRED: &str = "\u{f1e6}";
-/// A connection is being set up.
-pub const ICON_CONNECTING: &str = "\u{f021}";
-/// No connection.
-pub const ICON_OFFLINE: &str = "\u{f05e}";
+// Bar icons: Nerd Font v3 Material Design network glyphs (nf-md-*).
+/// Connected over Wi-Fi (nf-md-wifi).
+pub const ICON_WIFI: &str = "\u{f05a9}";
+/// Connected over Ethernet (nf-md-ethernet).
+pub const ICON_WIRED: &str = "\u{f0200}";
+/// A connection is being set up (nf-md-wifi_sync).
+pub const ICON_CONNECTING: &str = "\u{f16c0}";
+/// No connection (nf-md-wifi_off).
+pub const ICON_OFFLINE: &str = "\u{f05aa}";
 // Popup-only symbols.
 const ICON_GLOBE: &str = "\u{f0ac}";
 const ICON_LOCK: &str = "\u{f023}";

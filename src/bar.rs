@@ -573,7 +573,7 @@ mod tests {
     fn workspace_font_pattern_loads_at_configured_size() {
         let config = &crate::config::DEFAULT_CONFIG;
         let font = FontSet::load(config.workspace_font).expect("workspace font must be loadable");
-        assert!((font.size() - 17.0).abs() < 0.01);
+        assert!((font.size() - 14.0).abs() < 0.01);
         assert!(font.text_width("1") > 0);
     }
 
@@ -581,7 +581,7 @@ mod tests {
     fn layout_font_pattern_loads_at_configured_size() {
         let config = &crate::config::DEFAULT_CONFIG;
         let font = FontSet::load(config.layout_font).expect("layout font must be loadable");
-        assert!((font.size() - 17.0).abs() < 0.01);
+        assert!((font.size() - 14.0).abs() < 0.01);
         assert!(font.text_width("T") > 0);
     }
 

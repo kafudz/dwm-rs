@@ -13,13 +13,22 @@ use x11rb::protocol::xproto::{Atom, AtomEnum, PropMode, Window};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt;
 
-/// `strftime` format shown in the bar, e.g. `Thu 26 Nov  16:51`.
-const CLOCK_FORMAT: &str = "+%a %d %b  %H:%M";
+/// `strftime` format shown in the bar, e.g. `16:51`. Day, month and date are
+/// deliberately not shown; the calendar popup has them.
+const CLOCK_FORMAT: &str = "+%H:%M";
 
-/// Current local time as bar text. Empty when `date` is unavailable, in which
-/// case the bar simply shows no clock.
+/// Nerd Font clock symbol (nf-fa-clock_o) shown before the time.
+pub const CLOCK_ICON: &str = "\u{f017}";
+
+/// Current local time as bar text, e.g. ` 16:51`. Empty when `date` is
+/// unavailable, in which case the bar simply shows no clock.
 pub fn clock_text() -> String {
-    date_output(CLOCK_FORMAT)
+    let time = date_output(CLOCK_FORMAT);
+    if time.is_empty() {
+        time
+    } else {
+        format!("{CLOCK_ICON} {time}")
+    }
 }
 
 /// Run `date <format>` and return its trimmed stdout, or an empty string.
@@ -117,6 +126,12 @@ pub fn spawn_ticker(root: Window, tick_atom: Atom, network_atom: Atom, utf8_atom
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_icon_is_a_single_glyph() {
+        assert_eq!(CLOCK_ICON.chars().count(), 1);
+        assert_eq!(CLOCK_FORMAT, "+%H:%M");
+    }
 
     #[test]
     fn next_poll_is_always_between_one_and_five_seconds() {
