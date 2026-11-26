@@ -55,6 +55,13 @@ fn centered_icon_y(bar_height: u32, icon_size: u32) -> i32 {
     (bar_height.saturating_sub(icon_size) / 2) as i32
 }
 
+/// Lift the clock glyph slightly above the geometric centre of its cell.
+/// Keep the adjustment visual-only: the clock span and click target are
+/// unchanged, and short bars clamp the glyph to the top edge.
+fn clock_icon_y(bar_height: u32) -> i32 {
+    centered_icon_y(bar_height, CLOCK_ICON_SIZE).saturating_sub(2)
+}
+
 /// Width of `text` rendered as uniform icon cells. Whitespace only separates
 /// icons, so runs of spaces do not add extra width.
 fn status_icons_width_for(text: &str, box_w: u32, gap: u32) -> u32 {
@@ -606,7 +613,7 @@ impl Bar {
                     // remain normal text, and clock_span() measures this same
                     // layout for click hit-testing.
                     let icon_x = cx.saturating_add(left_pad as i32);
-                    let icon_y = centered_icon_y(height, CLOCK_ICON_SIZE);
+                    let icon_y = clock_icon_y(height);
                     if let Some(icon) = CLOCK_ICON.chars().next() {
                         self.workspace_font().draw_icon_fitted(
                             &mut pixels,
@@ -790,13 +797,14 @@ mod tests {
     }
 
     #[test]
-    fn clock_icon_cell_is_vertically_centered_in_bar() {
-        // The configured bar is 32 px high, so a 16 px icon has 8 px
-        // above and below its cell. Odd heights differ by at most one pixel.
+    fn clock_icon_is_lifted_two_pixels_from_vertical_center() {
+        // For a 32 px bar, the 16 px clock glyph starts 2 px above the
+        // mathematically centred position. The offset is clamped for short bars.
         assert_eq!(centered_icon_y(32, 16), 8);
-        assert_eq!(centered_icon_y(33, 16), 8);
-        assert_eq!(centered_icon_y(31, 16), 7);
-        assert_eq!(centered_icon_y(8, 16), 0);
+        assert_eq!(clock_icon_y(32), 6);
+        assert_eq!(clock_icon_y(33), 6);
+        assert_eq!(clock_icon_y(31), 5);
+        assert_eq!(clock_icon_y(8), 0);
     }
 
     #[test]

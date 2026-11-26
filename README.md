@@ -196,3 +196,4 @@ display (a few font tests only need a face installed on disk).
 ## Licence
 
 MIT — see [LICENSE](LICENSE).
+Clock glyph vertical alignment is raised by 2 px relative to the bar-centred 16 px cell; clock text and click geometry are unchanged.
