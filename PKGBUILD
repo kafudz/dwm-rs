@@ -3,7 +3,7 @@ _pkgname=dwm-rs
 pkgname=$_pkgname-git
 pkgver=0.2.0.r0.g0000000
 pkgrel=1
-pkgdesc="Safe, pure-Rust dynamic window manager with dwmstatus panel integration"
+pkgdesc="Safe, pure-Rust dynamic window manager with a built-in status bar"
 arch=('x86_64' 'aarch64')
 url="https://codeberg.org/kafudz/dwm"
 license=('MIT')
@@ -16,7 +16,6 @@ makedepends=('cargo' 'git' 'rust')
 checkdepends=('ttf-dejavu' 'fontconfig')
 
 optdepends=(
-  'dwmstatus: status panel that shares the bar with this WM'
   'st: default terminal bound to Mod+Return'
   'xorg-xinit: for starting the X server and WM via startx'
 )

@@ -353,10 +353,7 @@ pub fn summarize(devices: &[Device]) -> &'static str {
 }
 
 fn nmcli(args: &[&str]) -> Option<String> {
-    output_with_timeout(
-        Command::new("nmcli").args(args),
-        READ_COMMAND_TIMEOUT,
-    )
+    output_with_timeout(Command::new("nmcli").args(args), READ_COMMAND_TIMEOUT)
         .ok()
         .filter(|out| out.status.success())
         .and_then(|out| String::from_utf8(out.stdout).ok())
@@ -452,9 +449,9 @@ fn pactl(args: &[&str]) -> Option<String> {
         Command::new("pactl").args(args).env("LC_ALL", "C"),
         READ_COMMAND_TIMEOUT,
     )
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
+    .ok()
+    .filter(|out| out.status.success())
+    .and_then(|out| String::from_utf8(out.stdout).ok())
 }
 
 /// Current default-sink volume, or `None` when `pactl` is unavailable.
@@ -568,11 +565,14 @@ pub fn parse_brightness(out: &str) -> Option<u32> {
 /// Backlight level in percent, or `None` when there is no backlight or
 /// `brightnessctl` is not installed.
 pub fn read_brightness() -> Option<u32> {
-    output_with_timeout(Command::new("brightnessctl").arg("-m"), READ_COMMAND_TIMEOUT)
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .and_then(|text| parse_brightness(&text))
+    output_with_timeout(
+        Command::new("brightnessctl").arg("-m"),
+        READ_COMMAND_TIMEOUT,
+    )
+    .ok()
+    .filter(|out| out.status.success())
+    .and_then(|out| String::from_utf8(out.stdout).ok())
+    .and_then(|text| parse_brightness(&text))
 }
 
 fn set_brightness(percent: u32) {
@@ -703,7 +703,9 @@ fn run_power(action: Power) -> Result<()> {
                 _ => {
                     let user = std::env::var("USER").unwrap_or_default();
                     if user.is_empty() {
-                        return Err(anyhow!("USER is not set; cannot determine which session to log out"));
+                        return Err(anyhow!(
+                            "USER is not set; cannot determine which session to log out"
+                        ));
                     }
                     cmd.args(["terminate-user", &user])
                 }
@@ -735,7 +737,10 @@ enum PopupAction {
     EditConnections,
     ToggleWifi(bool),
     ConnectWifi(String),
-    DisconnectWifi { device: Option<String>, ssid: String },
+    DisconnectWifi {
+        device: Option<String>,
+        ssid: String,
+    },
     Power(Power),
 }
 
@@ -759,10 +764,7 @@ fn wifi_action_for_row(
 }
 
 fn checked_command(program: &str, args: &[&str]) -> Result<()> {
-    let status = status_with_timeout(
-        Command::new(program).args(args),
-        ACTION_COMMAND_TIMEOUT,
-    )
+    let status = status_with_timeout(Command::new(program).args(args), ACTION_COMMAND_TIMEOUT)
         .map_err(|err| anyhow!("{program} did not complete: {err}"))?;
     if status.success() {
         Ok(())
@@ -772,7 +774,10 @@ fn checked_command(program: &str, args: &[&str]) -> Result<()> {
 }
 
 fn run_wifi_toggle(enabled: bool) -> Result<()> {
-    checked_command("nmcli", &["radio", "wifi", if enabled { "on" } else { "off" }])
+    checked_command(
+        "nmcli",
+        &["radio", "wifi", if enabled { "on" } else { "off" }],
+    )
 }
 
 fn run_wifi_disconnect(device: Option<&str>, ssid: &str) -> Result<()> {
@@ -794,10 +799,14 @@ fn run_wifi_connect(ssid: &str) -> Result<()> {
     ) {
         Ok(status) if status.success() => return Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(anyhow!("nmcli is not installed; Wi-Fi controls require NetworkManager"));
+            return Err(anyhow!(
+                "nmcli is not installed; Wi-Fi controls require NetworkManager"
+            ));
         }
         Err(err) if err.kind() == io::ErrorKind::TimedOut => {
-            return Err(anyhow!("NetworkManager did not respond before the Wi-Fi connection timed out"));
+            return Err(anyhow!(
+                "NetworkManager did not respond before the Wi-Fi connection timed out"
+            ));
         }
         _ => {}
     }
@@ -815,7 +824,9 @@ fn run_wifi_connect(ssid: &str) -> Result<()> {
             Err(err) => return Err(anyhow!("could not start {terminal}: {err}")),
         }
     }
-    Err(anyhow!("no supported terminal found; install st or xterm to enter Wi-Fi passwords"))
+    Err(anyhow!(
+        "no supported terminal found; install st or xterm to enter Wi-Fi passwords"
+    ))
 }
 
 fn report_action_error(action: &str, error: anyhow::Error) {
@@ -973,13 +984,22 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) ->
             format!(
                 "On \u{b7} {} {} \u{b7} click to disable",
                 aps.len(),
-                if aps.len() == 1 { "network" } else { "networks" }
+                if aps.len() == 1 {
+                    "network"
+                } else {
+                    "networks"
+                }
             ),
         ),
         Some(false) => (ICON_OFFLINE, "Off \u{b7} click to enable".to_owned()),
         None => (ICON_WIFI, format!("{} networks", aps.len())),
     };
-    lines.push(line_detail(Kind::WifiHeader, wifi_icon, "Wi-Fi", wifi_detail));
+    lines.push(line_detail(
+        Kind::WifiHeader,
+        wifi_icon,
+        "Wi-Fi",
+        wifi_detail,
+    ));
     if panel.wifi_enabled == Some(false) {
         lines.push(line(Kind::Dim, "", "Wi-Fi is disabled"));
     } else if aps.is_empty() {
@@ -1084,7 +1104,11 @@ impl Metrics {
             rows.push(RowSpan { top: y, height });
             y = y.saturating_add(height);
         }
-        let height = if rows.is_empty() { PAD_Y * 2 } else { y + PAD_Y };
+        let height = if rows.is_empty() {
+            PAD_Y * 2
+        } else {
+            y + PAD_Y
+        };
         let width = Self::content_width(font, lines)
             .max(MIN_WIDTH)
             .min(MAX_WIDTH)
@@ -1273,9 +1297,7 @@ fn power_button_rect(
     let button_w = m.width.saturating_sub(PAD * 2 + gap) / POWER_BUTTON_COLS;
     let button_h = font_height + POWER_BUTTON_HEIGHT_EXTRA;
     let x = PAD + col * (button_w + POWER_BUTTON_GAP);
-    let y = row.top
-        + POWER_BUTTON_VERTICAL_INSET
-        + button_row * (button_h + POWER_BUTTON_GAP);
+    let y = row.top + POWER_BUTTON_VERTICAL_INSET + button_row * (button_h + POWER_BUTTON_GAP);
     Some((x as i32, y as i32, button_w, button_h))
 }
 
@@ -1289,8 +1311,7 @@ fn power_action_at(
 ) -> Option<Power> {
     Power::ALL.iter().enumerate().find_map(|(i, action)| {
         let (bx, by, bw, bh) = power_button_rect(m, row_index, i, font_height)?;
-        (x >= bx && x < bx + bw as i32 && y >= by && y < by + bh as i32)
-            .then_some(*action)
+        (x >= bx && x < bx + bw as i32 && y >= by && y < by + bh as i32).then_some(*action)
     })
 }
 
@@ -1339,9 +1360,7 @@ fn draw(
             | Kind::PowerHeader
             | Kind::VolumeHeader
             | Kind::BrightnessHeader
-            | Kind::Active => {
-                colors.sel_fg
-            }
+            | Kind::Active => colors.sel_fg,
             Kind::Dim => dim,
             Kind::Action => colors.sel_fg,
             _ => colors.norm_fg,
@@ -1402,8 +1421,7 @@ fn draw(
 
         if l.kind == Kind::PowerButtons {
             for (button_index, action) in Power::ALL.iter().enumerate() {
-                let Some((bx, by, bw, bh)) =
-                    power_button_rect(m, i, button_index, font.height)
+                let Some((bx, by, bw, bh)) = power_button_rect(m, i, button_index, font.height)
                 else {
                     continue;
                 };
@@ -1422,7 +1440,17 @@ fn draw(
                 let total = icon_w + POWER_BUTTON_TEXT_GAP + label_w;
                 let start = bx + (bw.saturating_sub(total) / 2) as i32;
                 let ty = by + (bh.saturating_sub(font.height) / 2) as i32;
-                font.draw_text_at(&mut pixels, w, h, start, ty, icon_w + 2, 0, action.icon(), fg);
+                font.draw_text_at(
+                    &mut pixels,
+                    w,
+                    h,
+                    start,
+                    ty,
+                    icon_w + 2,
+                    0,
+                    action.icon(),
+                    fg,
+                );
                 font.draw_text_at(
                     &mut pixels,
                     w,
@@ -1580,9 +1608,9 @@ fn popup_loop(
                             }
                         }
                         Some(Kind::PowerButtons) => {
-                            if let Some(action) = row_index.and_then(|row| {
-                                power_action_at(m, row, x, y, font.height)
-                            }) {
+                            if let Some(action) =
+                                row_index.and_then(|row| power_action_at(m, row, x, y, font.height))
+                            {
                                 if !action.destructive() || pending_power == Some(action) {
                                     return Ok(Some(PopupAction::Power(action)));
                                 }
@@ -1645,46 +1673,45 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
     // Query the independent desktop services concurrently. Every process has
     // a hard timeout, so a wedged NetworkManager or audio daemon cannot make
     // the system popup appear frozen before its X window is even created.
-    let (devices, wifi_enabled, mut aps, vol, bright, battery) =
-        thread::scope(|scope| {
-            let devices_task = scope.spawn(|| {
-                nmcli(&[
-                    "-t",
-                    "-f",
-                    "DEVICE,TYPE,STATE,CONNECTION",
-                    "device",
-                    "status",
-                ])
-                .map(|text| parse_devices(&text))
-            });
-            let wifi_task = scope.spawn(read_wifi_enabled);
-            let aps_task = scope.spawn(|| {
-                nmcli(&[
-                    "-t",
-                    "-f",
-                    "IN-USE,SSID,SIGNAL,SECURITY",
-                    "device",
-                    "wifi",
-                    "list",
-                    "--rescan",
-                    "no",
-                ])
-                .map(|text| parse_access_points(&text))
-                .unwrap_or_default()
-            });
-            let volume_task = scope.spawn(read_volume);
-            let brightness_task = scope.spawn(read_brightness);
-            let battery_task = scope.spawn(read_battery);
-
-            (
-                devices_task.join().ok().flatten(),
-                wifi_task.join().ok().flatten(),
-                aps_task.join().unwrap_or_default(),
-                volume_task.join().ok().flatten(),
-                brightness_task.join().ok().flatten(),
-                battery_task.join().ok().flatten(),
-            )
+    let (devices, wifi_enabled, mut aps, vol, bright, battery) = thread::scope(|scope| {
+        let devices_task = scope.spawn(|| {
+            nmcli(&[
+                "-t",
+                "-f",
+                "DEVICE,TYPE,STATE,CONNECTION",
+                "device",
+                "status",
+            ])
+            .map(|text| parse_devices(&text))
         });
+        let wifi_task = scope.spawn(read_wifi_enabled);
+        let aps_task = scope.spawn(|| {
+            nmcli(&[
+                "-t",
+                "-f",
+                "IN-USE,SSID,SIGNAL,SECURITY",
+                "device",
+                "wifi",
+                "list",
+                "--rescan",
+                "no",
+            ])
+            .map(|text| parse_access_points(&text))
+            .unwrap_or_default()
+        });
+        let volume_task = scope.spawn(read_volume);
+        let brightness_task = scope.spawn(read_brightness);
+        let battery_task = scope.spawn(read_battery);
+
+        (
+            devices_task.join().ok().flatten(),
+            wifi_task.join().ok().flatten(),
+            aps_task.join().unwrap_or_default(),
+            volume_task.join().ok().flatten(),
+            brightness_task.join().ok().flatten(),
+            battery_task.join().ok().flatten(),
+        )
+    });
     if wifi_enabled == Some(false) {
         aps.clear();
     }
@@ -1803,7 +1830,10 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
                 .stderr(Stdio::null())
                 .spawn()
             {
-                report_action_error("Edit connections", anyhow!("could not start {EDITOR}: {err}"));
+                report_action_error(
+                    "Edit connections",
+                    anyhow!("could not start {EDITOR}: {err}"),
+                );
             }
         }
         Some(PopupAction::ToggleWifi(enabled)) => {
@@ -1919,7 +1949,9 @@ mod tests {
                 && line.icon == ICON_WIFI
         }));
         assert!(lines.iter().any(|line| {
-            line.kind == Kind::WifiAccessPoint && line.text == "Cafe" && line.detail == "Connect \u{b7} 65%"
+            line.kind == Kind::WifiAccessPoint
+                && line.text == "Cafe"
+                && line.detail == "Connect \u{b7} 65%"
         }));
 
         let disabled = build_lines(
@@ -2179,7 +2211,7 @@ mod tests {
         // 11px height is centered on the horizontal track's 1px centreline.
         for y in 0..h {
             for x in 0..w {
-                let is_handle = x == 11 && (0..=10).contains(&y);
+                let is_handle = x == 11 && (y == 0..=10).contains(&y);
                 let is_track = y == 5 && (2..21).contains(&x);
                 if is_handle {
                     assert_eq!(interactive[(y * w + x) as usize], 0x33_3333);
@@ -2267,7 +2299,9 @@ mod tests {
         assert_eq!(lines.first().map(|l| l.kind), Some(Kind::Header));
         assert!(lines.iter().any(|l| l.text.contains("not available")));
         assert_eq!(lines.last().map(|l| l.kind), Some(Kind::PowerButtons));
-        assert!(lines.iter().any(|l| l.kind == Kind::PowerHeader && l.text == "Power"));
+        assert!(lines
+            .iter()
+            .any(|l| l.kind == Kind::PowerHeader && l.text == "Power"));
 
         let devices = [dev("wlan0", "wifi", "connected", "Home")];
         let aps = [AccessPoint {
@@ -2282,7 +2316,9 @@ mod tests {
             .iter()
             .any(|l| l.kind == Kind::WifiHeader && l.icon == ICON_WIFI && l.text == "Wi-Fi"));
         assert!(lines.iter().any(|l| {
-            l.kind == Kind::Active && l.icon == ICON_CHECK && l.text == "Home"
+            l.kind == Kind::Active
+                && l.icon == ICON_CHECK
+                && l.text == "Home"
                 && l.detail == "Disconnect \u{b7} 70%"
         }));
         let open = [AccessPoint {
@@ -2292,10 +2328,10 @@ mod tests {
             security: "--".into(),
         }];
         let lines = build_lines(Some(&devices), &open, Panel::default());
-        assert!(lines
-            .iter()
-            .any(|l| l.kind == Kind::WifiAccessPoint && l.icon == ICON_UNLOCK
-                && l.text == "Cafe" && l.detail == "Connect \u{b7} 40%"));
+        assert!(lines.iter().any(|l| l.kind == Kind::WifiAccessPoint
+            && l.icon == ICON_UNLOCK
+            && l.text == "Cafe"
+            && l.detail == "Connect \u{b7} 40%"));
         let locked = [AccessPoint {
             in_use: false,
             ssid: "Lab".into(),
@@ -2366,14 +2402,16 @@ mod tests {
             .position(|l| l.kind == Kind::Header && l.text == "Options")
             .unwrap();
         let edit = lines.iter().position(|l| l.kind == Kind::Action).unwrap();
-        let power = lines.iter().position(|l| l.kind == Kind::PowerHeader).unwrap();
-        let buttons = lines.iter().position(|l| l.kind == Kind::PowerButtons).unwrap();
+        let power = lines
+            .iter()
+            .position(|l| l.kind == Kind::PowerHeader)
+            .unwrap();
+        let buttons = lines
+            .iter()
+            .position(|l| l.kind == Kind::PowerButtons)
+            .unwrap();
         assert!(
-            network < wifi
-                && wifi < options
-                && options < edit
-                && edit < power
-                && power < buttons
+            network < wifi && wifi < options && options < edit && edit < power && power < buttons
         );
         assert_eq!(lines[buttons].text, "");
     }
@@ -2383,7 +2421,10 @@ mod tests {
         let m = Metrics {
             width: 320,
             height: 120,
-            rows: vec![RowSpan { top: PAD_Y, height: 88 }],
+            rows: vec![RowSpan {
+                top: PAD_Y,
+                height: 88,
+            }],
         };
         assert_eq!(power_action_at(&m, 0, 20, 30, 13), Some(Power::Lock));
         assert_eq!(power_action_at(&m, 0, 170, 30, 13), Some(Power::Logout));

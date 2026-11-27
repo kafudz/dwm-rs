@@ -26,9 +26,8 @@ use crate::keys::{Action, KeyMap, MenuMode, CLEANMASK, LOCK, MOD2};
 use crate::layout::{self, LayoutKind};
 use crate::monitor::Monitor;
 use crate::rules;
-use crate::status_panel::{self, PanelWindow};
 use crate::systray::Systray;
-use crate::util::{Rect, TAGMASK};
+use crate::util::{effective_status_width, resolve_status_text, Rect, TAGMASK};
 
 /// X11 borders on 32-bit ARGB clients use the high byte as alpha. Configured
 /// colours are plain RGB with alpha 0, which makes Chromium's border invisible
@@ -89,9 +88,6 @@ pub struct Wm {
     /// loop consumes motion/release events and defers everything else so the
     /// main dispatch loop still sees it.
     deferred_events: VecDeque<Event>,
-    /// Last observed geometry of the dwmstatus panels, used to ignore
-    /// Map/ConfigureNotify events that changed nothing.
-    panel_snapshot: Vec<PanelWindow>,
     /// A root-window click grab is installed while a dismissible popup is
     /// mapped, so a click outside it can close it.
     popup_grab: bool,
@@ -262,7 +258,6 @@ impl Wm {
             popup_child: None,
             last_reap: Instant::now(),
             deferred_events: VecDeque::new(),
-            panel_snapshot: Vec::new(),
             popup_grab: false,
             clock_text: crate::clock::clock_text(),
             network_text: initial_network_text,
@@ -290,13 +285,9 @@ impl Wm {
         };
         wm.scan()?;
 
-        // Panels may already be mapped when the WM starts (dwmstatus launched
-        // first), and `update_geometry` can return early when nothing changed.
-        wm.panel_snapshot = wm.status_panel_windows();
         wm.update_client_list()?;
         wm.update_focus()?;
         wm.update_status();
-        wm.raise_status_panels();
         wm.conn.flush()?;
         Ok(wm)
     }
@@ -663,11 +654,6 @@ impl Wm {
         );
 
         let (instance, class) = self.atoms.get_wm_class(&self.conn, window);
-        if cfg!(feature = "dwmstatus") && status_panel::is_panel_class(&class) {
-            // The panel is override-redirect and paints itself over the bar.
-            return Err(anyhow!("dwmstatus panel is not managed by the WM"));
-        }
-        let is_status_popup = cfg!(feature = "dwmstatus") && status_panel::is_popup_class(&class);
 
         let result = if cfg!(feature = "rules") {
             rules::apply(self.config.rules, &self.atoms, &self.conn, window)
@@ -718,14 +704,11 @@ impl Wm {
 
         let client = &mut self.clients[key];
         client.is_floating = result.floating || trans.is_some() || is_dock || is_dialog;
-        client.is_status_panel = false;
-        client.is_status_popup = is_status_popup;
-        client.dismiss_on_outside_click = is_status_popup
-            || self
-                .config
-                .dismiss_classes
-                .iter()
-                .any(|name| *name == class || *name == instance);
+        client.dismiss_on_outside_click = self
+            .config
+            .dismiss_classes
+            .iter()
+            .any(|name| *name == class || *name == instance);
         client.never_focus = is_dock;
         client.hints = read_size_hints(&self.atoms, &self.conn, window);
         client.is_fixed = client.hints.is_fixed();
@@ -788,7 +771,7 @@ impl Wm {
         if mon_idx < self.monitors.len() {
             let area = self.monitors[mon_idx].geometry;
             let client = &mut self.clients[key];
-            if client.is_floating && !client.is_fullscreen && !is_status_popup {
+            if client.is_floating && !client.is_fullscreen {
                 client.geom.x = (area.x + (area.w as i32 - client.geom.w as i32) / 2).max(area.x);
                 client.geom.y = (area.y + (area.h as i32 - client.geom.h as i32) / 2).max(area.y);
                 self.conn
@@ -1227,7 +1210,6 @@ impl Wm {
         }
         self.place_bar_windows().ok();
         self.refresh_systray().ok();
-        self.panel_snapshot = self.status_panel_windows();
     }
 
     /// Upstream `toggleview()`: mutate only the active slot; a zero result is
@@ -1717,11 +1699,9 @@ impl Wm {
             &self.network_text,
             network_span,
         );
-        // Do not raise the bar here. Raising it on every redraw buried the
-        // dwmstatus panel; the panel's restack then fired another event, which
-        // redrew the bar again: an endless loop that showed as flicker. The bar
-        // is stacked once when it is created and kept below floating windows
-        // and the panel by `restack()`.
+        // Do not raise the bar here: restacking it on every redraw generates
+        // events that trigger another redraw. The bar is stacked once when it
+        // is created and kept below floating windows by `restack()`.
     }
 
     pub fn draw_all_bars(&mut self) {
@@ -1824,22 +1804,18 @@ impl Wm {
         }
     }
 
-    /// Whether a click on top-level `window` counts as "inside" a popup: the
-    /// popup itself, or the dwmstatus panel that toggles it (closing the popup
-    /// here would let the panel's own click immediately reopen it).
+    /// Whether a click on top-level `window` counts as "inside" a popup.
     pub(crate) fn is_popup_window(&self, window: Window) -> bool {
         if window == x11rb::NONE {
             return false;
         }
         self.client_key(window)
             .is_some_and(|key| self.clients[key].dismiss_on_outside_click)
-            || self.panel_snapshot.iter().any(|p| p.window == window)
-            || self.dwmstatus_class(window) == Some("panel")
     }
 
     /// Close every mapped dismissible popup. Clients that do not speak
     /// `WM_DELETE_WINDOW` are unmapped, never killed: `XKillClient` would take
-    /// down the whole connection, which for a dwmstatus popup is the status bar.
+    /// down the whole connection of a client that may own other windows.
     pub(crate) fn dismiss_popups(&mut self) {
         let windows: Vec<Window> = self
             .clients
@@ -1904,81 +1880,10 @@ impl Wm {
         self.sync_popup_grab();
         self.update_status();
         self.refresh_systray().ok();
-        if self.refresh_panel_snapshot() {
-            self.raise_status_panels();
-        }
         self.conn.flush().ok();
     }
 
-    // ------------------------------------------------------------ dwmstatus
-
-    /// Root children with `WM_CLASS=dwmstatus` that are viewable and
-    /// override-redirect, as upstream's `isstatuspanel()` expects.
-    ///
-    /// Requests are pipelined (all sends before any reply) so the scan costs
-    /// roughly one round-trip instead of one per root child. The result is
-    /// sorted by window id: `QueryTree` returns stacking order, and comparing
-    /// snapshots in that order reported false "changes" on every restack.
-    fn status_panel_windows(&self) -> Vec<PanelWindow> {
-        if !cfg!(feature = "dwmstatus") {
-            return Vec::new();
-        }
-        let Ok(reply) = self.conn.query_tree(self.root) else {
-            return Vec::new();
-        };
-        let Ok(tree) = reply.reply() else {
-            return Vec::new();
-        };
-
-        let attr_cookies: Vec<_> = tree
-            .children
-            .iter()
-            .filter_map(|&w| self.conn.get_window_attributes(w).ok().map(|c| (w, c)))
-            .collect();
-        let mut candidates = Vec::new();
-        for (window, cookie) in attr_cookies {
-            let Ok(attrs) = cookie.reply() else { continue };
-            if attrs.map_state == MapState::VIEWABLE && attrs.override_redirect {
-                candidates.push(window);
-            }
-        }
-
-        // Class + geometry only for the few override-redirect candidates.
-        let geom_cookies: Vec<_> = candidates
-            .iter()
-            .filter(|&&w| status_panel::is_panel_class(&self.atoms.get_wm_class(&self.conn, w).1))
-            .filter_map(|&w| self.conn.get_geometry(w).ok().map(|c| (w, c)))
-            .collect();
-        let mut panels = Vec::new();
-        for (window, cookie) in geom_cookies {
-            let Ok(geom) = cookie.reply() else { continue };
-            panels.push(PanelWindow {
-                window,
-                x: geom.x as i32,
-                y: geom.y as i32,
-                width: geom.width as u32,
-                height: geom.height as u32,
-                viewable: true,
-                override_redirect: true,
-            });
-        }
-        panels.sort_unstable_by_key(|p| p.window);
-        panels
-    }
-
-    /// Width of the dwmstatus panel covering this monitor's bar.
-    pub fn status_panel_width(&self, mon_idx: usize) -> u32 {
-        let Some(mon) = self.monitors.get(mon_idx) else {
-            return 0;
-        };
-        if !mon.showbar {
-            return 0;
-        }
-        // Use the cached snapshot. Scanning root children here would happen on
-        // every bar redraw, and a redraw is triggered by panel events, so the
-        // scan would feed itself.
-        status_panel::panel_width(mon.bar_y, self.bar.height, &self.panel_snapshot)
-    }
+    // ----------------------------------------------------------- status
 
     /// Width reserved for the tray on one monitor. Upstream's
     /// `getsystraywidth(m)` returns zero on every monitor the tray does not
@@ -1999,22 +1904,17 @@ impl Wm {
         }
     }
 
-    /// Space reserved for status text/panel before the systray.
+    /// Space reserved for the root-window status text before the systray.
     pub fn status_width(&self, mon_idx: usize) -> u32 {
         let text = self
             .monitors
             .get(mon_idx)
             .map(|m| m.status_text.as_str())
             .unwrap_or("");
-        let panel = if cfg!(feature = "dwmstatus") {
-            self.status_panel_width(mon_idx)
-        } else {
-            0
-        };
-        if panel == 0 && text.trim().is_empty() {
+        if text.trim().is_empty() {
             return 0;
         }
-        status_panel::effective_status_width(self.bar.text_width(text), self.bar.lrpad(), panel)
+        effective_status_width(self.bar.text_width(text), self.bar.lrpad())
     }
 
     /// Box `(x, width)` of the network icon on monitor `mon_idx`: right-aligned
@@ -2064,17 +1964,14 @@ impl Wm {
         let net_wm_name = self
             .atoms
             .get_text_opt(&self.conn, self.root, self.atoms.net_wm_name);
-        // No built-in "dwm-rs <version>" label: with no status program the
-        // right-hand status area stays empty.
-        status_panel::resolve_status_text(wm_name.as_deref(), net_wm_name.as_deref(), "")
+        // No built-in "dwm-rs <version>" label: with nothing set on the root
+        // window the right-hand status area stays empty.
+        resolve_status_text(wm_name.as_deref(), net_wm_name.as_deref())
     }
 
-    /// Root-name change from `dwmstatus`: redraw only when the text really
-    /// differs, since the status program rewrites it on a timer.
+    /// Root-name change (`xsetroot -name`): redraw only when the text really
+    /// differs, since status scripts often rewrite it on a timer.
     pub fn update_status_if_changed(&mut self) {
-        if !cfg!(feature = "dwmstatus") {
-            return;
-        }
         let text = self.read_status_text();
         if self.monitors.iter().all(|m| m.status_text == text) {
             return;
@@ -2114,9 +2011,6 @@ impl Wm {
     }
 
     pub fn update_status(&mut self) {
-        if !cfg!(feature = "dwmstatus") {
-            return;
-        }
         let text = self.read_status_text();
         self.apply_status_text(text);
     }
@@ -2127,102 +2021,6 @@ impl Wm {
         }
         self.refresh_systray().ok();
         self.draw_all_bars();
-    }
-
-    fn dwmstatus_class(&self, window: Window) -> Option<&'static str> {
-        if !cfg!(feature = "dwmstatus") || window == self.root {
-            return None;
-        }
-        let (_, class) = self.atoms.get_wm_class(&self.conn, window);
-        if status_panel::is_panel_class(&class) {
-            Some("panel")
-        } else if status_panel::is_popup_class(&class) {
-            Some("popup")
-        } else {
-            None
-        }
-    }
-
-    pub fn is_dwmstatus_panel_window(&self, window: Window) -> bool {
-        if !cfg!(feature = "dwmstatus") {
-            return false;
-        }
-        self.panel_snapshot.iter().any(|p| p.window == window)
-            || self.dwmstatus_class(window) == Some("panel")
-    }
-
-    pub fn is_dwmstatus_popup_window(&self, window: Window) -> bool {
-        if !cfg!(feature = "dwmstatus") {
-            return false;
-        }
-        self.client_key(window)
-            .is_some_and(|k| self.clients[k].is_status_popup)
-            || self.dwmstatus_class(window) == Some("popup")
-    }
-
-    pub fn is_dwmstatus_window(&self, window: Window) -> bool {
-        if !cfg!(feature = "dwmstatus") || window == self.root {
-            return false;
-        }
-        // Fast paths first: known panels and managed popups need no server
-        // round-trip. This runs on every Map/ConfigureNotify.
-        self.panel_snapshot.iter().any(|p| p.window == window)
-            || self
-                .client_key(window)
-                .is_some_and(|k| self.clients[k].is_status_popup)
-            || self.dwmstatus_class(window).is_some()
-    }
-
-    /// Rescan root children and update the cached panel list. Returns whether
-    /// anything changed.
-    fn refresh_panel_snapshot(&mut self) -> bool {
-        let snapshot = self.status_panel_windows();
-        if snapshot == self.panel_snapshot {
-            return false;
-        }
-        self.panel_snapshot = snapshot;
-        true
-    }
-
-    /// Rebuild the panel cache after a status window disappeared.
-    pub(crate) fn rescan_status_panels(&mut self) {
-        if self.refresh_panel_snapshot() {
-            self.update_status();
-            self.raise_status_panels();
-        }
-    }
-
-    /// Map/ConfigureNotify re-layout hook for the dwmstatus panel and popups.
-    pub fn on_status_window_change(&mut self, window: Window) {
-        if !self.is_dwmstatus_window(window) {
-            return;
-        }
-        // Only react when a panel really appeared, moved or resized. Re-raising
-        // panels on every event made their own restacking generate new events,
-        // which pegged the CPU.
-        if !self.refresh_panel_snapshot() {
-            return;
-        }
-        self.update_status();
-        self.raise_status_panels();
-    }
-
-    /// Lift existing panels above freshly mapped bars, e.g. after a restart.
-    /// Uses the cached snapshot (every caller refreshes it first), avoiding a
-    /// second full `QueryTree` + per-child attribute/class scan.
-    pub fn raise_status_panels(&self) {
-        if !cfg!(feature = "dwmstatus") {
-            return;
-        }
-        for panel in &self.panel_snapshot {
-            self.conn
-                .configure_window(
-                    panel.window,
-                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                )
-                .ok();
-        }
-        self.conn.flush().ok();
     }
 
     pub fn spawn(&mut self, argv: &[&str]) {
@@ -2585,9 +2383,6 @@ impl Wm {
             self.arrange(i);
         }
         self.update_focus()?;
-        // Panel overlap depends on each monitor's bar position, which may have
-        // moved during a hotplug.
-        self.panel_snapshot = self.status_panel_windows();
         Ok(())
     }
 
@@ -3051,9 +2846,13 @@ mod tests {
 
     #[test]
     fn next_layout_cycles_every_configured_layout() {
-        let layouts = [LayoutKind::Tile, LayoutKind::Floating, LayoutKind::Monocle];
+        let layouts = [
+            LayoutKind::Spiral,
+            LayoutKind::Floating,
+            LayoutKind::Monocle,
+        ];
         assert_eq!(
-            next_layout_kind(&layouts, LayoutKind::Tile),
+            next_layout_kind(&layouts, LayoutKind::Spiral),
             LayoutKind::Floating
         );
         assert_eq!(
@@ -3062,7 +2861,7 @@ mod tests {
         );
         assert_eq!(
             next_layout_kind(&layouts, LayoutKind::Monocle),
-            LayoutKind::Tile
+            LayoutKind::Spiral
         );
     }
 

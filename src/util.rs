@@ -54,17 +54,25 @@ pub const fn normalise_tags(mask: u32) -> u32 {
 /// still pass ordered bounds, but a misconfiguration must never crash the WM.
 pub const fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
     let v = if v < lo { lo } else { v };
-    if v > hi { hi } else { v }
+    if v > hi {
+        hi
+    } else {
+        v
+    }
 }
 
 /// Same contract as [`clamp_u32`]; `i32::clamp` panics on inverted bounds.
 pub const fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
     let v = if v < lo { lo } else { v };
-    if v > hi { hi } else { v }
+    if v > hi {
+        hi
+    } else {
+        v
+    }
 }
 
 /// Split `total` into `n` parts that differ by at most 1 and sum to `total`.
-/// Used by tests and by the tile layout to avoid rounding drift.
+/// Handy for layouts that need to avoid rounding drift.
 ///
 /// The distribution is computed in `u64` so it stays lossless even for
 /// `n > u32::MAX` (the old `n.min(u32::MAX)` cast broke the sum invariant).
@@ -78,6 +86,31 @@ pub fn split_evenly(total: u32, n: usize) -> Vec<u32> {
     (0..n)
         .map(|i| (base + u64::from((i as u64) < rem)) as u32)
         .collect()
+}
+
+/// Width reserved for the root-window status text.
+///
+/// Upstream `statuswidth()` is `TEXTW(stext) - lrpad / 2 + 2`; since `TEXTW`
+/// is the text width plus `lrpad`, this is `text_width + lrpad / 2 + 2` for
+/// visible text. An empty status string reserves nothing, so no blank gutter
+/// is left at the bar's right edge.
+pub fn effective_status_width(text_width: u32, lrpad: u32) -> u32 {
+    if text_width == 0 {
+        return 0;
+    }
+    text_width.saturating_add(lrpad / 2).saturating_add(2)
+}
+
+/// Resolve the status text drawn on the bar from the root window's names.
+///
+/// `WM_NAME` (what `xsetroot -name` sets) takes priority; `_NET_WM_NAME` is
+/// only consulted when `WM_NAME` is missing entirely.
+pub fn resolve_status_text(wm_name: Option<&str>, net_wm_name: Option<&str>) -> String {
+    wm_name
+        .or(net_wm_name)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -133,5 +166,20 @@ mod tests {
         assert!(r.contains(14, 14));
         assert!(!r.contains(15, 14));
         assert!(!r.contains(4, 6));
+    }
+
+    #[test]
+    fn status_width_reserves_text_plus_padding() {
+        assert_eq!(effective_status_width(400, 16), 410);
+        assert_eq!(effective_status_width(0, 16), 0);
+        assert_eq!(effective_status_width(u32::MAX, 16), u32::MAX);
+    }
+
+    #[test]
+    fn root_name_beats_net_name() {
+        assert_eq!(resolve_status_text(Some(" root "), Some("other")), "root");
+        assert_eq!(resolve_status_text(Some(" "), Some("other")), "");
+        assert_eq!(resolve_status_text(None, Some("other")), "other");
+        assert_eq!(resolve_status_text(None, None), "");
     }
 }

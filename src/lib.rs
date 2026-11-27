@@ -5,8 +5,8 @@
 //! separate from protocol plumbing so it can be unit tested without a display.
 //!
 //! All optional patch areas are enabled by default and exposed as Cargo
-//! features: `systray` (`xembed`), `text`, `multi-monitor`, `mouse`, `rules`,
-//! `dwmstatus` (`dwmstatus-panel`) and `refresh-rate` (`refresh_rate`).
+//! features: `systray` (`xembed`), `text`, `multi-monitor`, `mouse`, `rules`
+//! and `refresh-rate` (`refresh_rate`).
 
 #![deny(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
@@ -25,7 +25,6 @@ pub mod menu;
 pub mod monitor;
 pub mod network;
 pub mod rules;
-pub mod status_panel;
 pub mod systray;
 pub mod util;
 pub mod wm;

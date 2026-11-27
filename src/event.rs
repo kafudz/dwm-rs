@@ -31,20 +31,10 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                 let _ = wm.refresh_systray();
                 return;
             }
-            // Managed clients are by far the common case; checking the reverse
-            // index first avoids classifying every client unmap as a possible
-            // dwmstatus window.
             if let Some(key) = wm.client_key(e.window) {
-                if wm.clients[key].is_status_popup {
-                    wm.on_status_window_change(e.window);
-                }
                 if wm.clients[key].is_mapped {
                     wm.unmanage(e.window);
                 }
-                return;
-            }
-            if wm.is_dwmstatus_panel_window(e.window) || wm.is_dwmstatus_popup_window(e.window) {
-                wm.on_status_window_change(e.window);
             }
         }
         Event::DestroyNotify(e) => {
@@ -52,7 +42,6 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                 .systray
                 .as_ref()
                 .is_some_and(|tray| tray.is_icon(e.window));
-            let was_client = wm.client_key(e.window).is_some();
             if let Some(tray) = wm.systray.as_mut() {
                 tray.undock(e.window);
             }
@@ -61,10 +50,6 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                 // Give the icon's slot back to the bar.
                 let _ = wm.refresh_systray();
                 wm.draw_all_bars();
-            } else if !was_client {
-                // A panel is an override-redirect window, so it is never a
-                // managed client. Drop the bar space it reserved.
-                wm.rescan_status_panels();
             }
         }
         Event::ConfigureRequest(e) => {
@@ -291,25 +276,11 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
             {
                 wm.on_systray_icon_map(e.window);
                 let _ = wm.refresh_systray();
-            } else if let Some(key) = wm.client_key(e.window) {
-                if wm.clients[key].is_status_popup {
-                    wm.on_status_window_change(e.window);
-                }
-            } else {
-                wm.on_status_window_change(e.window);
             }
         }
         Event::ConfigureNotify(e) => {
             if e.window == wm.root {
                 wm.refresh();
-            } else if let Some(key) = wm.client_key(e.window) {
-                // The WM produced this geometry itself; only status popups
-                // need to re-run the panel hook.
-                if wm.clients[key].is_status_popup {
-                    wm.on_status_window_change(e.window);
-                }
-            } else {
-                wm.on_status_window_change(e.window);
             }
         }
         Event::MappingNotify(_) => {
@@ -397,9 +368,7 @@ fn handle_button(
                     let cx_end = cx + cw as i32;
                     let tray_width = wm.systray_width_for(idx) as i32;
                     let tray_left = if wm.config.systray_before_network && tray_width > 0 {
-                        let anchor = network
-                            .map(|(nx, _)| nx)
-                            .unwrap_or(barw - statusw - gap);
+                        let anchor = network.map(|(nx, _)| nx).unwrap_or(barw - statusw - gap);
                         anchor - tray_width - wm.config.systray_network_gap as i32
                     } else {
                         barw - statusw - gap

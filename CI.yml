@@ -24,7 +24,7 @@ jobs:
 
       - name: feature matrix
         run: |
-          for feature in systray xembed text multi-monitor mouse rules dwmstatus dwmstatus-panel refresh-rate refresh_rate; do
+          for feature in systray xembed text multi-monitor mouse rules refresh-rate refresh_rate; do
             cargo check --no-default-features --features "$feature" --all-targets || exit 1
           done
 

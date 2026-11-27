@@ -31,8 +31,8 @@ use crate::config::Config;
 use crate::font::FontSet;
 use crate::monitor::Monitor;
 
-/// `WM_CLASS` advertised by every bar window. `dwmstatus` discovers the bar
-/// through this hint so its panels can inherit the bar height and geometry.
+/// `WM_CLASS` advertised by every bar window, identical to upstream's so
+/// scripts and rules that match the bar keep working.
 pub const BAR_WM_CLASS: &[u8] = b"dwm\0dwm\0";
 /// Upstream `STATUSGAP` from `dwm.c`.
 pub const STATUS_GAP: u32 = 6;
@@ -59,7 +59,9 @@ fn centered_icon_y(bar_height: u32, icon_size: u32) -> i32 {
 /// The offset is visual-only and clamps at the top edge for short bars, so
 /// no icon can acquire a negative drawing coordinate.
 fn bar_icon_y(bar_height: u32, icon_size: u32) -> i32 {
-    centered_icon_y(bar_height, icon_size).saturating_sub(2).max(0)
+    centered_icon_y(bar_height, icon_size)
+        .saturating_sub(2)
+        .max(0)
 }
 
 /// Clock glyph uses the same vertical alignment as the other bar icons.
@@ -378,7 +380,7 @@ impl Bar {
                 .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS),
         )?;
         // Keep the class hint byte-for-byte compatible with upstream's
-        // `dwm`/`dwm` bar windows; dwmstatus matches on both strings.
+        // `dwm`/`dwm` bar windows.
         conn.change_property(
             PropMode::REPLACE,
             window,
@@ -574,22 +576,20 @@ impl Bar {
         // tray and just left of the status area. Each glyph is scaled into the same square cell, so the icons
         // all have the same size regardless of their natural ink bounds.
         let mut right_limit = status_x;
-        let network_left = network_span
-            .filter(|&(nx, _)| nx >= x)
-            .map(|(nx, nw)| {
-                FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
-                self.draw_status_icons(
-                    &mut pixels,
-                    width,
-                    height,
-                    nx,
-                    network_text,
-                    c.norm_fg,
-                    POWER_FG,
-                );
-                right_limit = right_limit.min(nx);
-                nx
-            });
+        let network_left = network_span.filter(|&(nx, _)| nx >= x).map(|(nx, nw)| {
+            FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
+            self.draw_status_icons(
+                &mut pixels,
+                width,
+                height,
+                nx,
+                network_text,
+                c.norm_fg,
+                POWER_FG,
+            );
+            right_limit = right_limit.min(nx);
+            nx
+        });
 
         // The tray sits immediately before the network cluster. Keep the
         // centred clock to its left so the tray window cannot cover clock text.
@@ -771,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn bar_class_matches_dwmstatus_contract() {
+    fn bar_class_matches_upstream() {
         assert_eq!(BAR_WM_CLASS, b"dwm\0dwm\0");
     }
 

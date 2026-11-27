@@ -26,7 +26,6 @@ default = [
     "multi-monitor",
     "mouse",
     "rules",
-    "dwmstatus",
     "refresh-rate",
 ]
 # System tray ownership and XEmbed icon docking.
@@ -41,9 +40,6 @@ multi-monitor = []
 mouse = []
 # WM_CLASS / title window rules.
 rules = []
-# dwmstatus panel geometry, popups and root status text.
-dwmstatus = []
-dwmstatus-panel = ["dwmstatus"]
 # Throttled interactive move/resize. NOTE: no code currently checks this
 # feature (`refresh_rate` is set in config but unused by the drag loops);
 # keep it for ABI/CI parity or remove it deliberately.

@@ -28,11 +28,11 @@ Start your session with `startx` or via your display manager.
 
 ## Features
 
-* **Layouts:** Tile, Monocle, Floating (with `pertag` support).
+* **Layouts:** Fibonacci spiral (default), Monocle, Floating, with `pertag` support. Windows spiral inwards: left, top, right, bottom, ... and `Mod+h` / `Mod+l` change the split ratio.
 * **Multi-monitor:** RandR hotplug and per-monitor tags.
 * **Systray:** Native XEmbed system tray.
 * **Menu:** Built-in application/command launcher (no `dmenu` required).
-* **Status:** Standard root window name integration (compatible with `dwmstatus` overlays).
+* **Status bar:** Built-in clock, calendar and network/power popups; the root window name (`xsetroot -name`) is still drawn at the right edge.
 
 ## Default Keybindings
 
@@ -50,7 +50,7 @@ See `src/config.rs` for the complete list of bindings and mouse actions.
 ## Cargo Features
 
 Optional patches can be toggled in `Cargo.toml`. All are enabled by default:
-`systray`, `text`, `multi-monitor`, `mouse`, `rules`, `dwmstatus`.
+`systray`, `text`, `multi-monitor`, `mouse`, `rules`, `refresh-rate`.
 
 To build a minimal version:
 ```sh

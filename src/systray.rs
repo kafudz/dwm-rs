@@ -157,8 +157,7 @@ fn compute_icon_size(geom_w: u16, geom_h: u16, max_size: u32) -> (u32, u32) {
 /// Clamp at the top edge for short bars so the child window never gets a
 /// negative Y coordinate.
 fn tray_icon_y(bar_height: u32, icon_height: u32) -> i32 {
-    ((bar_height.saturating_sub(icon_height) / 2).saturating_sub(2))
-        .min(i32::MAX as u32) as i32
+    ((bar_height.saturating_sub(icon_height) / 2).saturating_sub(2)).min(i32::MAX as u32) as i32
 }
 
 impl Systray {

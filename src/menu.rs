@@ -636,7 +636,12 @@ impl MenuState {
         self.cursor = self.cursor.min(chars.len());
         self.query = chars.into_iter().collect();
         // Trim whitespace for the search needle, matching upstream behavior.
-        self.query_lower = self.query.trim().chars().flat_map(char::to_lowercase).collect();
+        self.query_lower = self
+            .query
+            .trim()
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect();
         self.refresh(apps, visible_rows);
     }
 
@@ -851,9 +856,27 @@ fn draw(
     pixels.resize(width as usize * height as usize, bg);
 
     FontSet::fill_rect(pixels, width, height, 0, 0, width, 1, border);
-    FontSet::fill_rect(pixels, width, height, 0, height as i32 - 1, width, 1, border);
+    FontSet::fill_rect(
+        pixels,
+        width,
+        height,
+        0,
+        height as i32 - 1,
+        width,
+        1,
+        border,
+    );
     FontSet::fill_rect(pixels, width, height, 0, 0, 1, height, border);
-    FontSet::fill_rect(pixels, width, height, width as i32 - 1, 0, 1, height, border);
+    FontSet::fill_rect(
+        pixels,
+        width,
+        height,
+        width as i32 - 1,
+        0,
+        1,
+        height,
+        border,
+    );
 
     let pad = OUTER_PAD as i32;
     let field_w = width.saturating_sub(OUTER_PAD * 2);
@@ -865,20 +888,51 @@ fn draw(
     let text_y = pad + FIELD_PAD_Y as i32;
     let prompt_x = pad + TEXT_INSET as i32;
     let prompt_width = font.text_width(prompt);
-    font.draw_text_at(pixels, width, height, prompt_x, text_y, field_w, 0, prompt, dim);
+    font.draw_text_at(
+        pixels, width, height, prompt_x, text_y, field_w, 0, prompt, dim,
+    );
 
     let count = state.ranked.len().to_string();
     let count_width = font.text_width(&count);
     let count_x = pad + field_w as i32 - TEXT_INSET as i32 - count_width as i32;
-    font.draw_text_at(pixels, width, height, count_x, text_y, count_width + 2, 0, &count, dim);
+    font.draw_text_at(
+        pixels,
+        width,
+        height,
+        count_x,
+        text_y,
+        count_width + 2,
+        0,
+        &count,
+        dim,
+    );
 
     let query_x = prompt_x + prompt_width as i32 + 4;
     let query_width = (count_x - 12 - query_x).max(0) as u32;
-    font.draw_text_at(pixels, width, height, query_x, text_y, query_width, 0, &state.query, colors.sel_fg);
+    font.draw_text_at(
+        pixels,
+        width,
+        height,
+        query_x,
+        text_y,
+        query_width,
+        0,
+        &state.query,
+        colors.sel_fg,
+    );
 
     let caret_x = query_x + font.text_width(&state.prefix()) as i32;
     if caret_x < count_x - 8 {
-        FontSet::fill_rect(pixels, width, height, caret_x, text_y, 2, font.height, colors.sel_fg);
+        FontSet::fill_rect(
+            pixels,
+            width,
+            height,
+            caret_x,
+            text_y,
+            2,
+            font.height,
+            colors.sel_fg,
+        );
     }
 
     let visible_rows = (height.saturating_sub(input_h + LIST_PADDING) / row_h) as usize;
@@ -890,31 +944,65 @@ fn draw(
 
     if state.ranked.is_empty() {
         font.draw_text_at(
-            pixels, width, height, row_text_x, input_h as i32 + text_dy, row_text_w, 0,
-            "No matching entries", dim,
+            pixels,
+            width,
+            height,
+            row_text_x,
+            input_h as i32 + text_dy,
+            row_text_w,
+            0,
+            "No matching entries",
+            dim,
         );
     }
 
-    for (row, &idx) in state.ranked.iter().skip(state.scroll).take(visible_rows).enumerate() {
+    for (row, &idx) in state
+        .ranked
+        .iter()
+        .skip(state.scroll)
+        .take(visible_rows)
+        .enumerate()
+    {
         let y = input_h as i32 + row as i32 * row_h as i32;
         let selected = state.scroll + row == state.selected;
-        let fg = if selected { colors.sel_fg } else { colors.norm_fg };
+        let fg = if selected {
+            colors.sel_fg
+        } else {
+            colors.norm_fg
+        };
         if selected {
             FontSet::fill_rect(pixels, width, height, pad, y, item_w, item_h, accent);
             round_corners(pixels, width, height, pad, y, item_w, item_h, bg);
         }
-        font.draw_text_at(pixels, width, height, row_text_x, y + text_dy, row_text_w, 0, &apps[idx].name, fg);
+        font.draw_text_at(
+            pixels,
+            width,
+            height,
+            row_text_x,
+            y + text_dy,
+            row_text_w,
+            0,
+            &apps[idx].name,
+            fg,
+        );
     }
 
     let total = state.ranked.len();
     if visible_rows > 0 && total > visible_rows {
         let track_h = (visible_rows as u32 * row_h).saturating_sub(ROW_GAP);
-        let thumb_h = (track_h * visible_rows as u32 / total as u32).clamp(20.min(track_h), track_h);
+        let thumb_h =
+            (track_h * visible_rows as u32 / total as u32).clamp(20.min(track_h), track_h);
         let travel = track_h - thumb_h;
         let max_scroll = (total - visible_rows).max(1) as u32;
         let thumb_y = input_h as i32 + (travel * state.scroll as u32 / max_scroll) as i32;
         FontSet::fill_rect(
-            pixels, width, height, width as i32 - 6, thumb_y, 3, thumb_h,
+            pixels,
+            width,
+            height,
+            width as i32 - 6,
+            thumb_y,
+            3,
+            thumb_h,
             mix(bg, colors.norm_fg, 0.35),
         );
     }
@@ -923,7 +1011,12 @@ fn draw(
         .as_ref()
         .is_none_or(|img| img.width() != width as u16 || img.height() != height as u16);
     if needs_buffer {
-        *image = Some(Image::allocate_native(width as u16, height as u16, root_depth, conn.setup())?);
+        *image = Some(Image::allocate_native(
+            width as u16,
+            height as u16,
+            root_depth,
+            conn.setup(),
+        )?);
     }
     let image = image.as_mut().expect("image buffer was just allocated");
     write_pixels(image, pixels.as_slice());
@@ -961,11 +1054,24 @@ fn menu_loop(
         // CRITICAL FIX: Calculate visible_rows dynamically based on current_height,
         // not max_height. Otherwise, scrolling and page-down go out of bounds when
         // the menu window shrinks.
-        let visible_rows = (current_height.saturating_sub(input_h.saturating_add(LIST_PADDING)) / row_h) as usize;
+        let visible_rows =
+            (current_height.saturating_sub(input_h.saturating_add(LIST_PADDING)) / row_h) as usize;
 
         draw(
-            conn, gc, window, &mut image, &mut pixels, &state, apps, prompt, font,
-            width, current_height, root_depth, input_h, row_h,
+            conn,
+            gc,
+            window,
+            &mut image,
+            &mut pixels,
+            &state,
+            apps,
+            prompt,
+            font,
+            width,
+            current_height,
+            root_depth,
+            input_h,
+            row_h,
         )?;
         conn.flush()?;
 
@@ -974,25 +1080,67 @@ fn menu_loop(
                 let key_state = u16::from(e.state);
                 let clean = key_state & CLEANMASK;
                 let caps_letter = key_state & LOCK != 0
-                    && map.lookup(e.detail, 0).and_then(char::from_u32).is_some_and(char::is_alphabetic);
-                let level = if key_state & SHIFT != 0 || caps_letter { 1 } else { 0 };
-                let sym = map.lookup(e.detail, level).or_else(|| map.lookup(e.detail, 0)).unwrap_or(0);
+                    && map
+                        .lookup(e.detail, 0)
+                        .and_then(char::from_u32)
+                        .is_some_and(char::is_alphabetic);
+                let level = if key_state & SHIFT != 0 || caps_letter {
+                    1
+                } else {
+                    0
+                };
+                let sym = map
+                    .lookup(e.detail, level)
+                    .or_else(|| map.lookup(e.detail, 0))
+                    .unwrap_or(0);
 
                 if clean & CONTROL != 0 {
                     let handled = match sym {
-                        ASCII_U | 0x0055 => { state.clear_before(apps, visible_rows); true }
-                        ASCII_H | 0x0048 => { state.backspace(apps, visible_rows); true }
-                        ASCII_W | 0x0057 => { state.delete_word_before(apps, visible_rows); true }
-                        ASCII_K | 0x004b => { state.clear_after(apps, visible_rows); true }
-                        ASCII_A | 0x0041 => { state.move_cursor(i32::MIN); true }
-                        ASCII_E | 0x0045 => { state.move_cursor(i32::MAX); true }
-                        ASCII_N | 0x004e => { state.move_selection(1, visible_rows); true }
-                        ASCII_P | 0x0050 => { state.move_selection(-1, visible_rows); true }
-                        XK_HOME => { state.jump(0, visible_rows); true }
-                        XK_END => { state.jump(state.ranked.len().saturating_sub(1), visible_rows); true }
+                        ASCII_U | 0x0055 => {
+                            state.clear_before(apps, visible_rows);
+                            true
+                        }
+                        ASCII_H | 0x0048 => {
+                            state.backspace(apps, visible_rows);
+                            true
+                        }
+                        ASCII_W | 0x0057 => {
+                            state.delete_word_before(apps, visible_rows);
+                            true
+                        }
+                        ASCII_K | 0x004b => {
+                            state.clear_after(apps, visible_rows);
+                            true
+                        }
+                        ASCII_A | 0x0041 => {
+                            state.move_cursor(i32::MIN);
+                            true
+                        }
+                        ASCII_E | 0x0045 => {
+                            state.move_cursor(i32::MAX);
+                            true
+                        }
+                        ASCII_N | 0x004e => {
+                            state.move_selection(1, visible_rows);
+                            true
+                        }
+                        ASCII_P | 0x0050 => {
+                            state.move_selection(-1, visible_rows);
+                            true
+                        }
+                        XK_HOME => {
+                            state.jump(0, visible_rows);
+                            true
+                        }
+                        XK_END => {
+                            state.jump(state.ranked.len().saturating_sub(1), visible_rows);
+                            true
+                        }
                         _ => false,
                     };
-                    if handled { continue; }
+                    if handled {
+                        continue;
+                    }
                 }
 
                 match sym {
@@ -1013,7 +1161,9 @@ fn menu_loop(
                     XK_DOWN => state.move_selection(1, visible_rows),
                     XK_PAGE_UP => state.move_selection(-(visible_rows as i32), visible_rows),
                     XK_PAGE_DOWN => state.move_selection(visible_rows as i32, visible_rows),
-                    XK_TAB => state.move_selection(if clean & SHIFT != 0 { -1 } else { 1 }, visible_rows),
+                    XK_TAB => {
+                        state.move_selection(if clean & SHIFT != 0 { -1 } else { 1 }, visible_rows)
+                    }
                     _ => {
                         if clean & (CONTROL | MOD4) == 0 {
                             if let Some(c) = keysym_to_char(sym) {
@@ -1029,7 +1179,9 @@ fn menu_loop(
                     && e.event_y >= 0
                     && i32::from(e.event_x) < width as i32
                     && i32::from(e.event_y) < current_height as i32;
-                if !inside { break; }
+                if !inside {
+                    break;
+                }
 
                 match e.detail {
                     1 => {
@@ -1039,7 +1191,8 @@ fn menu_loop(
                             let row = state.scroll + offset as usize / row_h as usize;
                             let in_columns = i32::from(e.event_x) >= OUTER_PAD as i32
                                 && i32::from(e.event_x) < width as i32 - OUTER_PAD as i32;
-                            let inside_row = in_columns && offset % row_h < row_h.saturating_sub(ROW_GAP);
+                            let inside_row =
+                                in_columns && offset % row_h < row_h.saturating_sub(ROW_GAP);
                             if inside_row && row < state.ranked.len() {
                                 state.selected = row;
                                 apps[state.ranked[row]].launch();
@@ -1063,7 +1216,13 @@ fn menu_loop(
 pub(crate) fn grab_keyboard(conn: &RustConnection, window: Window) -> bool {
     for _ in 0..40 {
         let status = conn
-            .grab_keyboard(false, window, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
+            .grab_keyboard(
+                false,
+                window,
+                x11rb::CURRENT_TIME,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .map(|reply| reply.status);
@@ -1126,44 +1285,29 @@ impl<'a> PopupSession<'a> {
 
         if !pointer_grabbed {
             conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
-            conn.set_input_focus(
-                previous.revert_to,
-                previous.focus,
-                x11rb::CURRENT_TIME,
-            )
-            .ok();
+            conn.set_input_focus(previous.revert_to, previous.focus, x11rb::CURRENT_TIME)
+                .ok();
             conn.flush().ok();
             return Err(anyhow!("could not acquire the X11 pointer grab for popup"));
         }
 
-        let focus_cookie = match conn.set_input_focus(
-            InputFocus::POINTER_ROOT,
-            window,
-            x11rb::CURRENT_TIME,
-        ) {
-            Ok(cookie) => cookie,
-            Err(error) => {
-                conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-                conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
-                conn.set_input_focus(
-                    previous.revert_to,
-                    previous.focus,
-                    x11rb::CURRENT_TIME,
-                )
-                .ok();
-                conn.flush().ok();
-                return Err(error.into());
-            }
-        };
+        let focus_cookie =
+            match conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME) {
+                Ok(cookie) => cookie,
+                Err(error) => {
+                    conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+                    conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+                    conn.set_input_focus(previous.revert_to, previous.focus, x11rb::CURRENT_TIME)
+                        .ok();
+                    conn.flush().ok();
+                    return Err(error.into());
+                }
+            };
         if let Err(error) = focus_cookie.check() {
             conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
             conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
-            conn.set_input_focus(
-                previous.revert_to,
-                previous.focus,
-                x11rb::CURRENT_TIME,
-            )
-            .ok();
+            conn.set_input_focus(previous.revert_to, previous.focus, x11rb::CURRENT_TIME)
+                .ok();
             conn.flush().ok();
             return Err(error.into());
         }
@@ -1199,17 +1343,28 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
         MenuMode::Apps => load_desktop_apps(),
         MenuMode::Commands => load_path_commands(),
     };
-    apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower).then_with(|| a.name.cmp(&b.name)));
+    apps.sort_by(|a, b| {
+        a.name_lower
+            .cmp(&b.name_lower)
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn.setup().roots[screen_num].clone();
     let root = screen.root;
     let area = invocation.geometry.unwrap_or_else(|| {
-        Rect::new(0, 0, u32::from(screen.width_in_pixels), u32::from(screen.height_in_pixels))
+        Rect::new(
+            0,
+            0,
+            u32::from(screen.width_in_pixels),
+            u32::from(screen.height_in_pixels),
+        )
     });
 
     let (x, y, width_u16, height_u16) = menu_rect(
-        area, u32::from(screen.width_in_pixels), u32::from(screen.height_in_pixels),
+        area,
+        u32::from(screen.width_in_pixels),
+        u32::from(screen.height_in_pixels),
     );
     let width = u32::from(width_u16);
     let max_height = u32::from(height_u16);
@@ -1223,18 +1378,50 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
 
     let window = conn.generate_id()?;
     conn.create_window(
-        screen.root_depth, window, root, x, y, width_u16, initial_height as u16, 0,
-        WindowClass::INPUT_OUTPUT, screen.root_visual,
+        screen.root_depth,
+        window,
+        root,
+        x,
+        y,
+        width_u16,
+        initial_height as u16,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
         &CreateWindowAux::new()
             .background_pixel(DEFAULT_CONFIG.colors.norm_bg)
             .override_redirect(1)
-            .event_mask(EventMask::EXPOSURE | EventMask::KEY_PRESS | EventMask::BUTTON_PRESS | EventMask::STRUCTURE_NOTIFY),
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::KEY_PRESS
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::STRUCTURE_NOTIFY,
+            ),
     )?;
 
-    conn.change_property(PropMode::REPLACE, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 8, MENU_WM_CLASS.len() as u32, MENU_WM_CLASS)?;
-    conn.change_property(PropMode::REPLACE, window, AtomEnum::WM_NAME, AtomEnum::STRING, 8, MENU_TITLE.len() as u32, MENU_TITLE)?;
+    conn.change_property(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        8,
+        MENU_WM_CLASS.len() as u32,
+        MENU_WM_CLASS,
+    )?;
+    conn.change_property(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        8,
+        MENU_TITLE.len() as u32,
+        MENU_TITLE,
+    )?;
     conn.map_window(window)?;
-    conn.configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+    conn.configure_window(
+        window,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+    )?;
 
     let map = keymap(&conn)?;
     let result = {
@@ -1244,8 +1431,19 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
             EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
         )?;
         menu_loop(
-            &conn, gc, window, &apps, invocation.mode.prompt(), &font, &map,
-            width, initial_height, screen.root_depth, input_h, row_h, max_height,
+            &conn,
+            gc,
+            window,
+            &apps,
+            invocation.mode.prompt(),
+            &font,
+            &map,
+            width,
+            initial_height,
+            screen.root_depth,
+            input_h,
+            row_h,
+            max_height,
         )
     };
     result
@@ -1258,13 +1456,18 @@ mod tests {
     #[test]
     fn parses_cli() {
         let args = vec![
-            "--menu".to_owned(), "apps".to_owned(),
-            "--geometry".to_owned(), "10,20,400,500".to_owned(),
+            "--menu".to_owned(),
+            "apps".to_owned(),
+            "--geometry".to_owned(),
+            "10,20,400,500".to_owned(),
         ];
         let invocation = parse_cli(&args).unwrap().unwrap();
         assert_eq!(invocation.mode, MenuMode::Apps);
         assert_eq!(invocation.geometry, Some(Rect::new(10, 20, 400, 500)));
-        assert_eq!(parse_cli(&["--commands".to_owned()]).unwrap().unwrap().mode, MenuMode::Commands);
+        assert_eq!(
+            parse_cli(&["--commands".to_owned()]).unwrap().unwrap().mode,
+            MenuMode::Commands
+        );
         assert!(parse_cli(&["--wm".to_owned()]).is_none());
     }
 
@@ -1290,7 +1493,8 @@ Terminal=false
     fn skips_hidden_non_app_and_try_exec_failures() {
         let hidden = "[Desktop Entry]\nName=Hidden\nExec=hidden\nHidden=true\n";
         assert!(parse_desktop_entry(hidden).is_none());
-        let missing = "[Desktop Entry]\nName=Missing\nExec=missing\nTryExec=definitely-not-a-real-binary\n";
+        let missing =
+            "[Desktop Entry]\nName=Missing\nExec=missing\nTryExec=definitely-not-a-real-binary\n";
         assert!(parse_desktop_entry(missing).is_none());
         let panel = "[Desktop Entry]\nType=Application\nName=Panel\nExec=panel\nNoDisplay=true\n";
         assert!(parse_desktop_entry(panel).is_none());

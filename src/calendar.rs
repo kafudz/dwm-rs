@@ -1114,6 +1114,4 @@ mod tests {
         assert_eq!(w.subtitle(), "Bangkok");
         assert_eq!(Weather::unavailable().subtitle(), "");
     }
-
-
 }

@@ -1,8 +1,8 @@
 //! Layout algorithms. Geometry calculation is pure and independently testable.
 
+pub mod fibonacci;
 pub mod floating;
 pub mod monocle;
-pub mod tile;
 
 use slab::Slab;
 
@@ -12,8 +12,9 @@ use crate::util::Rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutKind {
-    /// Nerd Font glyph plus `T` — master/stack layout.
-    Tile,
+    /// Nerd Font glyph plus `S` — Fibonacci spiral: every window takes a share
+    /// of the space left by the previous one, turning a quarter each time.
+    Spiral,
     /// Nerd Font glyph plus `F` — clients keep their own geometry.
     Floating,
     /// Nerd Font glyph plus `M` — one maximised client at a time.
@@ -25,7 +26,7 @@ impl LayoutKind {
     /// NOTE: restore your original glyph codepoints here; upload stripped them.
     pub const fn symbol(self) -> &'static str {
         match self {
-            Self::Tile => "  T",
+            Self::Spiral => "  S",
             Self::Floating => "  F",
             Self::Monocle => "  M",
         }
@@ -71,15 +72,10 @@ pub fn arrange(ctx: &LayoutContext<'_>) -> Vec<(usize, Rect)> {
     let rects = match ctx.monitor.layout() {
         // Tiled rectangles describe the available area; the border is part of
         // the client window's X geometry, so it is subtracted here.
-        LayoutKind::Tile => tile::tile_rects(
-            area,
-            count,
-            ctx.monitor.master_count,
-            ctx.monitor.master_factor,
-        )
-        .into_iter()
-        .map(|r| r.inset_border(ctx.border_px))
-        .collect(),
+        LayoutKind::Spiral => fibonacci::spiral_rects(area, count, ctx.monitor.master_factor)
+            .into_iter()
+            .map(|r| r.inset_border(ctx.border_px))
+            .collect(),
         LayoutKind::Monocle => {
             vec![monocle::monocle_rect(area).inset_border(ctx.border_px); count]
         }
@@ -108,7 +104,7 @@ mod tests {
 
     #[test]
     fn symbols_match_upstream() {
-        assert_eq!(LayoutKind::Tile.symbol(), "  T");
+        assert_eq!(LayoutKind::Spiral.symbol(), "  S");
         assert_eq!(LayoutKind::Floating.symbol(), "  F");
         assert_eq!(LayoutKind::Monocle.symbol(), "  M");
     }

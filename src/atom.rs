@@ -206,10 +206,6 @@ impl Atoms {
 
     /// Like [`Self::get_text`], but distinguishes a missing property from one
     /// that is present with a blank value.
-    ///
-    /// `dwmstatus` sets a single space as the root's `WM_NAME` to tell the WM
-    /// not to draw status text behind its own panel. Treating that as a missing
-    /// property would make dwm-rs draw its fallback label instead.
     pub fn get_text_opt<C: Connection>(
         &self,
         conn: &C,

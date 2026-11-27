@@ -78,14 +78,14 @@ impl Monitor {
             selected_tags: 1,
             previous_tags: 1,
             selected_tagset: 0,
-            layout_slots: [LayoutKind::Tile, LayoutKind::Monocle],
+            layout_slots: [LayoutKind::Spiral, LayoutKind::Monocle],
             selected_layout: 0,
             master_count: 1,
             master_factor: 0.50,
             pertag: [TagSettings {
                 master_count: 1,
                 master_factor: 0.50,
-                layout_slots: [LayoutKind::Tile, LayoutKind::Monocle],
+                layout_slots: [LayoutKind::Spiral, LayoutKind::Monocle],
                 selected_layout: 0,
                 showbar: true,
             }; NUM_TAGS + 1],
@@ -170,7 +170,7 @@ impl Monitor {
         let full_y = self.full_geometry.y as i64;
         let full_h = self.full_geometry.h as i64;
         let bh = bar_height as i64;
-        
+
         let bar_y = if top_bar {
             full_y
         } else {
@@ -178,7 +178,7 @@ impl Monitor {
         };
         self.bar_y = bar_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         self.geometry = self.full_geometry;
-        
+
         if self.showbar {
             if top_bar {
                 let next_y = full_y + bh;
@@ -254,7 +254,7 @@ mod tests {
         m.selected_tags = 1 << 1;
         m.switch_tag_settings();
         assert_eq!(m.master_count, 1);
-        assert_eq!(m.layout(), LayoutKind::Tile);
+        assert_eq!(m.layout(), LayoutKind::Spiral);
         m.master_factor = 0.7;
         m.showbar = false;
         // Back on tag 1 everything is as it was left, including the bar.

@@ -59,12 +59,14 @@ pub struct Config {
     pub colors: Colors,
     pub tags: [&'static str; NUM_TAGS],
     pub rules: &'static [Rule],
-    /// `WM_CLASS` instance or class names of popup windows (besides the
-    /// `dwmstatus-popup` clock popups) that close on a click outside them, such
-    /// as a menu window of your own. Empty by default.
+    /// `WM_CLASS` instance or class names of popup windows that close on a
+    /// click outside them, such as a menu window of your own. Empty by default.
     pub dismiss_classes: &'static [&'static str],
     pub layouts: &'static [LayoutKind],
+    /// Share of the remaining space each window of the spiral layout takes
+    /// (0.50 is the classic Fibonacci halving).
     pub master_factor: f32,
+    /// Kept for per-tag state and `IncNmMaster`; the spiral layout ignores it.
     pub master_count: usize,
     pub resize_hints: bool,
     pub lock_fullscreen: bool,
@@ -145,16 +147,6 @@ const BASE_KEYS: &[KeyBinding] = &[
         mods: MODKEY,
         key: XK_K,
         action: Action::FocusStack(-1),
-    },
-    KeyBinding {
-        mods: MODKEY,
-        key: XK_I,
-        action: Action::IncNmMaster(1),
-    },
-    KeyBinding {
-        mods: MODKEY,
-        key: XK_D,
-        action: Action::IncNmMaster(-1),
     },
     KeyBinding {
         mods: MODKEY,
@@ -345,18 +337,13 @@ pub const DEFAULT_CONFIG: Config = Config {
             floating: false,
             monitor: None,
         },
-        // dwmstatus popups place themselves under their panel segment.
-        Rule {
-            class: Some("dwmstatus-popup"),
-            instance: None,
-            title: None,
-            tags: 0,
-            floating: true,
-            monitor: None,
-        },
     ],
     dismiss_classes: &[],
-    layouts: &[LayoutKind::Tile, LayoutKind::Floating, LayoutKind::Monocle],
+    layouts: &[
+        LayoutKind::Spiral,
+        LayoutKind::Floating,
+        LayoutKind::Monocle,
+    ],
     master_factor: 0.50,
     master_count: 1,
     resize_hints: false,
@@ -470,15 +457,8 @@ mod tests {
             "VictorMono Nerd Font:size=16"
         );
         assert_eq!(DEFAULT_CONFIG.workspace_font_size, None);
-        assert_eq!(
-            DEFAULT_CONFIG.layout_font,
-            "VictorMono Nerd Font:size=14"
-        );
-        assert_eq!(DEFAULT_CONFIG.rules.len(), 3);
-        assert!(DEFAULT_CONFIG
-            .rules
-            .iter()
-            .any(|r| r.class == Some("dwmstatus-popup") && r.floating));
+        assert_eq!(DEFAULT_CONFIG.layout_font, "VictorMono Nerd Font:size=14");
+        assert_eq!(DEFAULT_CONFIG.rules.len(), 2);
         assert!(!DEFAULT_CONFIG.keys.is_empty());
         assert!(!DEFAULT_CONFIG.buttons.is_empty());
     }
