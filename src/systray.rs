@@ -706,8 +706,8 @@ mod tests {
     #[test]
     fn network_gap_is_independent_of_internal_tray_spacing() {
         let config = &crate::config::DEFAULT_CONFIG;
-        assert_eq!(config.systray_network_gap, 4);
-        assert_eq!(config.systray_spacing, 6);
+        assert_eq!(config.systray_network_gap, 10);
+        assert_eq!(config.systray_spacing, 16);
     }
 
     #[test]
