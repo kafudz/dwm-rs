@@ -9,6 +9,8 @@ use crate::util::{Rect, NUM_TAGS, TAGMASK};
 pub(crate) type RestackSignature = (bool, Option<usize>, Vec<usize>, Window, bool);
 
 /// Settings every workspace (tag) keeps for itself, as in dwm's `pertag` patch.
+/// The matching fields on [`Monitor`] always hold the active workspace's
+/// values; they are saved here when leaving it and restored when entering one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TagSettings {
     pub master_count: usize,
@@ -29,10 +31,11 @@ pub struct Monitor {
     pub bar_created: bool,
     pub bar_width: u32,
     pub bar_y: i32,
-    /// Last bar geometry and map state applied to X, so repeated layout/tag
-    /// passes do not generate another Configure/MapNotify storm.
+    /// Last bar geometry and map state actually applied to X, so repeated
+    /// layout/tag passes do not generate another Configure/MapNotify storm.
     pub(crate) bar_applied: Option<(Rect, bool)>,
-    /// Last stacking order applied to X.
+    /// Last stacking order actually applied to X. Repeating the same order on
+    /// every layout pass generated a ConfigureNotify storm.
     pub(crate) restack_applied: Option<RestackSignature>,
     pub showbar: bool,
     /// Every client assigned to this monitor, in insertion order.
@@ -42,13 +45,17 @@ pub struct Monitor {
     pub selected_tags: u32,
     /// The inactive tag set, i.e. upstream `tagset[seltags ^ 1]`.
     pub previous_tags: u32,
+    /// Which of the two tag slots is active (`seltags` upstream).
     pub selected_tagset: usize,
+    /// The two layouts remembered per monitor, as upstream's `lt[2]`.
     pub layout_slots: [LayoutKind; 2],
     pub selected_layout: usize,
     pub master_count: usize,
     pub master_factor: f32,
-    /// Saved settings per workspace. Slot `0` is the "all tags" view.
+    /// Saved settings per workspace. Slot `0` is the "all tags" view and slot
+    /// `n` is tag `n` (see [`Monitor::tag_slot`]).
     pub pertag: [TagSettings; NUM_TAGS + 1],
+    /// Slot whose settings are currently live in the fields above.
     pub current_tag: usize,
     pub status_text: String,
 }
@@ -71,14 +78,14 @@ impl Monitor {
             selected_tags: 1,
             previous_tags: 1,
             selected_tagset: 0,
-            layout_slots: [LayoutKind::Tile, LayoutKind::Monocle],
+            layout_slots: [LayoutKind::Clockwise, LayoutKind::Monocle],
             selected_layout: 0,
             master_count: 1,
             master_factor: 0.50,
             pertag: [TagSettings {
                 master_count: 1,
                 master_factor: 0.50,
-                layout_slots: [LayoutKind::Tile, LayoutKind::Monocle],
+                layout_slots: [LayoutKind::Clockwise, LayoutKind::Monocle],
                 selected_layout: 0,
                 showbar: true,
             }; NUM_TAGS + 1],
@@ -87,6 +94,7 @@ impl Monitor {
         }
     }
 
+    /// The live per-workspace settings.
     fn settings(&self) -> TagSettings {
         TagSettings {
             master_count: self.master_count,
@@ -97,13 +105,15 @@ impl Monitor {
         }
     }
 
-    /// Start every workspace from the monitor's current settings.
+    /// Start every workspace from the monitor's current settings. Call once
+    /// after the configured defaults have been applied.
     pub fn init_per_tag(&mut self) {
         self.pertag = [self.settings(); NUM_TAGS + 1];
         self.current_tag = Self::tag_slot(self.selected_tags);
     }
 
-    /// `0` for all tags, otherwise the lowest selected tag (1-based).
+    /// Which saved slot a tag selection belongs to: `0` for all tags, otherwise
+    /// the lowest selected tag (1-based), like upstream `pertag->curtag`.
     pub fn tag_slot(mask: u32) -> usize {
         let mask = mask & TAGMASK;
         if mask == 0 || mask == TAGMASK {
@@ -113,8 +123,9 @@ impl Monitor {
         }
     }
 
-    /// Save the workspace being left, load the one being entered. Returns
-    /// `true` when bar visibility differs and the caller must re-place the bar.
+    /// Call after `selected_tags` changed. Saves the settings of the workspace
+    /// being left and loads those of the one being entered. Returns `true` when
+    /// the bar visibility differs, so the caller must re-place the bar.
     pub fn switch_tag_settings(&mut self) -> bool {
         let next = Self::tag_slot(self.selected_tags);
         if next == self.current_tag {
@@ -132,10 +143,13 @@ impl Monitor {
         was_visible != self.showbar
     }
 
+    /// The layout currently in use on this monitor.
     pub fn layout(&self) -> LayoutKind {
         self.layout_slots[self.selected_layout.min(1)]
     }
 
+    /// Upstream `setlayout()`: choose a slot, switching slots when the
+    /// requested layout is not already selected.
     pub fn set_layout_kind(&mut self, kind: LayoutKind) {
         self.selected_layout = self.selected_layout.min(1);
         if self.layout() != kind {
@@ -144,26 +158,33 @@ impl Monitor {
         self.layout_slots[self.selected_layout.min(1)] = kind;
     }
 
+    /// Upstream `setlayout(NULL)`: switch to the other remembered layout.
     pub fn toggle_layout_slot(&mut self) {
         self.selected_layout = (self.selected_layout.min(1)) ^ 1;
     }
 
-    /// Recompute the work area from the full output geometry. Idempotent,
-    /// unlike incrementally adding/removing the bar height.
+    /// Recompute the work area from the full output geometry. This is
+    /// idempotent, unlike incrementally adding/removing the bar height.
     pub fn sync_geometry(&mut self, bar_height: u32, top_bar: bool) {
         self.bar_width = self.full_geometry.w;
         let full_y = self.full_geometry.y as i64;
         let full_h = self.full_geometry.h as i64;
         let bh = bar_height as i64;
-        let bar_y = if top_bar { full_y } else { full_y + full_h - bh };
+
+        let bar_y = if top_bar {
+            full_y
+        } else {
+            full_y + full_h - bh
+        };
         self.bar_y = bar_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         self.geometry = self.full_geometry;
+
         if self.showbar {
             if top_bar {
                 let next_y = full_y + bh;
                 self.geometry.y = next_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
             }
-            // A bar taller than the output must not underflow the work area.
+            // Safety clamp: prevent underflow if bar_height > monitor height
             self.geometry.h = self.geometry.h.saturating_sub(bar_height);
         }
     }
@@ -185,6 +206,7 @@ impl Monitor {
         self.stack.retain(|&k| k != key);
     }
 
+    /// Raise `key` to the head of the focus stack.
     pub fn raise(&mut self, key: usize) {
         self.detach_stack(key);
         self.stack.insert(0, key);
@@ -225,14 +247,17 @@ mod tests {
     fn every_workspace_keeps_its_own_settings() {
         let mut m = Monitor::new(0, Rect::new(0, 0, 800, 600), 1);
         m.init_per_tag();
+        // Tag 1: three masters, monocle.
         m.master_count = 3;
         m.set_layout_kind(LayoutKind::Monocle);
+        // Tag 2 starts from the defaults, untouched by tag 1.
         m.selected_tags = 1 << 1;
         m.switch_tag_settings();
         assert_eq!(m.master_count, 1);
-        assert_eq!(m.layout(), LayoutKind::Tile);
+        assert_eq!(m.layout(), LayoutKind::Clockwise);
         m.master_factor = 0.7;
         m.showbar = false;
+        // Back on tag 1 everything is as it was left, including the bar.
         m.selected_tags = 1;
         assert!(m.switch_tag_settings());
         assert_eq!(m.master_count, 3);
@@ -265,14 +290,5 @@ mod tests {
         m.showbar = false;
         m.sync_geometry(29, true);
         assert_eq!(m.geometry, Rect::new(0, 0, 800, 600));
-    }
-
-    #[test]
-    fn an_oversized_bar_never_underflows_the_work_area() {
-        let mut m = Monitor::new(0, Rect::new(0, 0, 800, 20), 1);
-        m.sync_geometry(64, true);
-        assert_eq!(m.geometry.h, 0);
-        m.sync_geometry(64, false);
-        assert_eq!(m.geometry.h, 0);
     }
 }

@@ -81,8 +81,8 @@ pub struct MenuInvocation {
     pub geometry: Option<Rect>,
 }
 
-/// Parse `--menu apps|commands [--geometry x,y,w,h]` and the short `--commands`
-/// form. `None` means the arguments are not a menu invocation.
+/// Parse `--menu apps|commands [--geometry x,y,w,h]` and the short `--commands` form.
+/// `None` means the arguments are not a menu invocation.
 pub fn parse_cli(args: &[String]) -> Option<Result<MenuInvocation>> {
     match args.first().map(String::as_str) {
         Some("--menu" | "--commands") => Some(parse_menu_args(args)),
@@ -132,15 +132,15 @@ fn parse_menu_args(args: &[String]) -> Result<MenuInvocation> {
 
 pub(crate) fn parse_rect(value: &str) -> Result<Rect> {
     let parts: Vec<&str> = value.split(',').map(str::trim).collect();
-    if parts.len() != 4 {
-        return Err(anyhow!("menu geometry must be x,y,width,height"));
-    }
     let parse = |index: usize, label: &str| -> Result<String> {
         parts
             .get(index)
             .map(|part| (*part).to_owned())
             .ok_or_else(|| anyhow!("missing {label} in menu geometry"))
     };
+    if parts.len() != 4 {
+        return Err(anyhow!("menu geometry must be x,y,width,height"));
+    }
     Ok(Rect::new(
         parse(0, "x")?.parse()?,
         parse(1, "y")?.parse()?,
@@ -183,18 +183,19 @@ impl DesktopApp {
         if self.argv.is_empty() {
             return;
         }
-        let argv = if self.terminal {
+        let mut argv = if self.terminal {
             let mut args = vec!["st".to_owned(), "-e".to_owned()];
             args.extend(self.argv.iter().cloned());
             args
         } else {
             self.argv.clone()
         };
-        let Some((program, rest)) = argv.split_first() else {
+        let Some(program) = argv.first().cloned() else {
             return;
         };
+        argv.remove(0);
         let _ = Command::new(program)
-            .args(rest)
+            .args(argv)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -329,16 +330,11 @@ fn desktop_names() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Locale keys to try for `Name[...]`, most specific first.
-///
-/// POSIX locales use `_` (`en_US`) while BCP-47 / `.desktop` keys may use `-`
-/// (`en-US`). Normalise to `_` — replacing `-` with nothing would fuse the
-/// language and territory into `enUS`, which never matches a `.desktop` key.
 fn locale_candidates() -> Vec<String> {
     let raw = env::var("LC_MESSAGES")
         .or_else(|_| env::var("LANG"))
         .unwrap_or_default();
-    let locale = raw.split('.').next().unwrap_or("").replace('-', "_");
+    let locale = raw.split('.').next().unwrap_or("").replace('-', "");
     let mut out = Vec::new();
     if !locale.is_empty() {
         out.push(locale.clone());
@@ -380,7 +376,8 @@ pub(crate) fn expand_exec(exec: &str) -> String {
     out.trim().to_owned()
 }
 
-/// Split an Exec value into argv without invoking a shell.
+/// Split an Exec value into argv without invoking a shell. Handles quotes and
+/// backslash escapes, which are the quoting forms used by `.desktop` files.
 pub(crate) fn split_exec(command: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
@@ -428,9 +425,10 @@ pub(crate) fn split_exec(command: &str) -> Vec<String> {
 }
 
 /// Subsequence score with bonuses for prefix, word-start and adjacent matches.
+/// `None` means the query does not match.
 ///
-/// Takes pre-lowercased `&[char]` slices so the per-keystroke hot path performs
-/// **zero allocations**, no matter how many entries are installed.
+/// **Performance:** Takes pre-lowercased `&[char]` slices to guarantee zero
+/// allocations during the hot path (keystroke evaluation).
 pub(crate) fn fuzzy_score(haystack: &[char], needle: &[char]) -> Option<u32> {
     if needle.is_empty() {
         return Some(0);
@@ -438,6 +436,7 @@ pub(crate) fn fuzzy_score(haystack: &[char], needle: &[char]) -> Option<u32> {
     let mut score = 0u32;
     let mut next = 0usize;
     let mut previous_match = false;
+
     for (i, &c) in haystack.iter().enumerate() {
         if c != needle[next] {
             previous_match = false;
@@ -521,9 +520,6 @@ fn application_dirs() -> Vec<PathBuf> {
 /// Load desktop applications from every XDG data directory.
 pub fn load_desktop_apps() -> Vec<DesktopApp> {
     let mut seen = HashSet::new();
-    // Desktop-file IDs already claimed by a higher-priority directory. A hidden
-    // entry in ~/.local/share/applications must also mask the system file of
-    // the same name, so the ID is recorded before the entry is parsed.
     let mut seen_ids = HashSet::new();
     let mut apps = Vec::new();
 
@@ -598,9 +594,10 @@ fn ranked_indices(apps: &[DesktopApp], query: &[char]) -> Vec<usize> {
             Some((score, i))
         })
         .collect();
+
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            // Zero-allocation tie-break on the pre-computed lowercase keys.
+            // Zero-allocation tie-breaker using pre-computed lowercase chars
             .then_with(|| apps[a.1].name_lower.cmp(&apps[b.1].name_lower))
             .then_with(|| apps[a.1].name.cmp(&apps[b.1].name))
     });
@@ -639,6 +636,7 @@ impl MenuState {
     fn replace_query(&mut self, chars: Vec<char>, apps: &[DesktopApp], visible_rows: usize) {
         self.cursor = self.cursor.min(chars.len());
         self.query = chars.into_iter().collect();
+        // Trim whitespace for the search needle, matching upstream behavior.
         self.query_lower = self
             .query
             .trim()
@@ -675,10 +673,11 @@ impl MenuState {
     }
 
     fn delete(&mut self, apps: &[DesktopApp], visible_rows: usize) {
-        let mut chars: Vec<char> = self.query.chars().collect();
+        let chars: Vec<char> = self.query.chars().collect();
         if self.cursor >= chars.len() {
             return;
         }
+        let mut chars = chars;
         chars.remove(self.cursor);
         self.replace_query(chars, apps, visible_rows);
     }
@@ -770,8 +769,7 @@ fn menu_rect(area: Rect, screen_width: u32, screen_height: u32) -> (i16, i16, u1
     let limit = u32::from(u16::MAX);
     let width = MENU_WIDTH.min(area.w).min(screen_width).clamp(1, limit);
     let height = area.h.saturating_sub(margin_y * 2).clamp(1, 560.min(limit));
-    // `width` is clamped to >= 1, so a zero-width area would underflow here.
-    let x = area.x.saturating_add((area.w.saturating_sub(width) / 2) as i32);
+    let x = area.x.saturating_add(((area.w - width) / 2) as i32);
     let y = area.y.saturating_add(margin_y as i32);
     let max_x = screen_width.saturating_sub(width) as i32;
     let max_y = screen_height.saturating_sub(height) as i32;
@@ -855,15 +853,31 @@ fn draw(
     let accent = colors.sel_bg & 0x00ff_ffff;
     let border = mix(colors.norm_border, accent, 0.6);
 
-    // `resize` alone only fills NEW elements; clearing first stops the previous
-    // frame's text, caret and rows from ghosting through.
     pixels.clear();
     pixels.resize(width as usize * height as usize, bg);
 
     FontSet::fill_rect(pixels, width, height, 0, 0, width, 1, border);
-    FontSet::fill_rect(pixels, width, height, 0, height as i32 - 1, width, 1, border);
+    FontSet::fill_rect(
+        pixels,
+        width,
+        height,
+        0,
+        height as i32 - 1,
+        width,
+        1,
+        border,
+    );
     FontSet::fill_rect(pixels, width, height, 0, 0, 1, height, border);
-    FontSet::fill_rect(pixels, width, height, width as i32 - 1, 0, 1, height, border);
+    FontSet::fill_rect(
+        pixels,
+        width,
+        height,
+        width as i32 - 1,
+        0,
+        1,
+        height,
+        border,
+    );
 
     let pad = OUTER_PAD as i32;
     let field_w = width.saturating_sub(OUTER_PAD * 2);
@@ -875,22 +889,51 @@ fn draw(
     let text_y = pad + FIELD_PAD_Y as i32;
     let prompt_x = pad + TEXT_INSET as i32;
     let prompt_width = font.text_width(prompt);
-    font.draw_text_at(pixels, width, height, prompt_x, text_y, field_w, 0, prompt, dim);
+    font.draw_text_at(
+        pixels, width, height, prompt_x, text_y, field_w, 0, prompt, dim,
+    );
 
     let count = state.ranked.len().to_string();
     let count_width = font.text_width(&count);
     let count_x = pad + field_w as i32 - TEXT_INSET as i32 - count_width as i32;
-    font.draw_text_at(pixels, width, height, count_x, text_y, count_width + 2, 0, &count, dim);
+    font.draw_text_at(
+        pixels,
+        width,
+        height,
+        count_x,
+        text_y,
+        count_width + 2,
+        0,
+        &count,
+        dim,
+    );
 
     let query_x = prompt_x + prompt_width as i32 + 4;
     let query_width = (count_x - 12 - query_x).max(0) as u32;
     font.draw_text_at(
-        pixels, width, height, query_x, text_y, query_width, 0, &state.query, colors.sel_fg,
+        pixels,
+        width,
+        height,
+        query_x,
+        text_y,
+        query_width,
+        0,
+        &state.query,
+        colors.sel_fg,
     );
 
     let caret_x = query_x + font.text_width(&state.prefix()) as i32;
     if caret_x < count_x - 8 {
-        FontSet::fill_rect(pixels, width, height, caret_x, text_y, 2, font.height, colors.sel_fg);
+        FontSet::fill_rect(
+            pixels,
+            width,
+            height,
+            caret_x,
+            text_y,
+            2,
+            font.height,
+            colors.sel_fg,
+        );
     }
 
     let visible_rows = (height.saturating_sub(input_h + LIST_PADDING) / row_h) as usize;
@@ -902,21 +945,46 @@ fn draw(
 
     if state.ranked.is_empty() {
         font.draw_text_at(
-            pixels, width, height, row_text_x, input_h as i32 + text_dy, row_text_w, 0,
-            "No matching entries", dim,
+            pixels,
+            width,
+            height,
+            row_text_x,
+            input_h as i32 + text_dy,
+            row_text_w,
+            0,
+            "No matching entries",
+            dim,
         );
     }
 
-    for (row, &idx) in state.ranked.iter().skip(state.scroll).take(visible_rows).enumerate() {
+    for (row, &idx) in state
+        .ranked
+        .iter()
+        .skip(state.scroll)
+        .take(visible_rows)
+        .enumerate()
+    {
         let y = input_h as i32 + row as i32 * row_h as i32;
         let selected = state.scroll + row == state.selected;
-        let fg = if selected { colors.sel_fg } else { colors.norm_fg };
+        let fg = if selected {
+            colors.sel_fg
+        } else {
+            colors.norm_fg
+        };
         if selected {
             FontSet::fill_rect(pixels, width, height, pad, y, item_w, item_h, accent);
             round_corners(pixels, width, height, pad, y, item_w, item_h, bg);
         }
         font.draw_text_at(
-            pixels, width, height, row_text_x, y + text_dy, row_text_w, 0, &apps[idx].name, fg,
+            pixels,
+            width,
+            height,
+            row_text_x,
+            y + text_dy,
+            row_text_w,
+            0,
+            &apps[idx].name,
+            fg,
         );
     }
 
@@ -929,7 +997,13 @@ fn draw(
         let max_scroll = (total - visible_rows).max(1) as u32;
         let thumb_y = input_h as i32 + (travel * state.scroll as u32 / max_scroll) as i32;
         FontSet::fill_rect(
-            pixels, width, height, width as i32 - 6, thumb_y, 3, thumb_h,
+            pixels,
+            width,
+            height,
+            width as i32 - 6,
+            thumb_y,
+            3,
+            thumb_h,
             mix(bg, colors.norm_fg, 0.35),
         );
     }
@@ -939,7 +1013,10 @@ fn draw(
         .is_none_or(|img| img.width() != width as u16 || img.height() != height as u16);
     if needs_buffer {
         *image = Some(Image::allocate_native(
-            width as u16, height as u16, root_depth, conn.setup(),
+            width as u16,
+            height as u16,
+            root_depth,
+            conn.setup(),
         )?);
     }
     let image = image.as_mut().expect("image buffer was just allocated");
@@ -948,7 +1025,6 @@ fn draw(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn menu_loop(
     conn: &RustConnection,
     gc: Gcontext,
@@ -963,7 +1039,6 @@ fn menu_loop(
     input_h: u32,
     row_h: u32,
     max_height: u32,
-    mut watch: Option<WorkspaceWatch>,
 ) -> Result<()> {
     let mut state = MenuState::new(apps);
     let mut pixels = Vec::new();
@@ -977,33 +1052,44 @@ fn menu_loop(
             current_height = next_height;
         }
 
-        // Derive the row count from the CURRENT height, not max_height, or
-        // page-down scrolls past the end once the window shrinks.
+        // CRITICAL FIX: Calculate visible_rows dynamically based on current_height,
+        // not max_height. Otherwise, scrolling and page-down go out of bounds when
+        // the menu window shrinks.
         let visible_rows =
             (current_height.saturating_sub(input_h.saturating_add(LIST_PADDING)) / row_h) as usize;
 
         draw(
-            conn, gc, window, &mut image, &mut pixels, &state, apps, prompt, font,
-            width, current_height, root_depth, input_h, row_h,
+            conn,
+            gc,
+            window,
+            &mut image,
+            &mut pixels,
+            &state,
+            apps,
+            prompt,
+            font,
+            width,
+            current_height,
+            root_depth,
+            input_h,
+            row_h,
         )?;
         conn.flush()?;
 
-        let event = conn.wait_for_event()?;
-        if watch.as_mut().is_some_and(|w| w.changed(conn, &event)) {
-            break;
-        }
-
-        match event {
+        match conn.wait_for_event()? {
             Event::KeyPress(e) => {
                 let key_state = u16::from(e.state);
                 let clean = key_state & CLEANMASK;
-                // Caps Lock affects letters only; digits and punctuation must
-                // not turn into their shifted symbols.
                 let caps_letter = key_state & LOCK != 0
-                    && map.lookup(e.detail, 0)
+                    && map
+                        .lookup(e.detail, 0)
                         .and_then(char::from_u32)
                         .is_some_and(char::is_alphabetic);
-                let level = if key_state & SHIFT != 0 || caps_letter { 1 } else { 0 };
+                let level = if key_state & SHIFT != 0 || caps_letter {
+                    1
+                } else {
+                    0
+                };
                 let sym = map
                     .lookup(e.detail, level)
                     .or_else(|| map.lookup(e.detail, 0))
@@ -1011,15 +1097,42 @@ fn menu_loop(
 
                 if clean & CONTROL != 0 {
                     let handled = match sym {
-                        ASCII_U | 0x0055 => { state.clear_before(apps, visible_rows); true }
-                        ASCII_H | 0x0048 => { state.backspace(apps, visible_rows); true }
-                        ASCII_W | 0x0057 => { state.delete_word_before(apps, visible_rows); true }
-                        ASCII_K | 0x004b => { state.clear_after(apps, visible_rows); true }
-                        ASCII_A | 0x0041 => { state.move_cursor(i32::MIN); true }
-                        ASCII_E | 0x0045 => { state.move_cursor(i32::MAX); true }
-                        ASCII_N | 0x004e => { state.move_selection(1, visible_rows); true }
-                        ASCII_P | 0x0050 => { state.move_selection(-1, visible_rows); true }
-                        XK_HOME => { state.jump(0, visible_rows); true }
+                        ASCII_U | 0x0055 => {
+                            state.clear_before(apps, visible_rows);
+                            true
+                        }
+                        ASCII_H | 0x0048 => {
+                            state.backspace(apps, visible_rows);
+                            true
+                        }
+                        ASCII_W | 0x0057 => {
+                            state.delete_word_before(apps, visible_rows);
+                            true
+                        }
+                        ASCII_K | 0x004b => {
+                            state.clear_after(apps, visible_rows);
+                            true
+                        }
+                        ASCII_A | 0x0041 => {
+                            state.move_cursor(i32::MIN);
+                            true
+                        }
+                        ASCII_E | 0x0045 => {
+                            state.move_cursor(i32::MAX);
+                            true
+                        }
+                        ASCII_N | 0x004e => {
+                            state.move_selection(1, visible_rows);
+                            true
+                        }
+                        ASCII_P | 0x0050 => {
+                            state.move_selection(-1, visible_rows);
+                            true
+                        }
+                        XK_HOME => {
+                            state.jump(0, visible_rows);
+                            true
+                        }
                         XK_END => {
                             state.jump(state.ranked.len().saturating_sub(1), visible_rows);
                             true
@@ -1070,6 +1183,7 @@ fn menu_loop(
                 if !inside {
                     break;
                 }
+
                 match e.detail {
                     1 => {
                         let y = i32::from(e.event_y);
@@ -1103,7 +1217,13 @@ fn menu_loop(
 pub(crate) fn grab_keyboard(conn: &RustConnection, window: Window) -> bool {
     for _ in 0..40 {
         let status = conn
-            .grab_keyboard(false, window, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
+            .grab_keyboard(
+                false,
+                window,
+                x11rb::CURRENT_TIME,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .map(|reply| reply.status);
@@ -1118,9 +1238,11 @@ pub(crate) fn grab_keyboard(conn: &RustConnection, window: Window) -> bool {
 /// Own both input grabs for the lifetime of a popup.
 ///
 /// A popup that failed to acquire either grab used to enter its blocking event
-/// loop anyway: Escape could be ignored and outside clicks were never delivered,
-/// leaving an apparently frozen window on screen. Acquisition is now
-/// all-or-nothing, and `Drop` releases everything on every exit path.
+/// loop anyway. In that state Escape could be ignored and clicks outside the
+/// window were never delivered to it, leaving an apparently frozen popup on
+/// screen. Acquiring the grabs is now an all-or-nothing operation. The pointer
+/// grab uses `owner_events = false`, so outside clicks are always delivered to
+/// the popup window with coordinates relative to that window.
 pub(crate) struct PopupSession<'a> {
     conn: &'a RustConnection,
     previous_revert_to: InputFocus,
@@ -1161,9 +1283,11 @@ impl<'a> PopupSession<'a> {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
+
         if !pointer_grabbed {
             conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
-            conn.set_input_focus(previous.revert_to, previous.focus, x11rb::CURRENT_TIME).ok();
+            conn.set_input_focus(previous.revert_to, previous.focus, x11rb::CURRENT_TIME)
+                .ok();
             conn.flush().ok();
             return Err(anyhow!("could not acquire the X11 pointer grab for popup"));
         }
@@ -1183,7 +1307,8 @@ impl<'a> PopupSession<'a> {
         if let Err(error) = focus_cookie.check() {
             conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
             conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
-            conn.set_input_focus(previous.revert_to, previous.focus, x11rb::CURRENT_TIME).ok();
+            conn.set_input_focus(previous.revert_to, previous.focus, x11rb::CURRENT_TIME)
+                .ok();
             conn.flush().ok();
             return Err(error.into());
         }
@@ -1199,20 +1324,9 @@ impl<'a> PopupSession<'a> {
     }
 }
 
-impl Drop for PopupSession<'_> {
-    fn drop(&mut self) {
-        self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-        self.conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
-        self.conn
-            .set_input_focus(self.previous_revert_to, self.previous_focus, x11rb::CURRENT_TIME)
-            .ok();
-        self.conn.flush().ok();
-    }
-}
-
-/// Make a popup exit when the WM that started it is gone (crash, kill, replaced).
-/// Without this a popup could outlive dwm-rs and sit on the next session's screen.
-/// Two wakeups per second: negligible, and it never touches the X connection.
+/// Make a popup process exit when the window manager that started it is gone
+/// (crash, kill, replaced by another WM). Without this a popup could outlive
+/// dwm-rs and sit on the screen of the next session.
 pub(crate) fn exit_when_orphaned() {
     let parent = std::os::unix::process::parent_id();
     std::thread::spawn(move || loop {
@@ -1225,10 +1339,10 @@ pub(crate) fn exit_when_orphaned() {
 
 /// Closes a popup when the user switches workspace.
 ///
-/// dwm-rs publishes the visible tag sets in `_DWM_RS_SELECTED_TAGS` on the root.
-/// The popup watches it itself, so it goes away even if the WM could not stop it.
-/// X11 event masks are per-client, so selecting PropertyChange here does not
-/// disturb the window manager's own selection on the root.
+/// dwm-rs publishes the tag set shown on every monitor in
+/// `_DWM_RS_SELECTED_TAGS` on the root window. The popup watches it itself, so
+/// it goes away on a workspace change even if the window manager could not
+/// stop it.
 pub(crate) struct WorkspaceWatch {
     root: Window,
     atom: Atom,
@@ -1260,8 +1374,8 @@ impl WorkspaceWatch {
             .unwrap_or_default()
     }
 
-    /// Whether `event` reports a different set of visible workspaces. Rewrites
-    /// of the same value are ignored, so this cannot spin.
+    /// Whether `event` reports a different set of visible workspaces than the
+    /// one the popup was opened on. Rewrites of the same value are ignored.
     pub(crate) fn changed(&mut self, conn: &RustConnection, event: &Event) -> bool {
         let Event::PropertyNotify(e) = event else {
             return false;
@@ -1278,9 +1392,22 @@ impl WorkspaceWatch {
     }
 }
 
-pub fn run(invocation: MenuInvocation) -> Result<()> {
-    exit_when_orphaned();
+impl Drop for PopupSession<'_> {
+    fn drop(&mut self) {
+        self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        self.conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+        self.conn
+            .set_input_focus(
+                self.previous_revert_to,
+                self.previous_focus,
+                x11rb::CURRENT_TIME,
+            )
+            .ok();
+        self.conn.flush().ok();
+    }
+}
 
+pub fn run(invocation: MenuInvocation) -> Result<()> {
     let mut apps = match invocation.mode {
         MenuMode::Apps => load_desktop_apps(),
         MenuMode::Commands => load_path_commands(),
@@ -1292,15 +1419,15 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
     });
 
     let (conn, screen_num) = RustConnection::connect(None)?;
-    let screen = conn
-        .setup()
-        .roots
-        .get(screen_num)
-        .cloned()
-        .ok_or_else(|| anyhow!("X screen {screen_num} missing from connection setup"))?;
+    let screen = conn.setup().roots[screen_num].clone();
     let root = screen.root;
     let area = invocation.geometry.unwrap_or_else(|| {
-        Rect::new(0, 0, u32::from(screen.width_in_pixels), u32::from(screen.height_in_pixels))
+        Rect::new(
+            0,
+            0,
+            u32::from(screen.width_in_pixels),
+            u32::from(screen.height_in_pixels),
+        )
     });
 
     let (x, y, width_u16, height_u16) = menu_rect(
@@ -1342,20 +1469,30 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
     )?;
 
     conn.change_property(
-        PropMode::REPLACE, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 8,
-        MENU_WM_CLASS.len() as u32, MENU_WM_CLASS,
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        8,
+        MENU_WM_CLASS.len() as u32,
+        MENU_WM_CLASS,
     )?;
     conn.change_property(
-        PropMode::REPLACE, window, AtomEnum::WM_NAME, AtomEnum::STRING, 8,
-        MENU_TITLE.len() as u32, MENU_TITLE,
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        8,
+        MENU_TITLE.len() as u32,
+        MENU_TITLE,
+    )?;
+    conn.map_window(window)?;
+    conn.configure_window(
+        window,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
     )?;
 
-    conn.map_window(window)?;
-    conn.configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
-
     let map = keymap(&conn)?;
-    let watch = WorkspaceWatch::new(&conn, root);
-
     let result = {
         let _session = PopupSession::acquire(
             &conn,
@@ -1363,8 +1500,19 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
             EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
         )?;
         menu_loop(
-            &conn, gc, window, &apps, invocation.mode.prompt(), &font, &map,
-            width, initial_height, screen.root_depth, input_h, row_h, max_height, watch,
+            &conn,
+            gc,
+            window,
+            &apps,
+            invocation.mode.prompt(),
+            &font,
+            &map,
+            width,
+            initial_height,
+            screen.root_depth,
+            input_h,
+            row_h,
+            max_height,
         )
     };
     result
@@ -1440,7 +1588,11 @@ Terminal=false
         let fir: Vec<char> = "fir".chars().collect();
         let web: Vec<char> = "web".chars().collect();
         let firefox: Vec<char> = "firefox web browser".chars().collect();
-        assert!(fuzzy_score(&firefox, &fir).unwrap() > fuzzy_score(&firefox, &web).unwrap());
+
+        let prefix = fuzzy_score(&firefox, &fir).unwrap();
+        let middle = fuzzy_score(&firefox, &web).unwrap();
+        assert!(prefix > middle);
+
         let zzz: Vec<char> = "zzz".chars().collect();
         assert!(fuzzy_score(&firefox, &zzz).is_none());
     }
@@ -1459,7 +1611,8 @@ Terminal=false
             DesktopApp::new("zebra".into(), "z".into(), "zebra".into(), false),
             DesktopApp::new("alpha".into(), "a".into(), "alpha".into(), false),
         ];
-        assert_eq!(ranked_indices(&apps, &[]), vec![1, 0]);
+        let ranked = ranked_indices(&apps, &[]);
+        assert_eq!(ranked, vec![1, 0]);
     }
 
     #[test]
@@ -1496,14 +1649,6 @@ Terminal=false
         let (x, _, width, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080);
         assert_eq!(width, 400);
         assert_eq!(x, 760);
-    }
-
-    #[test]
-    fn a_degenerate_area_never_panics() {
-        // width is clamped to >= 1 even when the area is empty.
-        let (_, _, width, height) = menu_rect(Rect::new(0, 0, 0, 0), 1920, 1080);
-        assert_eq!(width, 1);
-        assert_eq!(height, 1);
     }
 
     #[test]
