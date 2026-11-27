@@ -307,10 +307,10 @@ pub const DEFAULT_CONFIG: Config = Config {
     top_bar: true,
     bar_height: 32,
     status_gap: 6,
-    font: "VictorMono Nerd Font:size=12",
+    font: "VictorMono Nerd Font:size=16",
     workspace_font: "VictorMono Nerd Font:size=16",
     workspace_font_size: None,
-    layout_font: "VictorMono Nerd Font:size=14",
+    layout_font: "VictorMono Nerd Font:size=16",
     colors: Colors {
         norm_fg: GRAY3,
         norm_bg: GRAY1,
