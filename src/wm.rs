@@ -1284,6 +1284,7 @@ impl Wm {
             return;
         }
         self.clients[key].tags = mask & TAGMASK;
+        self.close_popups();
         let mon = self.clients[key].monitor;
         self.update_client_desktop(key);
         self.focus_visible();
@@ -1301,6 +1302,7 @@ impl Wm {
             return;
         }
         self.clients[key].tags = new;
+        self.close_popups();
         let mon = self.clients[key].monitor;
         self.update_client_desktop(key);
         self.focus_visible();

@@ -1324,6 +1324,19 @@ impl<'a> PopupSession<'a> {
     }
 }
 
+/// Make a popup process exit when the window manager that started it is gone
+/// (crash, kill, replaced by another WM). Without this a popup could outlive
+/// dwm-rs and sit on the screen of the next session.
+pub(crate) fn exit_when_orphaned() {
+    let parent = std::os::unix::process::parent_id();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(500));
+        if std::os::unix::process::parent_id() != parent {
+            std::process::exit(0);
+        }
+    });
+}
+
 /// Closes a popup when the user switches workspace.
 ///
 /// dwm-rs publishes the tag set shown on every monitor in

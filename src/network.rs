@@ -28,7 +28,7 @@ use crate::calendar::{parse_args, CalendarInvocation};
 use crate::config::DEFAULT_CONFIG;
 use crate::font::FontSet;
 use crate::keys::KeyMap;
-use crate::menu::{keymap, mix, round_corners, PopupSession, WorkspaceWatch};
+use crate::menu::{exit_when_orphaned, keymap, mix, round_corners, PopupSession, WorkspaceWatch};
 use crate::util::Rect;
 
 const NET_WM_CLASS: &[u8] = b"dwm-rs-network\0dwm-rs-network\0";
@@ -1678,6 +1678,7 @@ pub fn parse_cli(args: &[String]) -> Option<Result<CalendarInvocation>> {
 }
 
 pub fn run(invocation: CalendarInvocation) -> Result<()> {
+    exit_when_orphaned();
     // Query the independent desktop services concurrently. Every process has
     // a hard timeout, so a wedged NetworkManager or audio daemon cannot make
     // the system popup appear frozen before its X window is even created.

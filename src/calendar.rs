@@ -33,7 +33,7 @@ use crate::clock::date_output;
 use crate::config::DEFAULT_CONFIG;
 use crate::font::FontSet;
 use crate::keys::KeyMap;
-use crate::menu::{keymap, mix, parse_rect, PopupSession, WorkspaceWatch};
+use crate::menu::{exit_when_orphaned, keymap, mix, parse_rect, PopupSession, WorkspaceWatch};
 use crate::util::Rect;
 
 const CAL_WM_CLASS: &[u8] = b"dwm-rs-calendar\0dwm-rs-calendar\0";
@@ -810,6 +810,7 @@ fn calendar_loop(
 }
 
 pub fn run(invocation: CalendarInvocation) -> Result<()> {
+    exit_when_orphaned();
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn
         .setup()
