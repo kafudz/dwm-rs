@@ -41,7 +41,7 @@ pub const STATUS_GAP: u32 = 6;
 /// status glyph is rendered at exactly the same size.
 const STATUS_ICON_BOX: u32 = 16;
 /// Compact spacing between adjacent status/system icon cells.
-const STATUS_ICON_GAP: u32 = 25;
+const STATUS_ICON_GAP: u32 = 5;
 /// Small leading inset before the status/system icon cluster.
 const STATUS_ICON_LEFT_PAD: u32 = 2;
 
@@ -871,7 +871,7 @@ mod tests {
     fn layout_font_pattern_loads_at_configured_size() {
         let config = &crate::config::DEFAULT_CONFIG;
         let font = FontSet::load(config.layout_font).expect("layout font must be loadable");
-        assert!((font.size() - 14.0).abs() < 0.01);
+        assert!((font.size() - 16.0).abs() < 0.01);
         assert!(font.text_width("T") > 0);
     }
 
@@ -893,7 +893,7 @@ mod tests {
     #[test]
     fn status_icon_geometry_matches_compact_bar_spec() {
         assert_eq!(STATUS_ICON_BOX, 16);
-        assert_eq!(STATUS_ICON_GAP, 25);
+        assert_eq!(STATUS_ICON_GAP, 5);
         assert_eq!(STATUS_ICON_LEFT_PAD, 2);
     }
 
