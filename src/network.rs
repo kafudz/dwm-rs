@@ -4,8 +4,10 @@
 //! fallback when it is missing. `nmcli` can block (for example while
 //! NetworkManager restarts), so the bar never calls it from the event loop:
 //! the clock/network ticker thread polls it and publishes the label on the
-//! root window (see `clock::spawn_ticker`). The popup is a short-lived child
-//! (`dwm-rs --network ...`), like the menu and the calendar.
+//! root window (see `clock::spawn_ticker`). Each status icon opens its own
+//! popup, a short-lived child like the menu and the calendar:
+//! `dwm-rs --network` (status, Wi-Fi, connection editor), `--volume`,
+//! `--brightness`, and `--system` (battery and power buttons).
 
 use std::fs;
 use std::io::{self, Read};
@@ -904,12 +906,22 @@ fn short_state(state: &str) -> &str {
     state.split(' ').next().unwrap_or(state)
 }
 
-/// Build the popup rows in a predictable hierarchy: optional device controls,
-/// Network status, Wi-Fi scan results, Options, then session actions. The
-/// Wi-Fi heading remains visible even when a scan returns no access points.
-/// `devices` is `None` when `nmcli` is unavailable.
-fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) -> Vec<Line> {
-    let mut lines = Vec::new();
+/// Which popup the bar icon opens. Every popup is the same short-lived child
+/// process (`dwm-rs --network | --volume | --brightness | --system`), so each
+/// icon gets a small window with only its own controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupMode {
+    /// Network status, Wi-Fi networks and the connection editor.
+    Network,
+    /// Volume slider.
+    Volume,
+    /// Brightness slider.
+    Brightness,
+    /// Battery level and the power/session buttons.
+    System,
+}
+
+fn push_volume(lines: &mut Vec<Line>, panel: Panel) {
     if let Some(v) = panel.vol {
         let detail = if v.muted {
             "Muted".to_owned()
@@ -924,6 +936,9 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) ->
         ));
         lines.push(line(Kind::VolumeSlider, "", ""));
     }
+}
+
+fn push_brightness(lines: &mut Vec<Line>, panel: Panel) {
     if let Some(p) = panel.bright {
         lines.push(line_detail(
             Kind::BrightnessHeader,
@@ -933,6 +948,9 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) ->
         ));
         lines.push(line(Kind::BrightnessSlider, "", ""));
     }
+}
+
+fn push_battery(lines: &mut Vec<Line>, panel: Panel) {
     if let Some(b) = panel.battery {
         lines.push(line_detail(
             Kind::Header,
@@ -942,9 +960,23 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) ->
         ));
         lines.push(line(Kind::BatteryBar, "", ""));
     }
+}
 
-    // Network status is the parent section. Device rows describe the active
-    // link, and the Wi-Fi subsection always follows it.
+fn push_power(lines: &mut Vec<Line>) {
+    lines.push(line(Kind::PowerHeader, ICON_POWER, "Power"));
+    lines.push(line(Kind::PowerButtons, "", ""));
+}
+
+/// Network status is the parent section. Device rows describe the active
+/// link, and the Wi-Fi subsection always follows it, then the Options section.
+/// The Wi-Fi heading remains visible even when a scan returns no access
+/// points. `devices` is `None` when `nmcli` is unavailable.
+fn push_network(
+    lines: &mut Vec<Line>,
+    devices: Option<&[Device]>,
+    aps: &[AccessPoint],
+    panel: Panel,
+) {
     lines.push(line(Kind::Header, ICON_GLOBE, "Network"));
     match devices {
         None => lines.push(line(
@@ -1031,9 +1063,96 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) ->
     // Connection management sits underneath the Network/Wi-Fi hierarchy.
     lines.push(line(Kind::Header, ICON_COG, "Options"));
     lines.push(line(Kind::Action, "", "Edit connections"));
-    lines.push(line(Kind::PowerHeader, ICON_POWER, "Power"));
-    lines.push(line(Kind::PowerButtons, "", ""));
+}
+
+/// The rows of one popup. A missing data source (no `pactl`, no backlight, no
+/// battery) leaves a one-line explanation instead of an empty window.
+fn build_popup(
+    mode: PopupMode,
+    devices: Option<&[Device]>,
+    aps: &[AccessPoint],
+    panel: Panel,
+) -> Vec<Line> {
+    let mut lines = Vec::new();
+    match mode {
+        PopupMode::Network => push_network(&mut lines, devices, aps, panel),
+        PopupMode::Volume => {
+            push_volume(&mut lines, panel);
+            if lines.is_empty() {
+                lines.push(line(Kind::Dim, "", "Volume control unavailable (pactl)"));
+            }
+        }
+        PopupMode::Brightness => {
+            push_brightness(&mut lines, panel);
+            if lines.is_empty() {
+                lines.push(line(
+                    Kind::Dim,
+                    "",
+                    "No backlight found (brightnessctl)",
+                ));
+            }
+        }
+        PopupMode::System => {
+            push_battery(&mut lines, panel);
+            if lines.is_empty() {
+                lines.push(line(Kind::Dim, "", "No battery found"));
+            }
+            push_power(&mut lines);
+        }
+    }
     lines
+}
+
+/// Every section in one list: volume, brightness, battery, network, power.
+/// Only the tests use it; the popups show one section each.
+#[cfg(test)]
+fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) -> Vec<Line> {
+    let mut lines = Vec::new();
+    push_volume(&mut lines, panel);
+    push_brightness(&mut lines, panel);
+    push_battery(&mut lines, panel);
+    push_network(&mut lines, devices, aps, panel);
+    push_power(&mut lines);
+    lines
+}
+
+/// The bar's status icons, told apart by their glyph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusIcon {
+    Network,
+    Volume,
+    Brightness,
+    Battery,
+    Power,
+}
+
+/// Which status icon a bar glyph is. `None` for any other character.
+pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
+    let is = |icon: &str| icon.chars().next() == Some(c);
+    if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE]
+        .iter()
+        .any(|i| is(*i))
+    {
+        Some(StatusIcon::Network)
+    } else if [ICON_VOL_OFF, ICON_VOL_LOW, ICON_VOL_MID, ICON_VOL_HIGH]
+        .iter()
+        .any(|i| is(*i))
+    {
+        Some(StatusIcon::Volume)
+    } else if is(ICON_BRIGHT) {
+        Some(StatusIcon::Brightness)
+    } else if BATTERY_LEVELS
+        .iter()
+        .chain(BATTERY_CHARGING.iter())
+        .chain([BATTERY_FULL, BATTERY_CHARGING_FULL].iter())
+        .any(|i| is(*i))
+    {
+        Some(StatusIcon::Battery)
+    } else if is(ICON_POWER) {
+        Some(StatusIcon::Power)
+    } else {
+        None
+    }
 }
 
 struct Metrics {
@@ -1141,6 +1260,9 @@ impl Metrics {
                 .saturating_add(PAD);
             widest.max(required)
         });
+        if !lines.iter().any(|l| l.kind == Kind::PowerButtons) {
+            return row_width.max(TRACK_MIN_WIDTH);
+        }
         let power_label = Power::ALL.iter().fold(0u32, |widest, action| {
             let width = font
                 .text_width(action.icon())
@@ -1668,22 +1790,34 @@ fn popup_loop(
     }
 }
 
-/// Parse `--network [--geometry x,y,w,h] [--bottom]`. `None` means the
-/// arguments are not a network-popup invocation.
-pub fn parse_cli(args: &[String]) -> Option<Result<CalendarInvocation>> {
-    if args.first().map(String::as_str) != Some("--network") {
-        return None;
-    }
-    Some(parse_args(&args[1..]))
+/// Parse `--network | --volume | --brightness | --system` followed by the
+/// usual `[--geometry x,y,w,h] [--bottom] [--anchor-right N]`. `None` means the
+/// arguments are not a status-popup invocation.
+pub fn parse_cli(args: &[String]) -> Option<Result<(PopupMode, CalendarInvocation)>> {
+    let mode = match args.first().map(String::as_str)? {
+        "--network" => PopupMode::Network,
+        "--volume" => PopupMode::Volume,
+        "--brightness" => PopupMode::Brightness,
+        "--system" => PopupMode::System,
+        _ => return None,
+    };
+    Some(parse_args(&args[1..]).map(|invocation| (mode, invocation)))
 }
 
-pub fn run(invocation: CalendarInvocation) -> Result<()> {
+pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     exit_when_orphaned();
-    // Query the independent desktop services concurrently. Every process has
-    // a hard timeout, so a wedged NetworkManager or audio daemon cannot make
-    // the system popup appear frozen before its X window is even created.
+    // Query only what this popup shows, concurrently. Every process has a
+    // hard timeout, so a wedged NetworkManager or audio daemon cannot make the
+    // popup appear frozen before its X window is even created.
+    let want_network = mode == PopupMode::Network;
+    let want_volume = mode == PopupMode::Volume;
+    let want_brightness = mode == PopupMode::Brightness;
+    let want_battery = mode == PopupMode::System;
     let (devices, wifi_enabled, mut aps, vol, bright, battery) = thread::scope(|scope| {
-        let devices_task = scope.spawn(|| {
+        let devices_task = scope.spawn(move || {
+            if !want_network {
+                return None;
+            }
             nmcli(&[
                 "-t",
                 "-f",
@@ -1693,8 +1827,17 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
             ])
             .map(|text| parse_devices(&text))
         });
-        let wifi_task = scope.spawn(read_wifi_enabled);
-        let aps_task = scope.spawn(|| {
+        let wifi_task = scope.spawn(move || {
+            if want_network {
+                read_wifi_enabled()
+            } else {
+                None
+            }
+        });
+        let aps_task = scope.spawn(move || {
+            if !want_network {
+                return Vec::new();
+            }
             nmcli(&[
                 "-t",
                 "-f",
@@ -1708,9 +1851,10 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
             .map(|text| parse_access_points(&text))
             .unwrap_or_default()
         });
-        let volume_task = scope.spawn(read_volume);
-        let brightness_task = scope.spawn(read_brightness);
-        let battery_task = scope.spawn(read_battery);
+        let volume_task = scope.spawn(move || if want_volume { read_volume() } else { None });
+        let brightness_task =
+            scope.spawn(move || if want_brightness { read_brightness() } else { None });
+        let battery_task = scope.spawn(move || if want_battery { read_battery() } else { None });
 
         (
             devices_task.join().ok().flatten(),
@@ -1746,7 +1890,7 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         .unwrap_or_else(|| Rect::new(0, 0, screen_w, screen_h));
 
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX))?;
-    let lines = build_lines(devices.as_deref(), &aps, panel);
+    let lines = build_popup(mode, devices.as_deref(), &aps, panel);
     let available_width = area.w.saturating_sub(EDGE_GAP.saturating_mul(2));
     let m = Metrics::new(&font, &lines, available_width);
     let (x, y) = popup_origin(
@@ -2576,13 +2720,14 @@ mod tests {
     fn parses_cli() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(parse_cli(&args(&["--calendar"])).is_none());
-        let inv = parse_cli(&args(&["--network", "--geometry", "0,30,1920,1050"]))
+        let (mode, inv) = parse_cli(&args(&["--network", "--geometry", "0,30,1920,1050"]))
             .unwrap()
             .unwrap();
+        assert_eq!(mode, PopupMode::Network);
         assert_eq!(inv.geometry, Some(Rect::new(0, 30, 1920, 1050)));
         assert!(!inv.bottom);
         assert_eq!(inv.anchor_right, None);
-        let inv = parse_cli(&args(&["--network", "--anchor-right", "1900", "--bottom"]))
+        let (_, inv) = parse_cli(&args(&["--network", "--anchor-right", "1900", "--bottom"]))
             .unwrap()
             .unwrap();
         assert_eq!(inv.anchor_right, Some(1900));
@@ -2590,5 +2735,124 @@ mod tests {
         assert!(parse_cli(&args(&["--network", "--anchor-right", "x"]))
             .unwrap()
             .is_err());
+        for (flag, want) in [
+            ("--volume", PopupMode::Volume),
+            ("--brightness", PopupMode::Brightness),
+            ("--system", PopupMode::System),
+        ] {
+            let (mode, _) = parse_cli(&args(&[flag, "--bottom"])).unwrap().unwrap();
+            assert_eq!(mode, want);
+        }
+        assert!(parse_cli(&args(&["--bogus"])).is_none());
+    }
+
+    fn kinds(lines: &[Line]) -> Vec<Kind> {
+        lines.iter().map(|l| l.kind).collect()
+    }
+
+    #[test]
+    fn each_popup_shows_only_its_own_section() {
+        let panel = Panel {
+            vol: Some(Volume {
+                percent: 40,
+                muted: false,
+            }),
+            bright: Some(60),
+            battery: Some(Battery {
+                percent: 80,
+                charging: false,
+                state: "Discharging",
+            }),
+            wifi_enabled: Some(true),
+        };
+        let devices = [dev("wlan0", "wifi", "connected", "Home")];
+
+        let net = kinds(&build_popup(PopupMode::Network, Some(&devices), &[], panel));
+        assert!(net.contains(&Kind::WifiHeader) && net.contains(&Kind::Action));
+        assert!(!net.iter().any(|k| matches!(
+            k,
+            Kind::VolumeSlider
+                | Kind::BrightnessSlider
+                | Kind::BatteryBar
+                | Kind::PowerButtons
+        )));
+
+        let vol = build_popup(PopupMode::Volume, Some(&devices), &[], panel);
+        assert_eq!(kinds(&vol), vec![Kind::VolumeHeader, Kind::VolumeSlider]);
+        assert_eq!(vol[0].detail, "40%");
+
+        let bright = build_popup(PopupMode::Brightness, Some(&devices), &[], panel);
+        assert_eq!(
+            kinds(&bright),
+            vec![Kind::BrightnessHeader, Kind::BrightnessSlider]
+        );
+        assert_eq!(bright[0].detail, "60%");
+
+        let sys = kinds(&build_popup(PopupMode::System, Some(&devices), &[], panel));
+        assert_eq!(
+            sys,
+            vec![
+                Kind::Header,
+                Kind::BatteryBar,
+                Kind::PowerHeader,
+                Kind::PowerButtons
+            ]
+        );
+    }
+
+    #[test]
+    fn popups_explain_a_missing_data_source() {
+        let none = Panel::default();
+        let vol = build_popup(PopupMode::Volume, None, &[], none);
+        assert_eq!(kinds(&vol), vec![Kind::Dim]);
+        assert!(vol[0].text.contains("pactl"));
+        let bright = build_popup(PopupMode::Brightness, None, &[], none);
+        assert_eq!(kinds(&bright), vec![Kind::Dim]);
+        assert!(bright[0].text.contains("brightnessctl"));
+        let sys = build_popup(PopupMode::System, None, &[], none);
+        assert_eq!(sys[0].text, "No battery found");
+        assert!(sys.iter().any(|l| l.kind == Kind::PowerButtons));
+    }
+
+    #[test]
+    fn single_slider_popups_do_not_inherit_the_power_grid_width() {
+        let font = match FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX)) {
+            Ok(font) => font,
+            Err(_) => return,
+        };
+        let slider = vec![
+            line(Kind::VolumeHeader, ICON_VOL_MID, "Volume"),
+            line(Kind::VolumeSlider, "", ""),
+        ];
+        let with_power = vec![
+            line(Kind::PowerHeader, ICON_POWER, "Power"),
+            line(Kind::PowerButtons, "", ""),
+        ];
+        let a = Metrics::new(&font, &slider, MAX_WIDTH);
+        let b = Metrics::new(&font, &with_power, MAX_WIDTH);
+        assert_eq!(a.width, TRACK_MIN_WIDTH.max(MIN_WIDTH));
+        assert!(b.width >= a.width);
+    }
+
+    #[test]
+    fn bar_glyphs_map_to_their_status_icon() {
+        let c = |s: &str| s.chars().next().unwrap();
+        assert_eq!(status_icon_kind(c(ICON_WIFI)), Some(StatusIcon::Network));
+        assert_eq!(status_icon_kind(c(ICON_WIRED)), Some(StatusIcon::Network));
+        assert_eq!(status_icon_kind(c(ICON_OFFLINE)), Some(StatusIcon::Network));
+        assert_eq!(status_icon_kind(c(ICON_VOL_OFF)), Some(StatusIcon::Volume));
+        assert_eq!(status_icon_kind(c(ICON_VOL_HIGH)), Some(StatusIcon::Volume));
+        assert_eq!(status_icon_kind(c(ICON_BRIGHT)), Some(StatusIcon::Brightness));
+        assert_eq!(status_icon_kind(c(BATTERY_FULL)), Some(StatusIcon::Battery));
+        assert_eq!(
+            status_icon_kind(c(BATTERY_CHARGING[3])),
+            Some(StatusIcon::Battery)
+        );
+        assert_eq!(status_icon_kind(c(ICON_POWER)), Some(StatusIcon::Power));
+        assert_eq!(status_icon_kind('x'), None);
+        // Every battery level is recognised.
+        for level in BATTERY_LEVELS.iter().chain(BATTERY_CHARGING.iter()) {
+            assert_eq!(status_icon_kind(c(level)), Some(StatusIcon::Battery));
+        }
     }
 }

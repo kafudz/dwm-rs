@@ -25,6 +25,7 @@ use crate::event;
 use crate::keys::{Action, KeyMap, MenuMode, CLEANMASK, LOCK, MOD2};
 use crate::layout::{self, LayoutKind};
 use crate::monitor::Monitor;
+use crate::network::{status_icon_kind, StatusIcon};
 use crate::rules;
 use crate::systray::Systray;
 use crate::util::{effective_status_width, resolve_status_text, Rect, NUM_TAGS, TAGMASK};
@@ -49,6 +50,10 @@ fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PopupKind {
     Calendar,
+    Network,
+    Volume,
+    Brightness,
+    /// Battery and power/session buttons.
     System,
 }
 
@@ -2033,6 +2038,32 @@ impl Wm {
         self.bar.network_span(status_x, &self.network_text)
     }
 
+    /// Box `(x, width)` of the first status icon of `kind` on monitor
+    /// `mon_idx`. `None` when the cluster has no such icon (for example no
+    /// battery on a desktop).
+    pub fn status_icon_span(&self, mon_idx: usize, kind: StatusIcon) -> Option<(i32, u32)> {
+        let span = self.network_span(mon_idx)?;
+        let index = self
+            .network_text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .position(|c| status_icon_kind(c) == Some(kind))?;
+        self.bar.status_icon_span(span, &self.network_text, index)
+    }
+
+    /// The status icon under bar x coordinate `x` on monitor `mon_idx`.
+    pub fn status_icon_at(&self, mon_idx: usize, x: i32) -> Option<StatusIcon> {
+        let span = self.network_span(mon_idx)?;
+        let index = self
+            .bar
+            .status_icon_index_at(span, &self.network_text, x)?;
+        self.network_text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .nth(index)
+            .and_then(status_icon_kind)
+    }
+
     /// Box `(x, width)` of the power/session button: the last icon in the
     /// status cluster.
     pub fn power_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
@@ -2129,24 +2160,39 @@ impl Wm {
         self.spawn_popup(PopupKind::Calendar, "--calendar", None);
     }
 
-    /// Open the network popup, hanging below the network icon.
-    pub fn spawn_network(&mut self) {
-        // The popup hangs below the icon: align its right edge with the icon's.
+    /// Open a status popup hanging directly below its own bar icon: its right
+    /// edge lines up with the icon's.
+    fn spawn_status_popup(&mut self, kind: PopupKind, flag: &str, icon: StatusIcon) {
         let anchor = self.monitors.get(self.focused_monitor).and_then(|mon| {
-            self.network_span(self.focused_monitor)
+            self.status_icon_span(self.focused_monitor, icon)
                 .map(|(x, w)| mon.full_geometry.x + x + w as i32)
         });
-        self.spawn_popup(PopupKind::System, "--network", anchor);
+        self.spawn_popup(kind, flag, anchor);
     }
 
-    /// Open the unified system popup (network controls and power actions),
-    /// anchored to the power button so it hangs directly below it.
+    /// Network status, Wi-Fi networks and the connection editor.
+    pub fn spawn_network(&mut self) {
+        self.spawn_status_popup(PopupKind::Network, "--network", StatusIcon::Network);
+    }
+
+    /// Volume slider.
+    pub fn spawn_volume(&mut self) {
+        self.spawn_status_popup(PopupKind::Volume, "--volume", StatusIcon::Volume);
+    }
+
+    /// Brightness slider.
+    pub fn spawn_brightness(&mut self) {
+        self.spawn_status_popup(PopupKind::Brightness, "--brightness", StatusIcon::Brightness);
+    }
+
+    /// Battery level and power/session actions, below the battery icon.
+    pub fn spawn_battery(&mut self) {
+        self.spawn_status_popup(PopupKind::System, "--system", StatusIcon::Battery);
+    }
+
+    /// Battery level and power/session actions, below the power button.
     pub fn spawn_power(&mut self) {
-        let anchor = self.monitors.get(self.focused_monitor).and_then(|mon| {
-            self.power_span(self.focused_monitor)
-                .map(|(x, w)| mon.full_geometry.x + x + w as i32)
-        });
-        self.spawn_popup(PopupKind::System, "--network", anchor);
+        self.spawn_status_popup(PopupKind::System, "--system", StatusIcon::Power);
     }
 
     /// Start `dwm-rs <flag> --geometry <work area> [--bottom]` as a child.
@@ -2240,6 +2286,9 @@ impl Wm {
             Action::Menu(mode) => self.spawn_menu(mode),
             Action::Calendar => self.spawn_calendar(),
             Action::Network => self.spawn_network(),
+            Action::Volume => self.spawn_volume(),
+            Action::Brightness => self.spawn_brightness(),
+            Action::Battery => self.spawn_battery(),
             Action::Power => self.spawn_power(),
             Action::ToggleBar => self.toggle_bar(),
             Action::FocusStack(dir) => self.focus_stack(dir),

@@ -384,6 +384,24 @@ pub const DEFAULT_CONFIG: Config = Config {
             action: Action::Network,
         },
         ButtonBinding {
+            click: Click::Volume,
+            mods: 0,
+            button: 1,
+            action: Action::Volume,
+        },
+        ButtonBinding {
+            click: Click::Brightness,
+            mods: 0,
+            button: 1,
+            action: Action::Brightness,
+        },
+        ButtonBinding {
+            click: Click::Battery,
+            mods: 0,
+            button: 1,
+            action: Action::Battery,
+        },
+        ButtonBinding {
             click: Click::Power,
             mods: 0,
             button: 1,
@@ -484,6 +502,20 @@ mod tests {
         assert!(DEFAULT_CONFIG.buttons.iter().any(|b| {
             b.click == Click::Network && b.button == 1 && b.mods == 0 && b.action == Action::Network
         }));
+    }
+
+    #[test]
+    fn each_status_icon_opens_its_own_popup() {
+        for (click, action) in [
+            (Click::Volume, Action::Volume),
+            (Click::Brightness, Action::Brightness),
+            (Click::Battery, Action::Battery),
+        ] {
+            assert!(DEFAULT_CONFIG
+                .buttons
+                .iter()
+                .any(|b| b.click == click && b.button == 1 && b.mods == 0 && b.action == action));
+        }
     }
 
     #[test]

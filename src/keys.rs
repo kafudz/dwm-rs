@@ -116,8 +116,14 @@ pub enum Action {
     Menu(MenuMode),
     /// Open the built-in month-calendar popup.
     Calendar,
-    /// Open the network status popup.
+    /// Open the network popup (status, Wi-Fi, connection editor).
     Network,
+    /// Open the volume slider popup.
+    Volume,
+    /// Open the brightness slider popup.
+    Brightness,
+    /// Open the battery popup.
+    Battery,
     /// Open the system popup with power/session actions.
     Power,
     ToggleBar,
@@ -160,6 +166,12 @@ pub enum Click {
     Clock,
     /// The network status icon at the right of the bar.
     Network,
+    /// The volume icon in the status cluster.
+    Volume,
+    /// The brightness icon in the status cluster.
+    Brightness,
+    /// The battery icon in the status cluster.
+    Battery,
     /// The power/session button at the right of the status icon cluster.
     Power,
     WinTitle,

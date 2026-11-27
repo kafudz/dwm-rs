@@ -104,6 +104,51 @@ fn power_span_for(
     Some((x, box_w))
 }
 
+/// Box `(x, width)` of the `index`-th icon (0-based, whitespace ignored) in a
+/// right-aligned cluster span.
+fn icon_span_for(
+    span: (i32, u32),
+    text: &str,
+    index: usize,
+    box_w: u32,
+    gap: u32,
+    pad: u32,
+) -> Option<(i32, u32)> {
+    let count = text.chars().filter(|c| !c.is_whitespace()).count();
+    if index >= count {
+        return None;
+    }
+    let offset = (index as u32)
+        .saturating_mul(box_w.saturating_add(gap))
+        .min(i32::MAX as u32);
+    let x = span
+        .0
+        .saturating_add(pad as i32)
+        .saturating_add(offset as i32);
+    Some((x, box_w))
+}
+
+/// Index of the icon whose cell centre is nearest to `x`, so a click in the gap
+/// between two icons still picks the closer one.
+fn icon_index_at(
+    span: (i32, u32),
+    text: &str,
+    x: i32,
+    box_w: u32,
+    gap: u32,
+    pad: u32,
+) -> Option<usize> {
+    let count = text.chars().filter(|c| !c.is_whitespace()).count();
+    (0..count)
+        .filter_map(|i| {
+            let (left, w) = icon_span_for(span, text, i, box_w, gap, pad)?;
+            let centre = left + (w / 2) as i32;
+            Some((i, (x - centre).abs()))
+        })
+        .min_by_key(|&(_, distance)| distance)
+        .map(|(i, _)| i)
+}
+
 pub struct Bar {
     pub gc: Gcontext,
     /// Main font, used for the clock/status text and the bar height.
@@ -289,6 +334,35 @@ impl Bar {
         power_span_for(
             span,
             text,
+            self.status_icon_box(),
+            self.status_icon_gap(),
+            self.status_icon_left_pad(),
+        )
+    }
+
+    /// Box `(x, width)` of the `index`-th icon of the status cluster.
+    pub fn status_icon_span(
+        &self,
+        span: (i32, u32),
+        text: &str,
+        index: usize,
+    ) -> Option<(i32, u32)> {
+        icon_span_for(
+            span,
+            text,
+            index,
+            self.status_icon_box(),
+            self.status_icon_gap(),
+            self.status_icon_left_pad(),
+        )
+    }
+
+    /// Index of the status icon nearest to `x`.
+    pub fn status_icon_index_at(&self, span: (i32, u32), text: &str, x: i32) -> Option<usize> {
+        icon_index_at(
+            span,
+            text,
+            x,
             self.status_icon_box(),
             self.status_icon_gap(),
             self.status_icon_left_pad(),
@@ -844,6 +918,41 @@ mod tests {
         assert_eq!((x, w), (100 + 2 + 3 * 32, 16));
         assert_eq!(x + w as i32, span.0 + span.1 as i32);
         assert!(power_span_for((100, 0), "   ", 16, 16, 2).is_none());
+    }
+
+    #[test]
+    fn icon_spans_follow_the_cluster_order() {
+        // "A B C D" in 16 px cells, 16 px gaps and a 2 px inset, starting at 100.
+        let span = (100, 16 * 4 + 16 * 3 + 2);
+        for (i, want) in [(0, 102), (1, 134), (2, 166), (3, 198)] {
+            assert_eq!(
+                icon_span_for(span, "A B C D", i, 16, 16, 2),
+                Some((want, 16))
+            );
+        }
+        assert_eq!(icon_span_for(span, "A B C D", 4, 16, 16, 2), None);
+        // The last index is the power cell, exactly like power_span_for().
+        assert_eq!(
+            icon_span_for(span, "A B C D", 3, 16, 16, 2),
+            power_span_for(span, "A B C D", 16, 16, 2)
+        );
+        assert_eq!(icon_span_for((0, 0), "  ", 0, 16, 16, 2), None);
+    }
+
+    #[test]
+    fn clicks_pick_the_nearest_icon_even_in_the_gaps() {
+        let span = (100, 16 * 4 + 16 * 3 + 2);
+        let at = |x| icon_index_at(span, "A B C D", x, 16, 16, 2);
+        assert_eq!(at(110), Some(0));
+        assert_eq!(at(142), Some(1));
+        // Gap between icon 1 (134..150) and 2 (166..182): the midpoint 158
+        // is closer to neither; both sides resolve to the nearer centre.
+        assert_eq!(at(152), Some(1));
+        assert_eq!(at(164), Some(2));
+        assert_eq!(at(206), Some(3));
+        assert_eq!(at(1000), Some(3));
+        assert_eq!(at(-50), Some(0));
+        assert_eq!(icon_index_at(span, "", 110, 16, 16, 2), None);
     }
 
     #[test]

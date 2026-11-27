@@ -5,6 +5,7 @@ use x11rb::protocol::Event;
 
 use crate::keys::{Click, CLEANMASK, SHIFT};
 use crate::layout::LayoutKind;
+use crate::network::StatusIcon;
 use crate::wm::Wm;
 
 pub fn dispatch(wm: &mut Wm, event: Event) {
@@ -352,13 +353,18 @@ fn handle_button(
                     0
                 };
                 let network = wm.network_span(idx).filter(|&(nx, _)| nx >= left_end);
-                let power = wm.power_span(idx);
                 if x > barw - statusw - gap && x < barw - gap {
                     region = Click::StatusText;
-                } else if power.is_some_and(|(px, pw)| x >= px && x < px + pw as i32) {
-                    region = Click::Power;
                 } else if network.is_some_and(|(nx, nw)| x >= nx && x < nx + nw as i32) {
-                    region = Click::Network;
+                    // Every icon of the cluster has its own popup; a click in
+                    // the gap goes to the nearest icon.
+                    region = match wm.status_icon_at(idx, x) {
+                        Some(StatusIcon::Volume) => Click::Volume,
+                        Some(StatusIcon::Brightness) => Click::Brightness,
+                        Some(StatusIcon::Battery) => Click::Battery,
+                        Some(StatusIcon::Power) => Click::Power,
+                        _ => Click::Network,
+                    };
                 } else if let Some((cx, cw)) = wm
                     .bar
                     .clock_span(wm.monitors[idx].bar_width, &wm.clock_text)

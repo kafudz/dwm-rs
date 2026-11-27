@@ -18,8 +18,10 @@ fn main() -> Result<()> {
     if let Some(invocation) = calendar::parse_cli(&args) {
         return calendar::run(invocation?);
     }
-    if let Some(invocation) = network::parse_cli(&args) {
-        return network::run(invocation?);
+    // Network, volume, brightness and battery/power each get their own popup.
+    if let Some(parsed) = network::parse_cli(&args) {
+        let (mode, invocation) = parsed?;
+        return network::run(mode, invocation);
     }
     if !args.is_empty() {
         eprintln!("ignoring unknown dwm-rs arguments: {}", args.join(" "));
