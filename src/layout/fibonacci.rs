@@ -11,17 +11,22 @@ use crate::util::{clamp_u32, Rect};
 const MIN_RATIO: f32 = 0.05;
 const MAX_RATIO: f32 = 0.95;
 
-/// Size of the part cut off a side of length `len`. Never zero unless `len`
-/// is, and never larger than `len`.
-fn cut(len: u32, ratio: f32) -> u32 {
+/// Size of the part cut off a side of length `len`, or `None` when the side
+/// is too short (under 2px) to give both the window and the rest a pixel.
+fn cut(len: u32, ratio: f32) -> Option<u32> {
+    if len < 2 {
+        return None;
+    }
     let part = (len as f32 * ratio).round() as u32;
-    clamp_u32(part, 1, len.saturating_sub(1).max(1)).min(len)
+    Some(clamp_u32(part, 1, len - 1))
 }
 
 /// Split `area` into `n` rectangles that tile it exactly once.
 ///
 /// `ratio` is the share of the remaining space every new window takes
 /// (0.5 gives the classic halving spiral); it is clamped to `[0.05, 0.95]`.
+/// Every rectangle is non-empty. If the remaining space shrinks below 2px the
+/// following windows share it (overlap) instead of becoming zero-sized.
 pub fn spiral_rects(area: Rect, n: usize, ratio: f32) -> Vec<Rect> {
     let ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
     let mut rest = area;
@@ -32,30 +37,42 @@ pub fn spiral_rects(area: Rect, n: usize, ratio: f32) -> Vec<Rect> {
             out.push(rest);
             break;
         }
+        let horizontal = i % 2 == 0;
+        let side = if horizontal { rest.w } else { rest.h };
+        let Some(len) = cut(side, ratio) else {
+            out.push(rest);
+            continue;
+        };
         match i % 4 {
             // Left of what remains.
             0 => {
-                let w = cut(rest.w, ratio);
-                out.push(Rect::new(rest.x, rest.y, w, rest.h));
-                rest = Rect::new(rest.x + w as i32, rest.y, rest.w - w, rest.h);
+                out.push(Rect::new(rest.x, rest.y, len, rest.h));
+                rest = Rect::new(rest.x + len as i32, rest.y, rest.w - len, rest.h);
             }
             // Top.
             1 => {
-                let h = cut(rest.h, ratio);
-                out.push(Rect::new(rest.x, rest.y, rest.w, h));
-                rest = Rect::new(rest.x, rest.y + h as i32, rest.w, rest.h - h);
+                out.push(Rect::new(rest.x, rest.y, rest.w, len));
+                rest = Rect::new(rest.x, rest.y + len as i32, rest.w, rest.h - len);
             }
             // Right.
             2 => {
-                let w = cut(rest.w, ratio);
-                out.push(Rect::new(rest.x + (rest.w - w) as i32, rest.y, w, rest.h));
-                rest = Rect::new(rest.x, rest.y, rest.w - w, rest.h);
+                out.push(Rect::new(
+                    rest.x + (rest.w - len) as i32,
+                    rest.y,
+                    len,
+                    rest.h,
+                ));
+                rest = Rect::new(rest.x, rest.y, rest.w - len, rest.h);
             }
             // Bottom.
             _ => {
-                let h = cut(rest.h, ratio);
-                out.push(Rect::new(rest.x, rest.y + (rest.h - h) as i32, rest.w, h));
-                rest = Rect::new(rest.x, rest.y, rest.w, rest.h - h);
+                out.push(Rect::new(
+                    rest.x,
+                    rest.y + (rest.h - len) as i32,
+                    rest.w,
+                    len,
+                ));
+                rest = Rect::new(rest.x, rest.y, rest.w, rest.h - len);
             }
         }
     }
@@ -117,7 +134,7 @@ mod tests {
     #[test]
     fn rects_cover_the_area_exactly_without_overlap() {
         let area = Rect::new(10, 20, 1001, 703);
-        for ratio in [0.05, 0.3, 0.5, 0.55, 0.95, 10.0, -1.0] {
+        for ratio in [0.3, 0.5, 0.55] {
             for n in 1..=16 {
                 let rects = spiral_rects(area, n, ratio);
                 assert_eq!(rects.len(), n);
@@ -130,6 +147,24 @@ mod tests {
                     assert!(a.y + a.h as i32 <= area.y + area.h as i32);
                     for b in &rects[i + 1..] {
                         assert!(!overlaps(*a, *b), "overlap, n={n} ratio={ratio}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_ratios_and_tiny_areas_never_give_empty_rects() {
+        for area in [Rect::new(0, 0, 1001, 703), Rect::new(5, 5, 7, 3)] {
+            for ratio in [0.05, 0.95, 10.0, -1.0, f32::NAN] {
+                for n in 1..=24 {
+                    let rects = spiral_rects(area, n, ratio);
+                    assert_eq!(rects.len(), n);
+                    for r in rects {
+                        assert!(r.w > 0 && r.h > 0, "empty rect, n={n} ratio={ratio}");
+                        assert!(r.x >= area.x && r.y >= area.y);
+                        assert!(r.x + r.w as i32 <= area.x + area.w as i32);
+                        assert!(r.y + r.h as i32 <= area.y + area.h as i32);
                     }
                 }
             }
