@@ -27,7 +27,7 @@ use crate::layout::{self, LayoutKind};
 use crate::monitor::Monitor;
 use crate::rules;
 use crate::systray::Systray;
-use crate::util::{effective_status_width, resolve_status_text, Rect, TAGMASK};
+use crate::util::{effective_status_width, resolve_status_text, Rect, NUM_TAGS, TAGMASK};
 
 /// X11 borders on 32-bit ARGB clients use the high byte as alpha. Configured
 /// colours are plain RGB with alpha 0, which makes Chromium's border invisible
@@ -91,6 +91,9 @@ pub struct Wm {
     /// A root-window click grab is installed while a dismissible popup is
     /// mapped, so a click outside it can close it.
     popup_grab: bool,
+    /// True while adopting windows that already existed at startup (a
+    /// restart): they keep their workspace and position.
+    restoring: bool,
     /// Formatted local time drawn in the centre of every bar; refreshed once
     /// a minute by [`Wm::update_clock`].
     pub clock_text: String,
@@ -259,6 +262,7 @@ impl Wm {
             last_reap: Instant::now(),
             deferred_events: VecDeque::new(),
             popup_grab: false,
+            restoring: false,
             clock_text: crate::clock::clock_text(),
             network_text: initial_network_text,
         };
@@ -277,13 +281,21 @@ impl Wm {
                 RandrNotifyMask::SCREEN_CHANGE | RandrNotifyMask::CRTC_CHANGE,
             );
         }
+        // Read what the previous process recorded before `update_geometry`
+        // overwrites it with the defaults.
+        let saved_tags = wm
+            .atoms
+            .get_u32(&wm.conn, wm.root, wm.atoms.dwm_selected_tags);
         wm.update_geometry()?;
         wm.systray = if cfg!(feature = "systray") {
             Systray::start(&wm.conn, &wm.atoms, wm.root, config)?
         } else {
             None
         };
+        wm.restore_selected_tags(&saved_tags);
+        wm.restoring = true;
         wm.scan()?;
+        wm.restoring = false;
 
         wm.update_client_list()?;
         wm.update_focus()?;
@@ -585,6 +597,13 @@ impl Wm {
             self.atoms.net_current_desktop,
             &[self.current_desktop_index()],
         )?;
+        let selected: Vec<u32> = self.monitors.iter().map(|m| m.selected_tags).collect();
+        self.atoms.set_u32(
+            &self.conn,
+            self.root,
+            self.atoms.dwm_selected_tags,
+            &selected,
+        )?;
         let workareas: Vec<u32> = self
             .monitors
             .iter()
@@ -666,12 +685,31 @@ impl Wm {
             (parent.monitor, parent.tags)
         } else {
             let last = self.monitors.len().saturating_sub(1);
-            let mon_idx = result.monitor.unwrap_or(self.focused_monitor).min(last);
-            let tags = result.tags & TAGMASK;
-            let tags = if tags == 0 {
-                self.monitors.get(mon_idx).map_or(1, |m| m.selected_tags)
+            let default_monitor = if self.restoring {
+                let (cx, cy) = (rect.x + rect.w as i32 / 2, rect.y + rect.h as i32 / 2);
+                self.monitors
+                    .iter()
+                    .position(|m| m.full_geometry.contains(cx, cy))
+                    .unwrap_or(self.focused_monitor)
             } else {
-                tags
+                self.focused_monitor
+            };
+            let mon_idx = result.monitor.unwrap_or(default_monitor).min(last);
+            let rule_tags = result.tags & TAGMASK;
+            // After a restart the workspace dwm recorded in `_NET_WM_DESKTOP`
+            // wins over the rules, so a window moved by hand stays where it is.
+            let saved_tags = if self.restoring {
+                self.atoms
+                    .get_first_u32(&self.conn, window, self.atoms.net_wm_desktop)
+                    .filter(|&d| (d as usize) < NUM_TAGS)
+                    .map(|d| 1u32 << d)
+            } else {
+                None
+            };
+            let tags = match saved_tags {
+                Some(saved) => saved,
+                None if rule_tags != 0 => rule_tags,
+                None => self.monitors.get(mon_idx).map_or(1, |m| m.selected_tags),
             };
             (mon_idx, tags)
         };
@@ -690,6 +728,11 @@ impl Wm {
             }
             if rect.y + rect.h as i32 > area.y + area.h as i32 {
                 rect.y = (area.y + area.h as i32 - rect.h as i32).max(area.y);
+            }
+            // A window left hidden off-screen by a crashed dwm would stay
+            // unreachable; pull it back to the monitor's left edge.
+            if self.restoring && rect.x + rect.w as i32 <= area.x {
+                rect.x = area.x;
             }
         }
 
@@ -767,7 +810,7 @@ impl Wm {
         if mon_idx < self.monitors.len() {
             let area = self.monitors[mon_idx].geometry;
             let client = &mut self.clients[key];
-            if client.is_floating && !client.is_fullscreen {
+            if client.is_floating && !client.is_fullscreen && !self.restoring {
                 client.geom.x = (area.x + (area.w as i32 - client.geom.w as i32) / 2).max(area.x);
                 client.geom.y = (area.y + (area.h as i32 - client.geom.h as i32) / 2).max(area.y);
                 self.conn
@@ -1181,7 +1224,7 @@ impl Wm {
         }
         // The calendar/network popups belong to the workspace they were opened
         // on; leaving it must not carry them along.
-        self.stop_popup_child();
+        self.close_popups();
         let mon = &mut self.monitors[idx];
         mon.selected_tagset ^= 1;
         std::mem::swap(&mut mon.selected_tags, &mut mon.previous_tags);
@@ -1224,7 +1267,7 @@ impl Wm {
             return;
         }
         mon.selected_tags = new;
-        self.stop_popup_child();
+        self.close_popups();
         self.apply_tag_settings(idx);
         self.focus_visible();
         self.arrange(idx);
@@ -1838,13 +1881,54 @@ impl Wm {
         self.conn.flush().ok();
     }
 
+    /// Close the built-in popup process and any dismissible popup window.
+    fn close_popups(&mut self) {
+        self.stop_popup_child();
+        self.dismiss_popups();
+    }
+
+    /// Move every window hidden for another workspace back to its real
+    /// position. Hidden windows live at a far-negative x; without this a
+    /// restarted (or replaced) window manager would adopt them there.
+    fn reveal_hidden_windows(&mut self) {
+        for (_, client) in self.clients.iter_mut() {
+            if client.offscreen {
+                self.conn
+                    .configure_window(
+                        client.window,
+                        &ConfigureWindowAux::new().x(client.geom.x).y(client.geom.y),
+                    )
+                    .ok();
+                client.offscreen = false;
+            }
+        }
+    }
+
+    /// Re-select the workspaces recorded by the previous dwm-rs process.
+    fn restore_selected_tags(&mut self, saved: &[u32]) {
+        for (mon, &mask) in self.monitors.iter_mut().zip(saved) {
+            let mask = mask & TAGMASK;
+            if mask != 0 {
+                mon.selected_tags = mask;
+                mon.switch_tag_settings();
+            }
+        }
+    }
+
     pub fn quit(&mut self) {
         self.stop_popup_child();
+        self.update_focus().ok();
+        self.reveal_hidden_windows();
+        self.conn.flush().ok();
         self.running = false;
     }
 
     pub fn restart(&mut self) -> Result<()> {
         self.stop_popup_child();
+        // Record the visible workspaces and put hidden windows back where they
+        // belong, so the new process adopts them in place.
+        self.update_focus().ok();
+        self.reveal_hidden_windows();
         let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
         // After a package upgrade the running process still points at the old,
         // replaced file: /proc/self/exe ends in " (deleted)". Exec the installed
@@ -1865,8 +1949,7 @@ impl Wm {
         // exec failed: the grabs were already dropped, so restore them or the
         // session is left with dead keyboard/mouse input until next restart.
         self.grab_keys().ok();
-        self.sync_popup_grab();
-        self.conn.flush().ok();
+        self.refresh();
         Err(anyhow!("failed to restart dwm-rs: {err}"))
     }
 

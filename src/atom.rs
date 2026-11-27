@@ -22,6 +22,9 @@ pub struct Atoms {
     pub net_client_list_stacking: Atom,
     pub net_active_window: Atom,
     pub net_current_desktop: Atom,
+    /// Root property: the tag set selected on each monitor, so a restart can
+    /// show the same workspaces again.
+    pub dwm_selected_tags: Atom,
     pub net_number_of_desktops: Atom,
     pub net_desktop_names: Atom,
     pub net_workarea: Atom,
@@ -73,6 +76,7 @@ impl Atoms {
             net_client_list_stacking: intern(conn, b"_NET_CLIENT_LIST_STACKING")?,
             net_active_window: intern(conn, b"_NET_ACTIVE_WINDOW")?,
             net_current_desktop: intern(conn, b"_NET_CURRENT_DESKTOP")?,
+            dwm_selected_tags: intern(conn, b"_DWM_RS_SELECTED_TAGS")?,
             net_number_of_desktops: intern(conn, b"_NET_NUMBER_OF_DESKTOPS")?,
             net_desktop_names: intern(conn, b"_NET_DESKTOP_NAMES")?,
             net_workarea: intern(conn, b"_NET_WORKAREA")?,
