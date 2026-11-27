@@ -80,6 +80,9 @@ const FONT_PX: f32 = 13.0;
 const MAX_APS: usize = 8;
 /// Volume change per mouse-wheel notch, in percent.
 const WHEEL_STEP: i32 = 5;
+/// How often the system popup re-reads sysfs so battery percentage stays live.
+const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const BATTERY_POLL_TICK: Duration = Duration::from_millis(100);
 const EDITOR: &str = "nm-connection-editor";
 /// Hardware/service queries must not keep a just-opened popup waiting forever.
 const READ_COMMAND_TIMEOUT: Duration = Duration::from_millis(1800);
@@ -224,6 +227,10 @@ const ICON_LOCK: &str = "\u{f023}";
 const ICON_UNLOCK: &str = "\u{f09c}";
 const ICON_CHECK: &str = "\u{f00c}";
 const ICON_COG: &str = "\u{f013}";
+/// Microphone input (nf-fa-microphone), shown in the volume popup.
+const ICON_MIC: &str = "\u{f130}";
+/// Muted microphone input (nf-fa-microphone_slash).
+const ICON_MIC_OFF: &str = "\u{f131}";
 
 // ------------------------------------------------------------ nmcli parsing
 
@@ -454,11 +461,11 @@ fn pactl(args: &[&str]) -> Option<String> {
     .and_then(|out| String::from_utf8(out.stdout).ok())
 }
 
-/// Current default-sink volume, or `None` when `pactl` is unavailable.
-pub fn read_volume() -> Option<Volume> {
+/// Read one `pactl` sink/source level and its mute flag concurrently.
+fn read_pactl_level(get_volume: &str, get_mute: &str, object: &str) -> Option<Volume> {
     let (volume, mute) = thread::scope(|scope| {
-        let volume = scope.spawn(|| pactl(&["get-sink-volume", "@DEFAULT_SINK@"]));
-        let mute = scope.spawn(|| pactl(&["get-sink-mute", "@DEFAULT_SINK@"]));
+        let volume = scope.spawn(|| pactl(&[get_volume, object]));
+        let mute = scope.spawn(|| pactl(&[get_mute, object]));
         (
             volume.join().ok().flatten(),
             mute.join().ok().flatten().unwrap_or_default(),
@@ -466,6 +473,16 @@ pub fn read_volume() -> Option<Volume> {
     });
     let volume = volume?;
     parse_volume(&volume, &mute)
+}
+
+/// Current default-sink volume, or `None` when `pactl` is unavailable.
+pub fn read_volume() -> Option<Volume> {
+    read_pactl_level("get-sink-volume", "get-sink-mute", "@DEFAULT_SINK@")
+}
+
+/// Current default-source (microphone) input level.
+pub fn read_microphone() -> Option<Volume> {
+    read_pactl_level("get-source-volume", "get-source-mute", "@DEFAULT_SOURCE@")
 }
 
 fn set_volume(percent: u32) -> bool {
@@ -477,9 +494,26 @@ fn set_volume(percent: u32) -> bool {
     .is_ok_and(|status| status.success())
 }
 
+fn set_microphone(percent: u32) -> bool {
+    let arg = format!("{}%", percent.min(100));
+    status_with_timeout(
+        Command::new("pactl").args(["set-source-volume", "@DEFAULT_SOURCE@", &arg]),
+        ACTION_COMMAND_TIMEOUT,
+    )
+    .is_ok_and(|status| status.success())
+}
+
 fn toggle_mute() -> bool {
     status_with_timeout(
         Command::new("pactl").args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"]),
+        ACTION_COMMAND_TIMEOUT,
+    )
+    .is_ok_and(|status| status.success())
+}
+
+fn toggle_microphone_mute() -> bool {
+    status_with_timeout(
+        Command::new("pactl").args(["set-source-mute", "@DEFAULT_SOURCE@", "toggle"]),
         ACTION_COMMAND_TIMEOUT,
     )
     .is_ok_and(|status| status.success())
@@ -533,6 +567,11 @@ pub fn battery_icon(b: Battery) -> &'static str {
         (false, s) => BATTERY_LEVELS[s],
         (true, s) => BATTERY_CHARGING[s],
     }
+}
+
+/// Header detail for the battery section.
+fn battery_detail(b: Battery) -> String {
+    format!("{}% \u{b7} {}", b.percent, b.state)
 }
 
 /// First battery found (`BAT0`, `BAT1`, ...), or `None` on machines without one.
@@ -633,6 +672,10 @@ enum Kind {
     PowerButtons,
     /// Header of the volume section (clicking its symbol mutes).
     VolumeHeader,
+    /// Header of the microphone input section (clicking its symbol mutes).
+    MicrophoneHeader,
+    /// Header of the battery section.
+    BatteryHeader,
     /// Header of the brightness section.
     BrightnessHeader,
     Normal,
@@ -643,6 +686,7 @@ enum Kind {
     Dim,
     Action,
     VolumeSlider,
+    MicrophoneSlider,
     BrightnessSlider,
     /// Read-only battery level bar.
     BatteryBar,
@@ -850,6 +894,7 @@ fn report_action_error(action: &str, error: anyhow::Error) {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Panel {
     vol: Option<Volume>,
+    mic: Option<Volume>,
     bright: Option<u32>,
     battery: Option<Battery>,
     /// `None` means NetworkManager could not report the radio state.
@@ -859,6 +904,7 @@ struct Panel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Target {
     Volume,
+    Microphone,
     Brightness,
 }
 
@@ -866,6 +912,7 @@ enum Target {
 fn slider_target(kind: Kind) -> Option<Target> {
     match kind {
         Kind::VolumeHeader | Kind::VolumeSlider => Some(Target::Volume),
+        Kind::MicrophoneHeader | Kind::MicrophoneSlider => Some(Target::Microphone),
         Kind::BrightnessHeader | Kind::BrightnessSlider => Some(Target::Brightness),
         _ => None,
     }
@@ -912,15 +959,35 @@ fn volume_detail(v: Volume) -> String {
     }
 }
 
+/// Header percentage for microphone input.
+fn microphone_detail(v: Volume) -> String {
+    if v.muted {
+        format!("{}% \u{b7} Muted", v.percent)
+    } else {
+        format!("{}%", v.percent)
+    }
+}
+
 /// Header percentage for brightness.
 fn brightness_detail(percent: u32) -> String {
     format!("{percent}%")
+}
+
+/// Icon for the microphone input level.
+pub fn microphone_icon(v: Volume) -> &'static str {
+    if v.muted || v.percent == 0 {
+        ICON_MIC_OFF
+    } else {
+        ICON_MIC
+    }
 }
 
 /// Icon for a header whose state can change while the popup is open.
 fn live_icon(l: &Line, panel: &Panel) -> &'static str {
     match l.kind {
         Kind::VolumeHeader => panel.vol.map_or(l.icon, volume_icon),
+        Kind::MicrophoneHeader => panel.mic.map_or(l.icon, microphone_icon),
+        Kind::BatteryHeader => panel.battery.map_or(l.icon, battery_icon),
         _ => l.icon,
     }
 }
@@ -933,6 +1000,14 @@ fn live_detail<'a>(l: &'a Line, panel: &Panel) -> Cow<'a, str> {
             .vol
             .map(volume_detail)
             .map_or_else(|| Cow::Borrowed(l.detail.as_str()), Cow::Owned),
+        Kind::MicrophoneHeader => panel
+            .mic
+            .map(microphone_detail)
+            .map_or_else(|| Cow::Borrowed(l.detail.as_str()), Cow::Owned),
+        Kind::BatteryHeader => panel
+            .battery
+            .map(battery_detail)
+            .map_or_else(|| Cow::Borrowed(l.detail.as_str()), Cow::Owned),
         Kind::BrightnessHeader => panel
             .bright
             .map(brightness_detail)
@@ -944,7 +1019,8 @@ fn live_detail<'a>(l: &'a Line, panel: &Panel) -> Cow<'a, str> {
 /// Reserve enough width for the longest detail a header can show.
 fn reserved_detail(l: &Line) -> &str {
     match l.kind {
-        Kind::VolumeHeader => "100% \u{b7} Muted",
+        Kind::VolumeHeader | Kind::MicrophoneHeader => "100% \u{b7} Muted",
+        Kind::BatteryHeader => "100% \u{b7} Not charging",
         Kind::BrightnessHeader => "100%",
         _ => &l.detail,
     }
@@ -962,7 +1038,7 @@ fn short_state(state: &str) -> &str {
 pub enum PopupMode {
     /// Network status, Wi-Fi networks and the connection editor.
     Network,
-    /// Volume slider.
+    /// Speaker and microphone input sliders.
     Volume,
     /// Brightness slider.
     Brightness,
@@ -982,6 +1058,18 @@ fn push_volume(lines: &mut Vec<Line>, panel: Panel) {
     }
 }
 
+fn push_microphone(lines: &mut Vec<Line>, panel: Panel) {
+    if let Some(v) = panel.mic {
+        lines.push(line_detail(
+            Kind::MicrophoneHeader,
+            microphone_icon(v),
+            "Microphone",
+            microphone_detail(v),
+        ));
+        lines.push(line(Kind::MicrophoneSlider, "", ""));
+    }
+}
+
 fn push_brightness(lines: &mut Vec<Line>, panel: Panel) {
     if let Some(p) = panel.bright {
         lines.push(line_detail(
@@ -997,10 +1085,10 @@ fn push_brightness(lines: &mut Vec<Line>, panel: Panel) {
 fn push_battery(lines: &mut Vec<Line>, panel: Panel) {
     if let Some(b) = panel.battery {
         lines.push(line_detail(
-            Kind::Header,
+            Kind::BatteryHeader,
             battery_icon(b),
             "Battery",
-            format!("{}% \u{b7} {}", b.percent, b.state),
+            battery_detail(b),
         ));
         lines.push(line(Kind::BatteryBar, "", ""));
     }
@@ -1122,6 +1210,7 @@ fn build_popup(
         PopupMode::Network => push_network(&mut lines, devices, aps, panel),
         PopupMode::Volume => {
             push_volume(&mut lines, panel);
+            push_microphone(&mut lines, panel);
             if lines.is_empty() {
                 lines.push(line(Kind::Dim, "", "Volume control unavailable (pactl)"));
             }
@@ -1153,6 +1242,7 @@ fn build_popup(
 fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) -> Vec<Line> {
     let mut lines = Vec::new();
     push_volume(&mut lines, panel);
+    push_microphone(&mut lines, panel);
     push_brightness(&mut lines, panel);
     push_battery(&mut lines, panel);
     push_network(&mut lines, devices, aps, panel);
@@ -1220,6 +1310,8 @@ fn is_section_start(kind: Kind) -> bool {
         Kind::Header
             | Kind::WifiHeader
             | Kind::VolumeHeader
+            | Kind::MicrophoneHeader
+            | Kind::BatteryHeader
             | Kind::BrightnessHeader
             | Kind::PowerHeader
     )
@@ -1229,15 +1321,18 @@ fn is_section_start(kind: Kind) -> bool {
 fn is_track(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::VolumeSlider | Kind::BrightnessSlider | Kind::BatteryBar
+        Kind::VolumeSlider | Kind::MicrophoneSlider | Kind::BrightnessSlider | Kind::BatteryBar
     )
 }
 
-/// Vertical center used to draw a track. Volume and brightness tracks are
-/// lifted together with their handles; the non-interactive battery bar stays
-/// at the center of its row.
+/// Vertical center used to draw a track. Interactive volume, microphone and
+/// brightness tracks are lifted with their handles; the non-interactive battery
+/// bar stays at the center of its row.
 fn track_center(kind: Kind, row_mid: i32) -> i32 {
-    if matches!(kind, Kind::VolumeSlider | Kind::BrightnessSlider) {
+    if matches!(
+        kind,
+        Kind::VolumeSlider | Kind::MicrophoneSlider | Kind::BrightnessSlider
+    ) {
         row_mid.saturating_sub(SLIDER_VERTICAL_OFFSET)
     } else {
         row_mid
@@ -1347,6 +1442,7 @@ fn track_bounds(m: &Metrics) -> (i32, i32) {
 fn current_percent(panel: &Panel, target: Target) -> Option<u32> {
     match target {
         Target::Volume => panel.vol.map(|v| v.percent),
+        Target::Microphone => panel.mic.map(|v| v.percent),
         Target::Brightness => panel.bright,
     }
 }
@@ -1361,6 +1457,18 @@ fn apply_target(panel: &mut Panel, target: Target, percent: u32) {
                     if set_volume(percent) {
                         v.percent = percent;
                     } else if let Some(actual) = read_volume() {
+                        *v = actual;
+                    }
+                }
+            }
+        }
+        Target::Microphone => {
+            if let Some(v) = panel.mic.as_mut() {
+                let percent = percent.min(100);
+                if v.percent != percent {
+                    if set_microphone(percent) {
+                        v.percent = percent;
+                    } else if let Some(actual) = read_microphone() {
                         *v = actual;
                     }
                 }
@@ -1531,6 +1639,8 @@ fn draw(
             | Kind::WifiHeader
             | Kind::PowerHeader
             | Kind::VolumeHeader
+            | Kind::MicrophoneHeader
+            | Kind::BatteryHeader
             | Kind::BrightnessHeader
             | Kind::Active => colors.sel_fg,
             Kind::Dim => dim,
@@ -1547,6 +1657,14 @@ fn draw(
         let track = match l.kind {
             Kind::VolumeSlider => {
                 let v = panel.vol.unwrap_or(Volume {
+                    percent: 0,
+                    muted: false,
+                });
+                let fill = if v.muted { dim } else { bright_fill };
+                Some((v.percent, fill, true))
+            }
+            Kind::MicrophoneSlider => {
+                let v = panel.mic.unwrap_or(Volume {
                     percent: 0,
                     muted: false,
                 });
@@ -1715,6 +1833,7 @@ fn popup_loop(
     font: &FontSet,
     map: &KeyMap,
     m: &Metrics,
+    mode: PopupMode,
     lines: &[Line],
     access_points: &[AccessPoint],
     devices: Option<&[Device]>,
@@ -1726,6 +1845,7 @@ fn popup_loop(
     let icon_edge = (PAD + ICON_COL) as i32;
     let mut dragging: Option<Target> = None;
     let mut pending_power: Option<Power> = None;
+    let mut last_battery_poll = Instant::now();
     loop {
         draw(
             conn,
@@ -1739,7 +1859,29 @@ fn popup_loop(
             root_depth,
         )?;
         conn.flush()?;
-        let event = conn.wait_for_event()?;
+        // The system popup has no controls that change the battery, so a
+        // blocking wait would freeze its percentage while the charger is
+        // plugged or unplugged. Poll sysfs between X events instead.
+        let event = if mode == PopupMode::System {
+            loop {
+                if let Some(event) = conn.poll_for_event()? {
+                    break Some(event);
+                }
+                if last_battery_poll.elapsed() >= BATTERY_POLL_INTERVAL {
+                    if let Some(battery) = read_battery() {
+                        panel.battery = Some(battery);
+                    }
+                    last_battery_poll = Instant::now();
+                    break None;
+                }
+                thread::sleep(BATTERY_POLL_TICK);
+            }
+        } else {
+            Some(conn.wait_for_event()?)
+        };
+        let Some(event) = event else {
+            continue;
+        };
         if watch
             .as_mut()
             .is_some_and(|watch| watch.changed(conn, &event))
@@ -1809,7 +1951,22 @@ fn popup_loop(
                                 }
                             }
                         }
-                        Some(k @ (Kind::VolumeSlider | Kind::BrightnessSlider)) => {
+                        Some(Kind::MicrophoneHeader) if x < icon_edge => {
+                            pending_power = None;
+                            // Click on the microphone symbol: mute input.
+                            if let Some(v) = panel.mic.as_mut() {
+                                if toggle_microphone_mute() {
+                                    v.muted = !v.muted;
+                                } else if let Some(actual) = read_microphone() {
+                                    *v = actual;
+                                }
+                            }
+                        }
+                        Some(
+                            k @ (Kind::VolumeSlider
+                            | Kind::MicrophoneSlider
+                            | Kind::BrightnessSlider),
+                        ) => {
                             pending_power = None;
                             if let Some(target) = slider_target(k) {
                                 dragging = Some(target);
@@ -1865,7 +2022,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     let want_volume = mode == PopupMode::Volume;
     let want_brightness = mode == PopupMode::Brightness;
     let want_battery = mode == PopupMode::System;
-    let (devices, wifi_enabled, mut aps, vol, bright, battery) = thread::scope(|scope| {
+    let (devices, wifi_enabled, mut aps, vol, mic, bright, battery) = thread::scope(|scope| {
         let devices_task = scope.spawn(move || {
             if !want_network {
                 return None;
@@ -1904,6 +2061,8 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             .unwrap_or_default()
         });
         let volume_task = scope.spawn(move || if want_volume { read_volume() } else { None });
+        let microphone_task =
+            scope.spawn(move || if want_volume { read_microphone() } else { None });
         let brightness_task =
             scope.spawn(move || if want_brightness { read_brightness() } else { None });
         let battery_task = scope.spawn(move || if want_battery { read_battery() } else { None });
@@ -1913,6 +2072,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             wifi_task.join().ok().flatten(),
             aps_task.join().unwrap_or_default(),
             volume_task.join().ok().flatten(),
+            microphone_task.join().ok().flatten(),
             brightness_task.join().ok().flatten(),
             battery_task.join().ok().flatten(),
         )
@@ -1922,6 +2082,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     }
     let mut panel = Panel {
         vol,
+        mic,
         bright,
         battery,
         wifi_enabled,
@@ -2020,6 +2181,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             &font,
             &map,
             &m,
+            mode,
             &lines,
             &aps,
             devices.as_deref(),
@@ -2231,6 +2393,8 @@ mod tests {
             ICON_VOL_LOW,
             ICON_VOL_MID,
             ICON_VOL_HIGH,
+            ICON_MIC,
+            ICON_MIC_OFF,
             BATTERY_FULL,
             BATTERY_CHARGING_FULL,
             ICON_BRIGHT,
@@ -2379,11 +2543,48 @@ mod tests {
                 percent: 65,
                 muted: true,
             }),
+            mic: Some(Volume {
+                percent: 20,
+                muted: true,
+            }),
             bright: Some(45),
+            battery: Some(Battery {
+                percent: 78,
+                charging: false,
+                state: "Discharging",
+            }),
             ..Panel::default()
         };
         assert_eq!(live_detail(&volume_line, &panel), "65% \u{b7} Muted");
         assert_eq!(live_icon(&volume_line, &panel), ICON_VOL_OFF);
+
+        let microphone_line = line_detail(
+            Kind::MicrophoneHeader,
+            microphone_icon(Volume {
+                percent: 90,
+                muted: false,
+            }),
+            "Microphone",
+            microphone_detail(Volume {
+                percent: 90,
+                muted: false,
+            }),
+        );
+        assert_eq!(live_detail(&microphone_line, &panel), "20% \u{b7} Muted");
+        assert_eq!(live_icon(&microphone_line, &panel), ICON_MIC_OFF);
+
+        let battery_line = line_detail(
+            Kind::BatteryHeader,
+            BATTERY_FULL,
+            "Battery",
+            battery_detail(Battery {
+                percent: 100,
+                charging: true,
+                state: "Full",
+            }),
+        );
+        assert_eq!(live_detail(&battery_line, &panel), "78% \u{b7} Discharging");
+        assert_eq!(live_icon(&battery_line, &panel), BATTERY_LEVELS[7]);
 
         let brightness_line = line_detail(
             Kind::BrightnessHeader,
@@ -2393,7 +2594,19 @@ mod tests {
         );
         assert_eq!(live_detail(&brightness_line, &panel), "45%");
         assert_eq!(reserved_detail(&volume_line), "100% \u{b7} Muted");
+        assert_eq!(reserved_detail(&microphone_line), "100% \u{b7} Muted");
+        assert_eq!(reserved_detail(&battery_line), "100% \u{b7} Not charging");
         assert_eq!(reserved_detail(&brightness_line), "100%");
+    }
+
+    #[test]
+    fn microphone_icon_and_detail_follow_input_level() {
+        let mic = |percent, muted| Volume { percent, muted };
+        assert_eq!(microphone_icon(mic(80, false)), ICON_MIC);
+        assert_eq!(microphone_icon(mic(80, true)), ICON_MIC_OFF);
+        assert_eq!(microphone_icon(mic(0, false)), ICON_MIC_OFF);
+        assert_eq!(microphone_detail(mic(35, false)), "35%");
+        assert_eq!(microphone_detail(mic(35, true)), "35% \u{b7} Muted");
     }
 
     #[test]
@@ -2446,6 +2659,7 @@ mod tests {
     fn volume_and_brightness_tracks_and_handles_share_one_pixel_lift() {
         let row_mid = 40;
         assert_eq!(track_center(Kind::VolumeSlider, row_mid), 39);
+        assert_eq!(track_center(Kind::MicrophoneSlider, row_mid), 39);
         assert_eq!(track_center(Kind::BrightnessSlider, row_mid), 39);
         assert_eq!(track_center(Kind::BatteryBar, row_mid), row_mid);
         assert_eq!(track_center(Kind::Header, row_mid), row_mid);
@@ -2520,6 +2734,14 @@ mod tests {
     fn sliders_map_rows_to_targets() {
         assert_eq!(slider_target(Kind::VolumeHeader), Some(Target::Volume));
         assert_eq!(slider_target(Kind::VolumeSlider), Some(Target::Volume));
+        assert_eq!(
+            slider_target(Kind::MicrophoneHeader),
+            Some(Target::Microphone)
+        );
+        assert_eq!(
+            slider_target(Kind::MicrophoneSlider),
+            Some(Target::Microphone)
+        );
         assert_eq!(
             slider_target(Kind::BrightnessSlider),
             Some(Target::Brightness)
@@ -2875,6 +3097,10 @@ mod tests {
                 percent: 40,
                 muted: false,
             }),
+            mic: Some(Volume {
+                percent: 55,
+                muted: false,
+            }),
             bright: Some(60),
             battery: Some(Battery {
                 percent: 80,
@@ -2890,14 +3116,24 @@ mod tests {
         assert!(!net.iter().any(|k| matches!(
             k,
             Kind::VolumeSlider
+                | Kind::MicrophoneSlider
                 | Kind::BrightnessSlider
                 | Kind::BatteryBar
                 | Kind::PowerButtons
         )));
 
         let vol = build_popup(PopupMode::Volume, Some(&devices), &[], panel);
-        assert_eq!(kinds(&vol), vec![Kind::VolumeHeader, Kind::VolumeSlider]);
+        assert_eq!(
+            kinds(&vol),
+            vec![
+                Kind::VolumeHeader,
+                Kind::VolumeSlider,
+                Kind::MicrophoneHeader,
+                Kind::MicrophoneSlider
+            ]
+        );
         assert_eq!(vol[0].detail, "40%");
+        assert_eq!(vol[2].detail, "55%");
 
         let bright = build_popup(PopupMode::Brightness, Some(&devices), &[], panel);
         assert_eq!(
@@ -2910,7 +3146,7 @@ mod tests {
         assert_eq!(
             sys,
             vec![
-                Kind::Header,
+                Kind::BatteryHeader,
                 Kind::BatteryBar,
                 Kind::PowerHeader,
                 Kind::PowerButtons
