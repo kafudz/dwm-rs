@@ -2320,3 +2320,5 @@ mod tests {
         assert_eq!(status_icon_kind(c(ICON_VOL_HIGH)), Some(StatusIcon::Volume));
         assert_eq!(status_icon_kind(c(ICON_BRIGHT)), Some(StatusIcon::Brightness));
         assert_eq!(status_icon_kind(c(BATTERY_FULL)), Some(StatusIcon::BatteryFull));
+    }
+}
