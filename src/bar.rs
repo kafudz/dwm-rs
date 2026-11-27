@@ -44,6 +44,8 @@ const STATUS_ICON_BOX: u32 = 14;
 const STATUS_ICON_GAP: u32 = 25;
 /// Small leading inset before the status/system icon cluster.
 const STATUS_ICON_LEFT_PAD: u32 = 2;
+/// Right inset after the power button, the last icon in the cluster.
+const STATUS_ICON_RIGHT_PAD: u32 = 5;
 
 /// Tint of the power/session button, the last icon in the status cluster.
 const POWER_FG: u32 = 0x00d0_5050;
@@ -291,9 +293,8 @@ impl Bar {
         STATUS_ICON_GAP
     }
 
-    /// Small leading inset before the compact status icon cluster. There is
-    /// deliberately no trailing inset: the final icon is flush with the
-    /// cluster's right edge so the bar has no artificial right-side padding.
+    /// Small leading inset before the compact status icon cluster. The
+    /// trailing inset is [`STATUS_ICON_RIGHT_PAD`].
     fn status_icon_left_pad(&self) -> u32 {
         STATUS_ICON_LEFT_PAD.min(self.status_icon_box())
     }
@@ -308,9 +309,11 @@ impl Bar {
         if content == 0 {
             0
         } else {
-            // Only the leading edge is padded. draw_status_icons() uses the
-            // same inset, leaving the last glyph flush with the right edge.
-            content.saturating_add(self.status_icon_left_pad())
+            // draw_status_icons() starts at the same leading inset; the fixed
+            // right inset leaves 5 px after the power button.
+            content
+                .saturating_add(self.status_icon_left_pad())
+                .saturating_add(STATUS_ICON_RIGHT_PAD)
         }
     }
 
@@ -412,8 +415,8 @@ impl Bar {
         if text.is_empty() || !cfg!(feature = "text") {
             return None;
         }
-        // The clock glyph is rendered in its own fixed 16 px cell; the time
-        // and its existing separator use the 16 px workspace font size.
+        // The clock glyph is rendered in its own fixed 14 px cell; the time
+        // and its existing separator still use the 16 px workspace font size.
         let content_width = text.strip_prefix(CLOCK_ICON).map_or_else(
             || self.workspace_text_width(text),
             |tail| CLOCK_ICON_SIZE.saturating_add(self.workspace_text_width(tail)),
@@ -685,7 +688,7 @@ impl Bar {
             if fits {
                 let left_pad = wlrpad / 2;
                 if let Some(tail) = clock_text.strip_prefix(CLOCK_ICON) {
-                    // Keep the clock glyph visually 16x16 even when the
+                    // Keep the clock glyph visually 14x14 even when the
                     // workspace font is configured smaller. Centre its cell
                     // in the full bar height; draw_icon_fitted() centres the
                     // glyph ink inside that cell. The separator and time
@@ -877,12 +880,11 @@ mod tests {
 
     #[test]
     fn all_bar_icons_are_lifted_two_pixels_and_clamped() {
-        // For a 32 px bar, 14 px status glyphs start 2 px above the
-        // mathematical centre (7). The 16 px clock glyph starts at 6.
-        // Short bars clamp the offset to zero.
+        // For a 32 px bar, both 14 px status and clock glyphs start 2 px
+        // above the mathematical centre (7). Short bars clamp to zero.
         assert_eq!(centered_icon_y(32, STATUS_ICON_BOX), 9);
         assert_eq!(bar_icon_y(32, STATUS_ICON_BOX), 7);
-        assert_eq!(clock_icon_y(32), 6);
+        assert_eq!(clock_icon_y(32), 7);
         assert_eq!(bar_icon_y(33, STATUS_ICON_BOX), 7);
         assert_eq!(bar_icon_y(31, STATUS_ICON_BOX), 6);
         assert_eq!(bar_icon_y(8, 8), 0);
@@ -895,6 +897,7 @@ mod tests {
         assert_eq!(STATUS_ICON_BOX, 14);
         assert_eq!(STATUS_ICON_GAP, 25);
         assert_eq!(STATUS_ICON_LEFT_PAD, 2);
+        assert_eq!(STATUS_ICON_RIGHT_PAD, 5);
     }
 
     #[test]
@@ -910,13 +913,16 @@ mod tests {
 
     #[test]
     fn power_button_is_the_last_cell() {
-        // Four icons in 16 px cells with 16 px gaps and a 2 px leading inset.
-        // The final cell ends exactly at the cluster's right edge.
+        // Four icons in 16 px cells with 16 px gaps, a 2 px leading inset and
+        // a 5 px trailing inset after the power button.
         let content = status_icons_width_for("A B C D", 16, 16);
-        let span = (100, content + 2);
+        let span = (100, content + 2 + STATUS_ICON_RIGHT_PAD);
         let (x, w) = power_span_for(span, "A B C D", 16, 16, 2).expect("power span");
         assert_eq!((x, w), (100 + 2 + 3 * 32, 16));
-        assert_eq!(x + w as i32, span.0 + span.1 as i32);
+        assert_eq!(
+            x + w as i32,
+            span.0 + (span.1 - STATUS_ICON_RIGHT_PAD) as i32
+        );
         assert!(power_span_for((100, 0), "   ", 16, 16, 2).is_none());
     }
 
