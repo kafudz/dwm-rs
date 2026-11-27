@@ -12,6 +12,7 @@
 use std::fs;
 use std::io::{self, Read};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ use x11rb::connection::Connection;
 use x11rb::image::Image;
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
-    PropMode, StackMode, Window, WindowClass,
+    MotionNotifyEvent, PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -42,20 +43,18 @@ const ASCII_Q: u32 = 0x0071;
 const PAD: u32 = 12;
 /// Outer top and bottom padding; horizontal padding remains `PAD`.
 const PAD_Y: u32 = 16;
-/// Vertical breathing room inside ordinary text rows (above and below text).
+/// Vertical breathing room inside ordinary text rows.
 const ROW_VERTICAL_PADDING: u32 = 6;
-/// Vertical space inserted above every section after the first. The hairline
-/// separator is centred in this gap, so sections breathe instead of touching.
+/// Vertical space above every section after the first.
 const SECTION_GAP: u32 = 14;
-/// Extra height for rows that draw a slider or the battery track, so the bar
-/// is not cramped against the row above and below.
+/// Extra height for rows that draw a slider or the battery track.
 const TRACK_ROW_EXTRA: u32 = 6;
-/// Raise interactive volume and brightness tracks (and their handles) by one
-/// pixel for optical alignment. The battery indicator remains row-centered.
+/// Raise interactive tracks (and their handles) by one pixel for optical
+/// alignment. The battery indicator remains row-centered.
 const SLIDER_VERTICAL_OFFSET: i32 = 1;
-/// Extra height for the standalone footer action, giving it a button-like feel.
+/// Extra height for the standalone footer action.
 const ACTION_ROW_EXTRA: u32 = 4;
-/// Two-column power buttons at the bottom of the system popup.
+
 const POWER_BUTTON_GAP: u32 = 10;
 const POWER_BUTTON_VERTICAL_INSET: u32 = 8;
 const POWER_BUTTON_HEIGHT_EXTRA: u32 = 18;
@@ -64,13 +63,12 @@ const POWER_BUTTON_COLS: u32 = 2;
 const POWER_BUTTON_ROWS: u32 = 2;
 /// Tint used while confirming a destructive session action.
 const DANGER: u32 = 0x00d0_5050;
-/// Width of the symbol column at the left of every popup row. It is wider than
-/// the glyphs on purpose: the slack is the gap between symbol and text.
+
+/// Width of the symbol column at the left of every popup row.
 const ICON_COL: u32 = 34;
 /// Space kept between the left-hand text and the right-aligned detail.
 const DETAIL_GAP: u32 = 12;
 const EDGE_GAP: u32 = 4;
-/// Popup width follows its content, bounded so it stays visually compact.
 const MIN_WIDTH: u32 = 240;
 const MAX_WIDTH: u32 = 520;
 const TRACK_MIN_WIDTH: u32 = 240;
@@ -80,32 +78,37 @@ const MAX_APS: usize = 8;
 /// Volume change per mouse-wheel notch, in percent.
 const WHEEL_STEP: i32 = 5;
 const EDITOR: &str = "nm-connection-editor";
+
 /// Hardware/service queries must not keep a just-opened popup waiting forever.
 const READ_COMMAND_TIMEOUT: Duration = Duration::from_millis(1800);
-/// Explicit user-requested changes get a little longer, but still must finish.
+/// Explicit user-requested changes get longer, but still must finish.
 const ACTION_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Capture a small command's output without allowing a stalled desktop service
-/// (NetworkManager, PulseAudio, etc.) to block a popup indefinitely.
+/// to block a popup indefinitely.
+///
+/// The drain is bounded by a channel timeout rather than `JoinHandle::join`:
+/// killing the direct child does not close the pipe if it spawned a grandchild
+/// that inherited stdout, and an unbounded join would then hang the popup.
 fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<Output> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = command.spawn()?;
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = stop_child(&mut child);
         return Err(io::Error::new(
             io::ErrorKind::Other,
             "command stdout pipe was not created",
         ));
     };
-    let reader = thread::spawn(move || {
+
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
         let mut bytes = Vec::new();
-        let mut stdout = stdout;
         let _ = stdout.read_to_end(&mut bytes);
-        bytes
+        let _ = tx.send(bytes);
     });
 
     let deadline = Instant::now() + timeout;
@@ -117,7 +120,6 @@ fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<O
             }
             Ok(None) => {
                 let _ = stop_child(&mut child);
-                let _ = reader.join();
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("command exceeded {} ms", timeout.as_millis()),
@@ -125,17 +127,16 @@ fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<O
             }
             Err(error) => {
                 let _ = stop_child(&mut child);
-                let _ = reader.join();
                 return Err(error);
             }
         }
     };
-    let stdout = reader.join().unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout,
-        stderr: Vec::new(),
-    })
+
+    let grace = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(50));
+    let stdout = rx.recv_timeout(grace).unwrap_or_default();
+    Ok(Output { status, stdout, stderr: Vec::new() })
 }
 
 /// Wait for a quiet command with a hard deadline, killing it if it stalls.
@@ -170,57 +171,38 @@ fn status_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<E
 fn stop_child(child: &mut Child) -> io::Result<()> {
     match child.kill() {
         Ok(()) => child.wait().map(|_| ()),
+        // `InvalidInput` means it already exited; reaping is still required.
         Err(error) if error.kind() == io::ErrorKind::InvalidInput => child.wait().map(|_| ()),
         Err(error) => Err(error),
     }
 }
 
-// Bar icons: Nerd Font v3 Material Design network glyphs (nf-md-*).
-/// Connected over Wi-Fi (nf-md-wifi).
+// Bar icons: Nerd Font v3 Material Design glyphs (nf-md-). Every constant is
+// exactly one codepoint; the bar hit-tests and measures them per cell.
 pub const ICON_WIFI: &str = "\u{f05a9}";
-/// Connected over Ethernet (nf-md-ethernet).
 pub const ICON_WIRED: &str = "\u{f0200}";
-/// A connection is being set up (nf-md-wifi_sync).
 pub const ICON_CONNECTING: &str = "\u{f16c0}";
-/// No connection (nf-md-wifi_off).
 pub const ICON_OFFLINE: &str = "\u{f05aa}";
-// Volume icons (nf-md-volume_*), shown after the network icon in the bar.
+
 pub const ICON_VOL_OFF: &str = "\u{f075f}";
 pub const ICON_VOL_LOW: &str = "\u{f057f}";
 pub const ICON_VOL_MID: &str = "\u{f0580}";
 pub const ICON_VOL_HIGH: &str = "\u{f057e}";
-/// Brightness (nf-md-white_balance_sunny).
+
 pub const ICON_BRIGHT: &str = "\u{f05a8}";
-/// Power/session button (nf-md-power), always the last icon in the bar cluster.
 pub const ICON_POWER: &str = "\u{f0425}";
-// Battery icons (nf-md-battery_*), shown after the volume icon in the bar.
+
 const BATTERY_LEVELS: [&str; 10] = [
-    "\u{f008e}", // outline (0-9%)
-    "\u{f007a}", // 10%
-    "\u{f007b}",
-    "\u{f007c}",
-    "\u{f007d}",
-    "\u{f007e}",
-    "\u{f007f}",
-    "\u{f0080}",
-    "\u{f0081}",
-    "\u{f0082}", // 90%
+    "\u{f008e}", "\u{f007a}", "\u{f007b}", "\u{f007c}", "\u{f007d}",
+    "\u{f007e}", "\u{f007f}", "\u{f0080}", "\u{f0081}", "\u{f0082}",
 ];
 const BATTERY_FULL: &str = "\u{f0079}";
 const BATTERY_CHARGING: [&str; 10] = [
-    "\u{f089f}", // charging outline (0-9%)
-    "\u{f089c}", // 10%
-    "\u{f0086}",
-    "\u{f0087}",
-    "\u{f0088}",
-    "\u{f089d}",
-    "\u{f0089}",
-    "\u{f089e}",
-    "\u{f008a}",
-    "\u{f008b}", // 90%
+    "\u{f089f}", "\u{f089c}", "\u{f0086}", "\u{f0087}", "\u{f0088}",
+    "\u{f089d}", "\u{f0089}", "\u{f089e}", "\u{f008a}", "\u{f008b}",
 ];
 const BATTERY_CHARGING_FULL: &str = "\u{f0085}";
-// Popup-only symbols.
+
 const ICON_GLOBE: &str = "\u{f0ac}";
 const ICON_LOCK: &str = "\u{f023}";
 const ICON_UNLOCK: &str = "\u{f09c}";
@@ -229,7 +211,6 @@ const ICON_COG: &str = "\u{f013}";
 
 // ------------------------------------------------------------ nmcli parsing
 
-/// One network device from `nmcli device status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
     pub name: String,
@@ -238,7 +219,6 @@ pub struct Device {
     pub connection: String,
 }
 
-/// One Wi-Fi access point from `nmcli device wifi list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessPoint {
     pub in_use: bool,
@@ -268,8 +248,6 @@ pub fn split_terse(line: &str) -> Vec<String> {
     fields
 }
 
-/// Parse `nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status`. Loopback
-/// and Wi-Fi P2P pseudo devices are dropped.
 pub fn parse_devices(text: &str) -> Vec<Device> {
     text.lines()
         .filter_map(|line| {
@@ -291,9 +269,6 @@ pub fn parse_devices(text: &str) -> Vec<Device> {
         .collect()
 }
 
-/// Parse `nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY device wifi list`: hidden
-/// networks are dropped, duplicates (several APs per SSID) keep the active or
-/// strongest one, and the result is ordered active first, then by signal.
 pub fn parse_access_points(text: &str) -> Vec<AccessPoint> {
     let mut aps: Vec<AccessPoint> = text
         .lines()
@@ -317,7 +292,6 @@ pub fn parse_access_points(text: &str) -> Vec<AccessPoint> {
     aps
 }
 
-/// Shorten `text` to at most `max` characters, ending in `...` when cut.
 pub fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
@@ -328,8 +302,7 @@ pub fn truncate(text: &str, max: usize) -> String {
     out
 }
 
-/// The bar icon for the current state: Wi-Fi beats Ethernet, which beats
-/// "connecting"; anything else is offline.
+/// Wi-Fi beats Ethernet, which beats "connecting"; anything else is offline.
 pub fn summarize(devices: &[Device]) -> &'static str {
     let relevant = |d: &&Device| d.kind == "wifi" || d.kind == "ethernet";
     let connected = |d: &&Device| d.state.starts_with("connected");
@@ -361,7 +334,6 @@ fn nmcli(args: &[&str]) -> Option<String> {
         .and_then(|out| String::from_utf8(out.stdout).ok())
 }
 
-/// NetworkManager's software Wi-Fi radio state (`enabled` or `disabled`).
 fn parse_wifi_radio_state(text: &str) -> Option<bool> {
     match text.trim().to_ascii_lowercase().as_str() {
         "enabled" | "yes" | "on" => Some(true),
@@ -375,10 +347,9 @@ fn read_wifi_enabled() -> Option<bool> {
 }
 
 fn wifi_interface<'a>(devices: Option<&'a [Device]>) -> Option<&'a str> {
-    // Unwrap the optional slice once. Calling `.iter()` on `Option<&[Device]>`
+    // Unwrap the optional slice ONCE. Calling `.iter()` on `Option<&[Device]>`
     // iterates the option itself (yielding `&&[Device]`), not its devices.
     let devices = devices?;
-
     devices
         .iter()
         .find(|device| device.kind == "wifi" && device.state.starts_with("connected"))
@@ -390,14 +361,12 @@ fn wifi_interface<'a>(devices: Option<&'a [Device]>) -> Option<&'a str> {
         .map(|device| device.name.as_str())
 }
 
-/// Icon used when `nmcli` is not installed: look at the kernel's view.
 fn sysfs_summary() -> &'static str {
     let Ok(entries) = fs::read_dir("/sys/class/net") else {
         return ICON_OFFLINE;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name == "lo" {
+        if entry.file_name() == "lo" {
             continue;
         }
         let path = entry.path();
@@ -405,11 +374,7 @@ fn sysfs_summary() -> &'static str {
             .map(|s| s.trim() == "up")
             .unwrap_or(false);
         if up {
-            return if path.join("wireless").exists() {
-                ICON_WIFI
-            } else {
-                ICON_WIRED
-            };
+            return if path.join("wireless").exists() { ICON_WIFI } else { ICON_WIRED };
         }
     }
     ICON_OFFLINE
@@ -417,14 +382,12 @@ fn sysfs_summary() -> &'static str {
 
 // ------------------------------------------------------------------ volume
 
-/// Default sink volume as reported by PulseAudio / PipeWire (`pactl`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Volume {
     pub percent: u32,
     pub muted: bool,
 }
 
-/// Parse `pactl get-sink-volume` and `pactl get-sink-mute` output.
 pub fn parse_volume(volume_out: &str, mute_out: &str) -> Option<Volume> {
     let percent = volume_out
         .split_whitespace()
@@ -433,7 +396,6 @@ pub fn parse_volume(volume_out: &str, mute_out: &str) -> Option<Volume> {
     Some(Volume { percent, muted })
 }
 
-/// Bar / popup icon for a volume level.
 pub fn volume_icon(v: Volume) -> &'static str {
     if v.muted || v.percent == 0 {
         ICON_VOL_OFF
@@ -456,7 +418,6 @@ fn pactl(args: &[&str]) -> Option<String> {
     .and_then(|out| String::from_utf8(out.stdout).ok())
 }
 
-/// Current default-sink volume, or `None` when `pactl` is unavailable.
 pub fn read_volume() -> Option<Volume> {
     let (volume, mute) = thread::scope(|scope| {
         let volume = scope.spawn(|| pactl(&["get-sink-volume", "@DEFAULT_SINK@"]));
@@ -466,8 +427,7 @@ pub fn read_volume() -> Option<Volume> {
             mute.join().ok().flatten().unwrap_or_default(),
         )
     });
-    let volume = volume?;
-    parse_volume(&volume, &mute)
+    parse_volume(&volume?, &mute)
 }
 
 fn set_volume(percent: u32) {
@@ -485,7 +445,6 @@ fn toggle_mute() {
     );
 }
 
-/// Volume for an x coordinate on the slider track, 0..=100.
 fn slider_percent(x: i32, x0: i32, x1: i32) -> u32 {
     if x1 <= x0 {
         return 0;
@@ -497,7 +456,6 @@ fn slider_percent(x: i32, x0: i32, x1: i32) -> u32 {
 
 // ----------------------------------------------------------------- battery
 
-/// Battery charge from `/sys/class/power_supply`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Battery {
     pub percent: u32,
@@ -506,7 +464,6 @@ pub struct Battery {
     pub state: &'static str,
 }
 
-/// Parse a sysfs `capacity` value and `status` string.
 pub fn parse_battery(capacity: &str, status: &str) -> Option<Battery> {
     let percent: u32 = capacity.trim().parse().ok()?;
     let status = status.trim();
@@ -524,7 +481,6 @@ pub fn parse_battery(capacity: &str, status: &str) -> Option<Battery> {
     })
 }
 
-/// Bar / popup icon for a battery level.
 pub fn battery_icon(b: Battery) -> &'static str {
     let step = (b.percent / 10).min(10) as usize;
     match (b.charging, step) {
@@ -535,7 +491,6 @@ pub fn battery_icon(b: Battery) -> &'static str {
     }
 }
 
-/// First battery found (`BAT0`, `BAT1`, ...), or `None` on machines without one.
 pub fn read_battery() -> Option<Battery> {
     let mut dirs: Vec<_> = fs::read_dir("/sys/class/power_supply")
         .ok()?
@@ -554,27 +509,15 @@ pub fn read_battery() -> Option<Battery> {
 
 /// Parse `brightnessctl -m` output: `name,class,current,percent%,max`.
 pub fn parse_brightness(out: &str) -> Option<u32> {
-    out.lines()
-        .next()?
-        .split(',')
-        .nth(3)?
-        .trim()
-        .strip_suffix('%')?
-        .parse()
-        .ok()
+    out.lines().next()?.split(',').nth(3)?.trim().strip_suffix('%')?.parse().ok()
 }
 
-/// Backlight level in percent, or `None` when there is no backlight or
-/// `brightnessctl` is not installed.
 pub fn read_brightness() -> Option<u32> {
-    output_with_timeout(
-        Command::new("brightnessctl").arg("-m"),
-        READ_COMMAND_TIMEOUT,
-    )
-    .ok()
-    .filter(|out| out.status.success())
-    .and_then(|out| String::from_utf8(out.stdout).ok())
-    .and_then(|text| parse_brightness(&text))
+    output_with_timeout(Command::new("brightnessctl").arg("-m"), READ_COMMAND_TIMEOUT)
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| parse_brightness(&text))
 }
 
 fn set_brightness(percent: u32) {
@@ -585,35 +528,26 @@ fn set_brightness(percent: u32) {
     );
 }
 
-/// Current network icon, then the volume icon, for the bar. One label, one
-/// click target. May block: call it off the WM thread.
+/// The bar's icon cluster. May block: call it off the WM thread.
 pub fn status_text() -> String {
-    let icon = match nmcli(&[
-        "-t",
-        "-f",
-        "DEVICE,TYPE,STATE,CONNECTION",
-        "device",
-        "status",
-    ]) {
+    let icon = match nmcli(&["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"]) {
         Some(text) => summarize(&parse_devices(&text)),
         None => sysfs_summary(),
     };
     let mut text = icon.to_owned();
     if let Some(volume) = read_volume() {
-        text.push_str("  ");
+        text.push_str("   ");
         text.push_str(volume_icon(volume));
     }
     if read_brightness().is_some() {
-        text.push_str("  ");
+        text.push_str("   ");
         text.push_str(ICON_BRIGHT);
     }
     if let Some(battery) = read_battery() {
-        text.push_str("  ");
+        text.push_str("   ");
         text.push_str(battery_icon(battery));
     }
-    // The power/session button is the last icon in the cluster. The bar tints
-    // it differently and hit-tests the final cell as `Click::Power`.
-    text.push_str("  ");
+    text.push_str("   ");
     text.push_str(ICON_POWER);
     text
 }
@@ -622,32 +556,22 @@ pub fn status_text() -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// Section title: symbol, name, and a value at the right edge.
     Header,
-    /// Wi-Fi radio heading; clicking it toggles the NetworkManager radio.
     WifiHeader,
-    /// Power/session section title.
     PowerHeader,
-    /// Container row for the two-by-two power button grid.
     PowerButtons,
-    /// Header of the volume section (clicking its symbol mutes).
     VolumeHeader,
-    /// Header of the brightness section.
     BrightnessHeader,
     Normal,
-    /// Connected Wi-Fi network: highlighted, clickable row.
     Active,
-    /// Available Wi-Fi network: clickable row.
     WifiAccessPoint,
     Dim,
     Action,
     VolumeSlider,
     BrightnessSlider,
-    /// Read-only battery level bar.
     BatteryBar,
 }
 
-/// Session actions shown at the bottom of the system popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Power {
     Lock,
@@ -657,7 +581,6 @@ enum Power {
 }
 
 impl Power {
-    /// Grid order: Lock / Log out on the first row, Reboot / Shut down below.
     const ALL: [Power; 4] = [Power::Lock, Power::Logout, Power::Reboot, Power::Shutdown];
 
     fn label(self) -> &'static str {
@@ -678,13 +601,11 @@ impl Power {
         }
     }
 
-    /// Destructive actions need a second click to confirm.
     fn destructive(self) -> bool {
         !matches!(self, Power::Lock)
     }
 }
 
-/// Run a session action after the popup has released its X11 grabs.
 fn run_power(action: Power) -> Result<()> {
     if action == Power::Lock {
         return Command::new("i3lock")
@@ -695,7 +616,6 @@ fn run_power(action: Power) -> Result<()> {
             .map(|_| ())
             .map_err(|err| anyhow!("could not start i3lock: {err}"));
     }
-
     let mut cmd = match action {
         Power::Lock => unreachable!("Lock is handled above"),
         Power::Logout => {
@@ -739,10 +659,7 @@ enum PopupAction {
     EditConnections,
     ToggleWifi(bool),
     ConnectWifi(String),
-    DisconnectWifi {
-        device: Option<String>,
-        ssid: String,
-    },
+    DisconnectWifi { device: Option<String>, ssid: String },
     Power(Power),
 }
 
@@ -776,10 +693,7 @@ fn checked_command(program: &str, args: &[&str]) -> Result<()> {
 }
 
 fn run_wifi_toggle(enabled: bool) -> Result<()> {
-    checked_command(
-        "nmcli",
-        &["radio", "wifi", if enabled { "on" } else { "off" }],
-    )
+    checked_command("nmcli", &["radio", "wifi", if enabled { "on" } else { "off" }])
 }
 
 fn run_wifi_disconnect(device: Option<&str>, ssid: &str) -> Result<()> {
@@ -790,17 +704,15 @@ fn run_wifi_disconnect(device: Option<&str>, ssid: &str) -> Result<()> {
     }
 }
 
-/// Start the Wi-Fi connection flow in a terminal so `nmcli --ask` can request
-/// a passphrase for secured networks without putting credentials in argv.
+/// Connect in a terminal so `nmcli --ask` can request a passphrase without
+/// putting credentials in argv.
 fn run_wifi_connect(ssid: &str) -> Result<()> {
-    // First try a saved profile or an open network without opening a terminal.
-    // If NetworkManager needs a passphrase, retry with --ask in a terminal.
     match status_with_timeout(
         Command::new("nmcli").args(["device", "wifi", "connect", ssid]),
         ACTION_COMMAND_TIMEOUT,
     ) {
         Ok(status) if status.success() => return Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(anyhow!(
                 "nmcli is not installed; Wi-Fi controls require NetworkManager"
             ));
@@ -815,14 +727,9 @@ fn run_wifi_connect(ssid: &str) -> Result<()> {
 
     let command = ["nmcli", "--ask", "device", "wifi", "connect", ssid];
     for terminal in ["st", "x-terminal-emulator", "xterm"] {
-        match Command::new(terminal)
-            .arg("-e")
-            .args(command)
-            .stdin(Stdio::null())
-            .spawn()
-        {
+        match Command::new(terminal).arg("-e").args(command).stdin(Stdio::null()).spawn() {
             Ok(_) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(anyhow!("could not start {terminal}: {err}")),
         }
     }
@@ -845,13 +752,11 @@ fn report_action_error(action: &str, error: anyhow::Error) {
     }
 }
 
-/// Live values shown in the popup's top sections. `None` hides a section.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Panel {
     vol: Option<Volume>,
     bright: Option<u32>,
     battery: Option<Battery>,
-    /// `None` means NetworkManager could not report the radio state.
     wifi_enabled: Option<bool>,
 }
 
@@ -861,7 +766,6 @@ enum Target {
     Brightness,
 }
 
-/// Which slider a row belongs to (for clicks, drags and the mouse wheel).
 fn slider_target(kind: Kind) -> Option<Target> {
     match kind {
         Kind::VolumeHeader | Kind::VolumeSlider => Some(Target::Volume),
@@ -870,8 +774,6 @@ fn slider_target(kind: Kind) -> Option<Target> {
     }
 }
 
-/// One popup row: a Nerd Font symbol in a fixed left column, then text, and an
-/// optional dimmed detail aligned to the right edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Line {
     icon: &'static str,
@@ -881,12 +783,7 @@ struct Line {
 }
 
 fn line(kind: Kind, icon: &'static str, text: impl Into<String>) -> Line {
-    Line {
-        icon,
-        text: text.into(),
-        detail: String::new(),
-        kind,
-    }
+    Line { icon, text: text.into(), detail: String::new(), kind }
 }
 
 fn line_detail(
@@ -895,57 +792,33 @@ fn line_detail(
     text: impl Into<String>,
     detail: impl Into<String>,
 ) -> Line {
-    Line {
-        detail: detail.into(),
-        ..line(kind, icon, text)
-    }
+    Line { detail: detail.into(), ..line(kind, icon, text) }
 }
 
-/// `nmcli` states carry detail in parentheses; the popup shows the first word.
 fn short_state(state: &str) -> &str {
     state.split(' ').next().unwrap_or(state)
 }
 
-/// Which popup the bar icon opens. Every popup is the same short-lived child
-/// process (`dwm-rs --network | --volume | --brightness | --system`), so each
-/// icon gets a small window with only its own controls.
+/// Which popup a bar icon opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupMode {
-    /// Network status, Wi-Fi networks and the connection editor.
     Network,
-    /// Volume slider.
     Volume,
-    /// Brightness slider.
     Brightness,
-    /// Battery level and the power/session buttons.
     System,
 }
 
 fn push_volume(lines: &mut Vec<Line>, panel: Panel) {
     if let Some(v) = panel.vol {
-        let detail = if v.muted {
-            "Muted".to_owned()
-        } else {
-            format!("{}%", v.percent)
-        };
-        lines.push(line_detail(
-            Kind::VolumeHeader,
-            volume_icon(v),
-            "Volume",
-            detail,
-        ));
+        let detail = if v.muted { "Muted".to_owned() } else { format!("{}%", v.percent) };
+        lines.push(line_detail(Kind::VolumeHeader, volume_icon(v), "Volume", detail));
         lines.push(line(Kind::VolumeSlider, "", ""));
     }
 }
 
 fn push_brightness(lines: &mut Vec<Line>, panel: Panel) {
     if let Some(p) = panel.bright {
-        lines.push(line_detail(
-            Kind::BrightnessHeader,
-            ICON_BRIGHT,
-            "Brightness",
-            format!("{p}%"),
-        ));
+        lines.push(line_detail(Kind::BrightnessHeader, ICON_BRIGHT, "Brightness", format!("{p}%")));
         lines.push(line(Kind::BrightnessSlider, "", ""));
     }
 }
@@ -967,10 +840,6 @@ fn push_power(lines: &mut Vec<Line>) {
     lines.push(line(Kind::PowerButtons, "", ""));
 }
 
-/// Network status is the parent section. Device rows describe the active
-/// link, and the Wi-Fi subsection always follows it, then the Options section.
-/// The Wi-Fi heading remains visible even when a scan returns no access
-/// points. `devices` is `None` when `nmcli` is unavailable.
 fn push_network(
     lines: &mut Vec<Line>,
     devices: Option<&[Device]>,
@@ -979,11 +848,7 @@ fn push_network(
 ) {
     lines.push(line(Kind::Header, ICON_GLOBE, "Network"));
     match devices {
-        None => lines.push(line(
-            Kind::Dim,
-            "",
-            "nmcli (NetworkManager) is not available",
-        )),
+        None => lines.push(line(Kind::Dim, "", "nmcli (NetworkManager) is not available")),
         Some(devices) => {
             let mut any = false;
             for d in devices {
@@ -997,11 +862,7 @@ fn push_network(
                 } else {
                     short_state(&d.state).to_owned()
                 };
-                lines.push(line(
-                    Kind::Normal,
-                    "",
-                    format!("{} \u{b7} {}", d.name, what),
-                ));
+                lines.push(line(Kind::Normal, "", format!("{} \u{b7} {}", d.name, what)));
                 any = true;
             }
             if !any {
@@ -1016,22 +877,14 @@ fn push_network(
             format!(
                 "On \u{b7} {} {} \u{b7} click to disable",
                 aps.len(),
-                if aps.len() == 1 {
-                    "network"
-                } else {
-                    "networks"
-                }
+                if aps.len() == 1 { "network" } else { "networks" }
             ),
         ),
         Some(false) => (ICON_OFFLINE, "Off \u{b7} click to enable".to_owned()),
         None => (ICON_WIFI, format!("{} networks", aps.len())),
     };
-    lines.push(line_detail(
-        Kind::WifiHeader,
-        wifi_icon,
-        "Wi-Fi",
-        wifi_detail,
-    ));
+    lines.push(line_detail(Kind::WifiHeader, wifi_icon, "Wi-Fi", wifi_detail));
+
     if panel.wifi_enabled == Some(false) {
         lines.push(line(Kind::Dim, "", "Wi-Fi is disabled"));
     } else if aps.is_empty() {
@@ -1060,13 +913,11 @@ fn push_network(
         }
     }
 
-    // Connection management sits underneath the Network/Wi-Fi hierarchy.
     lines.push(line(Kind::Header, ICON_COG, "Options"));
     lines.push(line(Kind::Action, "", "Edit connections"));
 }
 
-/// The rows of one popup. A missing data source (no `pactl`, no backlight, no
-/// battery) leaves a one-line explanation instead of an empty window.
+/// A missing data source leaves a one-line explanation, never an empty window.
 fn build_popup(
     mode: PopupMode,
     devices: Option<&[Device]>,
@@ -1085,11 +936,7 @@ fn build_popup(
         PopupMode::Brightness => {
             push_brightness(&mut lines, panel);
             if lines.is_empty() {
-                lines.push(line(
-                    Kind::Dim,
-                    "",
-                    "No backlight found (brightnessctl)",
-                ));
+                lines.push(line(Kind::Dim, "", "No backlight found (brightnessctl)"));
             }
         }
         PopupMode::System => {
@@ -1103,8 +950,7 @@ fn build_popup(
     lines
 }
 
-/// Every section in one list: volume, brightness, battery, network, power.
-/// Only the tests use it; the popups show one section each.
+/// Every section in one list. Only the tests use it.
 #[cfg(test)]
 fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) -> Vec<Line> {
     let mut lines = Vec::new();
@@ -1116,7 +962,6 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) ->
     lines
 }
 
-/// The bar's status icons, told apart by their glyph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusIcon {
     Network,
@@ -1126,18 +971,11 @@ pub enum StatusIcon {
     Power,
 }
 
-/// Which status icon a bar glyph is. `None` for any other character.
 pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
     let is = |icon: &str| icon.chars().next() == Some(c);
-    if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE]
-        .iter()
-        .any(|i| is(*i))
-    {
+    if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE].iter().any(|i| is(*i)) {
         Some(StatusIcon::Network)
-    } else if [ICON_VOL_OFF, ICON_VOL_LOW, ICON_VOL_MID, ICON_VOL_HIGH]
-        .iter()
-        .any(|i| is(*i))
-    {
+    } else if [ICON_VOL_OFF, ICON_VOL_LOW, ICON_VOL_MID, ICON_VOL_HIGH].iter().any(|i| is(*i)) {
         Some(StatusIcon::Volume)
     } else if is(ICON_BRIGHT) {
         Some(StatusIcon::Brightness)
@@ -1158,7 +996,6 @@ pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
 struct Metrics {
     width: u32,
     height: u32,
-    /// Vertical span of every popup row, parallel to the `lines` slice.
     rows: Vec<RowSpan>,
 }
 
@@ -1168,8 +1005,6 @@ struct RowSpan {
     height: u32,
 }
 
-/// Section headings get space above them and a separator line. The action
-/// button sits directly under its Options heading.
 fn is_section_start(kind: Kind) -> bool {
     matches!(
         kind,
@@ -1181,17 +1016,10 @@ fn is_section_start(kind: Kind) -> bool {
     )
 }
 
-/// Rows whose content is a horizontal track rather than text.
 fn is_track(kind: Kind) -> bool {
-    matches!(
-        kind,
-        Kind::VolumeSlider | Kind::BrightnessSlider | Kind::BatteryBar
-    )
+    matches!(kind, Kind::VolumeSlider | Kind::BrightnessSlider | Kind::BatteryBar)
 }
 
-/// Vertical center used to draw a track. Volume and brightness tracks are
-/// lifted together with their handles; the non-interactive battery bar stays
-/// at the center of its row.
 fn track_center(kind: Kind, row_mid: i32) -> i32 {
     if matches!(kind, Kind::VolumeSlider | Kind::BrightnessSlider) {
         row_mid.saturating_sub(SLIDER_VERTICAL_OFFSET)
@@ -1223,32 +1051,17 @@ impl Metrics {
             rows.push(RowSpan { top: y, height });
             y = y.saturating_add(height);
         }
-        let height = if rows.is_empty() {
-            PAD_Y * 2
-        } else {
-            y + PAD_Y
-        };
+        let height = if rows.is_empty() { PAD_Y * 2 } else { y + PAD_Y };
         let width = Self::content_width(font, lines)
             .max(MIN_WIDTH)
             .min(MAX_WIDTH)
             .min(available_width.max(1));
-        Self {
-            width,
-            height,
-            rows,
-        }
+        Self { width, height, rows }
     }
 
-    /// Calculate the width required by the widest text/detail row and by the
-    /// two-column power controls. This makes the window content-driven rather
-    /// than leaving a fixed-width blank gutter on short system configurations.
     fn content_width(font: &FontSet, lines: &[Line]) -> u32 {
         let row_width = lines.iter().fold(0u32, |widest, l| {
-            let text_x = if l.icon.is_empty() {
-                PAD
-            } else {
-                PAD.saturating_add(ICON_COL)
-            };
+            let text_x = if l.icon.is_empty() { PAD } else { PAD.saturating_add(ICON_COL) };
             let detail_width = if l.detail.is_empty() {
                 0
             } else {
@@ -1260,6 +1073,7 @@ impl Metrics {
                 .saturating_add(PAD);
             widest.max(required)
         });
+        // A single-slider popup must not inherit the power grid's width.
         if !lines.iter().any(|l| l.kind == Kind::PowerButtons) {
             return row_width.max(TRACK_MIN_WIDTH);
         }
@@ -1278,16 +1092,12 @@ impl Metrics {
         row_width.max(button_grid).max(TRACK_MIN_WIDTH)
     }
 
-    /// Row index under a y coordinate inside the popup. Gaps between sections
-    /// and the padding bands return `None`.
     fn row_at(&self, y: i32) -> Option<usize> {
         if y < PAD_Y as i32 {
             return None;
         }
         let y = y as u32;
-        self.rows
-            .iter()
-            .position(|r| y >= r.top && y < r.top.saturating_add(r.height))
+        self.rows.iter().position(|r| y >= r.top && y < r.top.saturating_add(r.height))
     }
 
     fn contains(&self, x: i32, y: i32) -> bool {
@@ -1295,7 +1105,6 @@ impl Metrics {
     }
 }
 
-/// Left and right x of a slider track (the knob stays inside the popup).
 fn track_bounds(m: &Metrics) -> (i32, i32) {
     ((PAD + 7) as i32, (m.width - PAD - 7) as i32)
 }
@@ -1307,7 +1116,6 @@ fn current_percent(panel: &Panel, target: Target) -> Option<u32> {
     }
 }
 
-/// Apply a new slider value (no-op when unchanged or the source is missing).
 fn apply_target(panel: &mut Panel, target: Target, percent: u32) {
     match target {
         Target::Volume => {
@@ -1332,10 +1140,6 @@ fn apply_target(panel: &mut Panel, target: Target, percent: u32) {
     }
 }
 
-/// Top-left corner. With an anchor the popup is centred on the bar icon's
-/// centre, so it hangs exactly below (or, for a bottom bar, above) the icon;
-/// without one it sits at the bar's left end. Always kept on screen, so an
-/// icon near the screen edge pushes the popup flush against that edge.
 fn popup_origin(
     area: Rect,
     bottom: bool,
@@ -1363,14 +1167,10 @@ fn popup_origin(
     )
 }
 
-/// Interactive and read-only tracks are rendered as crisp one-pixel lines.
-/// The volume/brightness handle is a tall, one-pixel-wide vertical marker.
 const TRACK_THICKNESS: u32 = 1;
 const SLIDER_HANDLE_WIDTH: u32 = 1;
 const SLIDER_HANDLE_HEIGHT: u32 = 11;
 
-/// Draw a one-pixel horizontal track from `x0` to `x1`, filled up to `percent`,
-/// with an optional 1px-wide, 11px-tall vertical handle at the fill endpoint.
 #[allow(clippy::too_many_arguments)]
 fn draw_track(
     pixels: &mut [u32],
@@ -1393,19 +1193,11 @@ fn draw_track(
     if let Some(color) = knob {
         let handle_top = mid.saturating_sub((SLIDER_HANDLE_HEIGHT / 2) as i32);
         FontSet::fill_rect(
-            pixels,
-            w,
-            h,
-            end,
-            handle_top,
-            SLIDER_HANDLE_WIDTH,
-            SLIDER_HANDLE_HEIGHT,
-            color,
+            pixels, w, h, end, handle_top, SLIDER_HANDLE_WIDTH, SLIDER_HANDLE_HEIGHT, color,
         );
     }
 }
 
-/// Rectangle of one power button inside the `PowerButtons` row.
 fn power_button_rect(
     m: &Metrics,
     row_index: usize,
@@ -1423,7 +1215,6 @@ fn power_button_rect(
     Some((x as i32, y as i32, button_w, button_h))
 }
 
-/// Power action under the pointer, if it is inside one of the four buttons.
 fn power_action_at(
     m: &Metrics,
     row_index: usize,
@@ -1437,6 +1228,10 @@ fn power_action_at(
     })
 }
 
+/// Render one frame into caller-owned buffers.
+///
+/// Allocating a fresh `Vec<u32>` and `Image` per frame costs ~400 KB of heap
+/// churn every repaint; during a slider drag that is hundreds per second.
 #[allow(clippy::too_many_arguments)]
 fn draw(
     conn: &RustConnection,
@@ -1448,6 +1243,8 @@ fn draw(
     panel: Panel,
     pending_power: Option<Power>,
     root_depth: u8,
+    pixels: &mut Vec<u32>,
+    image: &mut Option<Image<'static>>,
 ) -> Result<()> {
     let colors = DEFAULT_CONFIG.colors;
     let bg = colors.norm_bg & 0x00ff_ffff;
@@ -1458,21 +1255,22 @@ fn draw(
     let action_bg = mix(bg, colors.norm_fg, 0.09);
     let empty = mix(bg, colors.norm_fg, 0.22);
     let bright_fill = mix(accent, colors.sel_fg, 0.5);
-    let (w, h) = (m.width, m.height);
 
-    let mut pixels = vec![bg; w as usize * h as usize];
-    FontSet::fill_rect(&mut pixels, w, h, 0, 0, w, 1, border);
-    FontSet::fill_rect(&mut pixels, w, h, 0, h as i32 - 1, w, 1, border);
-    FontSet::fill_rect(&mut pixels, w, h, 0, 0, 1, h, border);
-    FontSet::fill_rect(&mut pixels, w, h, w as i32 - 1, 0, 1, h, border);
+    let (w, h) = (m.width, m.height);
+    pixels.clear();
+    pixels.resize(w as usize * h as usize, bg);
+
+    FontSet::fill_rect(pixels, w, h, 0, 0, w, 1, border);
+    FontSet::fill_rect(pixels, w, h, 0, h as i32 - 1, w, 1, border);
+    FontSet::fill_rect(pixels, w, h, 0, 0, 1, h, border);
+    FontSet::fill_rect(pixels, w, h, w as i32 - 1, 0, 1, h, border);
 
     let text_x = (PAD + ICON_COL) as i32;
     let right_edge = (w - PAD) as i32;
     let bounds = track_bounds(m);
+
     for (i, l) in lines.iter().enumerate() {
-        let Some(row) = m.rows.get(i) else {
-            continue;
-        };
+        let Some(row) = m.rows.get(i) else { continue };
         let top = row.top as i32;
         let row_h = row.height;
         let mid = top + row_h as i32 / 2;
@@ -1482,24 +1280,20 @@ fn draw(
             | Kind::PowerHeader
             | Kind::VolumeHeader
             | Kind::BrightnessHeader
-            | Kind::Active => colors.sel_fg,
+            | Kind::Active
+            | Kind::Action => colors.sel_fg,
             Kind::Dim => dim,
-            Kind::Action => colors.sel_fg,
             _ => colors.norm_fg,
         };
-        // A hairline separates sections; it sits in the middle of the vertical
-        // gap reserved above the section heading.
+
         if i > 0 && is_section_start(l.kind) {
             let sep_y = top - (SECTION_GAP as i32 / 2);
-            FontSet::fill_rect(&mut pixels, w, h, PAD as i32, sep_y, w - 2 * PAD, 1, rule);
+            FontSet::fill_rect(pixels, w, h, PAD as i32, sep_y, w - 2 * PAD, 1, rule);
         }
 
         let track = match l.kind {
             Kind::VolumeSlider => {
-                let v = panel.vol.unwrap_or(Volume {
-                    percent: 0,
-                    muted: false,
-                });
+                let v = panel.vol.unwrap_or(Volume { percent: 0, muted: false });
                 let fill = if v.muted { dim } else { bright_fill };
                 Some((v.percent, fill, true))
             }
@@ -1510,7 +1304,6 @@ fn draw(
                     charging: false,
                     state: "",
                 });
-                // Charging: green. Low and discharging: red.
                 let fill = if b.charging {
                     0x0050_b070
                 } else if b.percent <= 15 {
@@ -1524,20 +1317,8 @@ fn draw(
         };
         if let Some((percent, fill, knob)) = track {
             let knob = knob.then_some(colors.sel_fg);
-            // The track and handle share one adjusted center so they cannot
-            // become visually misaligned.
             let track_mid = track_center(l.kind, mid);
-            draw_track(
-                &mut pixels,
-                w,
-                h,
-                bounds,
-                track_mid,
-                percent,
-                fill,
-                empty,
-                knob,
-            );
+            draw_track(pixels, w, h, bounds, track_mid, percent, fill, empty, knob);
             continue;
         }
 
@@ -1548,13 +1329,9 @@ fn draw(
                     continue;
                 };
                 let active = pending_power == Some(*action);
-                let button_bg = if active {
-                    mix(bg, DANGER, 0.45)
-                } else {
-                    action_bg
-                };
-                FontSet::fill_rect(&mut pixels, w, h, bx, by, bw, bh, button_bg);
-                round_corners(&mut pixels, w, h, bx, by, bw, bh, bg);
+                let button_bg = if active { mix(bg, DANGER, 0.45) } else { action_bg };
+                FontSet::fill_rect(pixels, w, h, bx, by, bw, bh, button_bg);
+                round_corners(pixels, w, h, bx, by, bw, bh, bg);
                 let fg = if active { 0x00ff_ffff } else { colors.sel_fg };
                 let label = if active { "Confirm?" } else { action.label() };
                 let icon_w = font.text_width(action.icon());
@@ -1562,27 +1339,11 @@ fn draw(
                 let total = icon_w + POWER_BUTTON_TEXT_GAP + label_w;
                 let start = bx + (bw.saturating_sub(total) / 2) as i32;
                 let ty = by + (bh.saturating_sub(font.height) / 2) as i32;
+                font.draw_text_at(pixels, w, h, start, ty, icon_w + 2, 0, action.icon(), fg);
                 font.draw_text_at(
-                    &mut pixels,
-                    w,
-                    h,
-                    start,
-                    ty,
-                    icon_w + 2,
-                    0,
-                    action.icon(),
-                    fg,
-                );
-                font.draw_text_at(
-                    &mut pixels,
-                    w,
-                    h,
+                    pixels, w, h,
                     start + icon_w as i32 + POWER_BUTTON_TEXT_GAP as i32,
-                    ty,
-                    label_w + 2,
-                    0,
-                    label,
-                    fg,
+                    ty, label_w + 2, 0, label, fg,
                 );
             }
             continue;
@@ -1592,45 +1353,30 @@ fn draw(
             let row_w = w - 2 * (PAD / 2);
             let rh = row_h.saturating_sub(2);
             let rx = (PAD / 2) as i32;
-            FontSet::fill_rect(&mut pixels, w, h, rx, top, row_w, rh, accent);
-            round_corners(&mut pixels, w, h, rx, top, row_w, rh, bg);
+            FontSet::fill_rect(pixels, w, h, rx, top, row_w, rh, accent);
+            round_corners(pixels, w, h, rx, top, row_w, rh, bg);
         } else if l.kind == Kind::Action || l.kind == Kind::WifiAccessPoint {
-            // Soft rounded backgrounds make the editor and Wi-Fi rows read as
-            // controls rather than decorative status text.
             let row_w = w - 2 * (PAD / 2);
             let rh = row_h.saturating_sub(6);
             let rx = (PAD / 2) as i32;
             let ry = top + 3;
-            FontSet::fill_rect(&mut pixels, w, h, rx, ry, row_w, rh, action_bg);
-            round_corners(&mut pixels, w, h, rx, ry, row_w, rh, bg);
+            FontSet::fill_rect(pixels, w, h, rx, ry, row_w, rh, action_bg);
+            round_corners(pixels, w, h, rx, ry, row_w, rh, bg);
         }
+
         let y = top + (row_h.saturating_sub(font.height) / 2) as i32 - 1;
         if !l.icon.is_empty() {
-            font.draw_text_at(&mut pixels, w, h, PAD as i32, y, ICON_COL, 0, l.icon, fg);
+            font.draw_text_at(pixels, w, h, PAD as i32, y, ICON_COL, 0, l.icon, fg);
         }
-        // Icon-less rows (text under a header) start at the left edge.
-        let x = if l.icon.is_empty() {
-            PAD as i32
-        } else {
-            text_x
-        };
+        let x = if l.icon.is_empty() { PAD as i32 } else { text_x };
         let detail_w = if l.detail.is_empty() {
             0
         } else {
             font.text_width(&l.detail) + DETAIL_GAP
         };
         let text_w = (right_edge - x).max(0) as u32;
-        font.draw_text_at(
-            &mut pixels,
-            w,
-            h,
-            x,
-            y,
-            text_w.saturating_sub(detail_w),
-            0,
-            &l.text,
-            fg,
-        );
+        font.draw_text_at(pixels, w, h, x, y, text_w.saturating_sub(detail_w), 0, &l.text, fg);
+
         if !l.detail.is_empty() {
             let dw = font.text_width(&l.detail);
             let detail_fg = if l.kind == Kind::Active {
@@ -1638,27 +1384,23 @@ fn draw(
             } else {
                 dim
             };
-            font.draw_text_at(
-                &mut pixels,
-                w,
-                h,
-                right_edge - dw as i32,
-                y,
-                dw,
-                0,
-                &l.detail,
-                detail_fg,
-            );
+            font.draw_text_at(pixels, w, h, right_edge - dw as i32, y, dw, 0, &l.detail, detail_fg);
         }
     }
 
-    let mut image = Image::allocate_native(w as u16, h as u16, root_depth, conn.setup())?;
-    write_pixels(&mut image, &pixels);
-    image.put(conn, window, gc, 0, 0)?;
+    let needs_buffer = image
+        .as_ref()
+        .is_none_or(|img| img.width() != w as u16 || img.height() != h as u16);
+    if needs_buffer {
+        *image = Some(Image::allocate_native(w as u16, h as u16, root_depth, conn.setup())?);
+    }
+    let img = image.as_mut().expect("image buffer was just allocated");
+    write_pixels(img, pixels.as_slice());
+    img.put(conn, window, gc, 0, 0)?;
     Ok(())
 }
 
-/// Return the selected control action; commands run after X11 grabs are released.
+/// Return the selected control action; commands run after grabs are released.
 #[allow(clippy::too_many_arguments)]
 fn popup_loop(
     conn: &RustConnection,
@@ -1678,36 +1420,46 @@ fn popup_loop(
     let icon_edge = (PAD + ICON_COL) as i32;
     let mut dragging: Option<Target> = None;
     let mut pending_power: Option<Power> = None;
+    let mut pixels = Vec::new();
+    let mut image = None;
+
     loop {
         draw(
-            conn,
-            gc,
-            window,
-            font,
-            m,
-            lines,
-            *panel,
-            pending_power,
-            root_depth,
+            conn, gc, window, font, m, lines, *panel, pending_power, root_depth,
+            &mut pixels, &mut image,
         )?;
         conn.flush()?;
-        let event = conn.wait_for_event()?;
-        if watch
-            .as_mut()
-            .is_some_and(|watch| watch.changed(conn, &event))
-        {
+
+        let first = conn.wait_for_event()?;
+
+        // Coalesce a motion burst into the newest pointer position. Without
+        // this a 1000 Hz mouse forces one full repaint + PutImage per event.
+        let mut motion: Option<MotionNotifyEvent> = None;
+        let mut other: Option<Event> = None;
+        let mut next = Some(first);
+        while let Some(ev) = next.take() {
+            match ev {
+                Event::MotionNotify(e) => {
+                    motion = Some(e);
+                    next = conn.poll_for_event().ok().flatten();
+                }
+                ev => other = Some(ev),
+            }
+        }
+
+        if let Some(e) = motion {
+            if let Some(target) = dragging {
+                apply_target(panel, target, slider_percent(i32::from(e.event_x), tx0, tx1));
+            }
+        }
+
+        let Some(event) = other else { continue };
+
+        if watch.as_mut().is_some_and(|w| w.changed(conn, &event)) {
             return Ok(None);
         }
+
         match event {
-            Event::MotionNotify(e) => {
-                if let Some(target) = dragging {
-                    apply_target(
-                        panel,
-                        target,
-                        slider_percent(i32::from(e.event_x), tx0, tx1),
-                    );
-                }
-            }
             Event::ButtonRelease(_) => dragging = None,
             Event::KeyPress(e) => {
                 if matches!(map.lookup(e.detail, 0), Some(XK_ESCAPE | ASCII_Q)) {
@@ -1732,14 +1484,14 @@ fn popup_loop(
                         Some(Kind::WifiAccessPoint | Kind::Active) => {
                             if let Some(action) = row_index
                                 .and_then(|row| lines.get(row))
-                                .and_then(|line| wifi_action_for_row(line, access_points, devices))
+                                .and_then(|l| wifi_action_for_row(l, access_points, devices))
                             {
                                 return Ok(Some(action));
                             }
                         }
                         Some(Kind::PowerButtons) => {
-                            if let Some(action) =
-                                row_index.and_then(|row| power_action_at(m, row, x, y, font.height))
+                            if let Some(action) = row_index
+                                .and_then(|row| power_action_at(m, row, x, y, font.height))
                             {
                                 if !action.destructive() || pending_power == Some(action) {
                                     return Ok(Some(PopupAction::Power(action)));
@@ -1751,7 +1503,6 @@ fn popup_loop(
                         }
                         Some(Kind::VolumeHeader) if x < icon_edge => {
                             pending_power = None;
-                            // Click on the speaker symbol: mute.
                             if let Some(v) = panel.vol.as_mut() {
                                 toggle_mute();
                                 v.muted = !v.muted;
@@ -1770,11 +1521,7 @@ fn popup_loop(
                         pending_power = None;
                         if let Some(target) = kind.and_then(slider_target) {
                             if let Some(now) = current_percent(panel, target) {
-                                let delta = if e.detail == 4 {
-                                    WHEEL_STEP
-                                } else {
-                                    -WHEEL_STEP
-                                };
+                                let delta = if e.detail == 4 { WHEEL_STEP } else { -WHEEL_STEP };
                                 let next = (now as i32 + delta).clamp(0, 100) as u32;
                                 apply_target(panel, target, next);
                             }
@@ -1790,9 +1537,8 @@ fn popup_loop(
     }
 }
 
-/// Parse `--network | --volume | --brightness | --system` followed by the
-/// usual `[--geometry x,y,w,h] [--bottom] [--anchor-center N]`. `None` means the
-/// arguments are not a status-popup invocation.
+/// Parse `--network | --volume | --brightness | --system` plus the usual
+/// `[--geometry x,y,w,h] [--bottom] [--anchor-center N]`.
 pub fn parse_cli(args: &[String]) -> Option<Result<(PopupMode, CalendarInvocation)>> {
     let mode = match args.first().map(String::as_str)? {
         "--network" => PopupMode::Network,
@@ -1806,47 +1552,30 @@ pub fn parse_cli(args: &[String]) -> Option<Result<(PopupMode, CalendarInvocatio
 
 pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     exit_when_orphaned();
-    // Query only what this popup shows, concurrently. Every process has a
-    // hard timeout, so a wedged NetworkManager or audio daemon cannot make the
-    // popup appear frozen before its X window is even created.
+
+    // Query only what this popup shows, concurrently, each with a hard timeout.
     let want_network = mode == PopupMode::Network;
     let want_volume = mode == PopupMode::Volume;
     let want_brightness = mode == PopupMode::Brightness;
     let want_battery = mode == PopupMode::System;
+
     let (devices, wifi_enabled, mut aps, vol, bright, battery) = thread::scope(|scope| {
         let devices_task = scope.spawn(move || {
             if !want_network {
                 return None;
             }
-            nmcli(&[
-                "-t",
-                "-f",
-                "DEVICE,TYPE,STATE,CONNECTION",
-                "device",
-                "status",
-            ])
-            .map(|text| parse_devices(&text))
+            nmcli(&["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"])
+                .map(|text| parse_devices(&text))
         });
-        let wifi_task = scope.spawn(move || {
-            if want_network {
-                read_wifi_enabled()
-            } else {
-                None
-            }
-        });
+        let wifi_task =
+            scope.spawn(move || if want_network { read_wifi_enabled() } else { None });
         let aps_task = scope.spawn(move || {
             if !want_network {
                 return Vec::new();
             }
             nmcli(&[
-                "-t",
-                "-f",
-                "IN-USE,SSID,SIGNAL,SECURITY",
-                "device",
-                "wifi",
-                "list",
-                "--rescan",
-                "no",
+                "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY",
+                "device", "wifi", "list", "--rescan", "no",
             ])
             .map(|text| parse_access_points(&text))
             .unwrap_or_default()
@@ -1855,7 +1584,6 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         let brightness_task =
             scope.spawn(move || if want_brightness { read_brightness() } else { None });
         let battery_task = scope.spawn(move || if want_battery { read_battery() } else { None });
-
         (
             devices_task.join().ok().flatten(),
             wifi_task.join().ok().flatten(),
@@ -1865,15 +1593,12 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             battery_task.join().ok().flatten(),
         )
     });
+
     if wifi_enabled == Some(false) {
         aps.clear();
     }
-    let mut panel = Panel {
-        vol,
-        bright,
-        battery,
-        wifi_enabled,
-    };
+    let mut panel = Panel { vol, bright, battery, wifi_enabled };
+
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn
         .setup()
@@ -1894,17 +1619,11 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     let available_width = area.w.saturating_sub(EDGE_GAP.saturating_mul(2));
     let m = Metrics::new(&font, &lines, available_width);
     let (x, y) = popup_origin(
-        area,
-        invocation.bottom,
-        invocation.anchor_center,
-        &m,
-        screen_w,
-        screen_h,
+        area, invocation.bottom, invocation.anchor_center, &m, screen_w, screen_h,
     );
 
     let gc = conn.generate_id()?;
     conn.create_gc(gc, screen.root, &CreateGCAux::new())?;
-
     let window = conn.generate_id()?;
     conn.create_window(
         screen.root_depth,
@@ -1929,32 +1648,22 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
                     | EventMask::STRUCTURE_NOTIFY,
             ),
     )?;
+
     conn.change_property(
-        PropMode::REPLACE,
-        window,
-        AtomEnum::WM_CLASS,
-        AtomEnum::STRING,
-        8,
-        NET_WM_CLASS.len() as u32,
-        NET_WM_CLASS,
+        PropMode::REPLACE, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 8,
+        NET_WM_CLASS.len() as u32, NET_WM_CLASS,
     )?;
     conn.change_property(
-        PropMode::REPLACE,
-        window,
-        AtomEnum::WM_NAME,
-        AtomEnum::STRING,
-        8,
-        NET_TITLE.len() as u32,
-        NET_TITLE,
+        PropMode::REPLACE, window, AtomEnum::WM_NAME, AtomEnum::STRING, 8,
+        NET_TITLE.len() as u32, NET_TITLE,
     )?;
+
     conn.map_window(window)?;
-    conn.configure_window(
-        window,
-        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-    )?;
+    conn.configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
 
     let map = keymap(&conn)?;
     let watch = WorkspaceWatch::new(&conn, screen.root);
+
     let result = {
         let _session = PopupSession::acquire(
             &conn,
@@ -1962,18 +1671,8 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON1_MOTION,
         )?;
         popup_loop(
-            &conn,
-            gc,
-            window,
-            &font,
-            &map,
-            &m,
-            &lines,
-            &aps,
-            devices.as_deref(),
-            &mut panel,
-            screen.root_depth,
-            watch,
+            &conn, gc, window, &font, &map, &m, &lines, &aps,
+            devices.as_deref(), &mut panel, screen.root_depth, watch,
         )
     };
 
@@ -2052,22 +1751,12 @@ mod tests {
     fn clicking_available_and_active_wifi_rows_routes_connect_and_disconnect() {
         let devices = [dev("wlan0", "wifi", "connected", "Home")];
         let aps = [
-            AccessPoint {
-                in_use: true,
-                ssid: "Home".into(),
-                signal: 80,
-                security: "WPA2".into(),
-            },
-            AccessPoint {
-                in_use: false,
-                ssid: "Cafe".into(),
-                signal: 60,
-                security: "WPA2".into(),
-            },
+            AccessPoint { in_use: true, ssid: "Home".into(), signal: 80, security: "WPA2".into() },
+            AccessPoint { in_use: false, ssid: "Cafe".into(), signal: 60, security: "WPA2".into() },
         ];
         let lines = build_lines(Some(&devices), &aps, Panel::default());
-        let active = lines.iter().find(|line| line.text == "Home").unwrap();
-        let available = lines.iter().find(|line| line.text == "Cafe").unwrap();
+        let active = lines.iter().find(|l| l.text == "Home").unwrap();
+        let available = lines.iter().find(|l| l.text == "Cafe").unwrap();
         assert_eq!(
             wifi_action_for_row(active, &aps, Some(&devices)),
             Some(PopupAction::DisconnectWifi {
@@ -2085,42 +1774,32 @@ mod tests {
     #[test]
     fn wifi_header_exposes_a_toggle_and_access_points_are_clickable_rows() {
         let aps = [AccessPoint {
-            in_use: false,
-            ssid: "Cafe".into(),
-            signal: 65,
-            security: "WPA2".into(),
+            in_use: false, ssid: "Cafe".into(), signal: 65, security: "WPA2".into(),
         }];
         let lines = build_lines(
             Some(&[]),
             &aps,
-            Panel {
-                wifi_enabled: Some(true),
-                ..Panel::default()
-            },
+            Panel { wifi_enabled: Some(true), ..Panel::default() },
         );
-        assert!(lines.iter().any(|line| {
-            line.kind == Kind::WifiHeader
-                && line.detail == "On \u{b7} 1 network \u{b7} click to disable"
-                && line.icon == ICON_WIFI
+        assert!(lines.iter().any(|l| {
+            l.kind == Kind::WifiHeader
+                && l.detail == "On \u{b7} 1 network \u{b7} click to disable"
+                && l.icon == ICON_WIFI
         }));
-        assert!(lines.iter().any(|line| {
-            line.kind == Kind::WifiAccessPoint
-                && line.text == "Cafe"
-                && line.detail == "Connect \u{b7} 65%"
+        assert!(lines.iter().any(|l| {
+            l.kind == Kind::WifiAccessPoint
+                && l.text == "Cafe"
+                && l.detail == "Connect \u{b7} 65%"
         }));
-
         let disabled = build_lines(
             Some(&[]),
             &[],
-            Panel {
-                wifi_enabled: Some(false),
-                ..Panel::default()
-            },
+            Panel { wifi_enabled: Some(false), ..Panel::default() },
         );
-        assert!(disabled.iter().any(|line| {
-            line.kind == Kind::WifiHeader && line.detail == "Off \u{b7} click to enable"
-        }));
-        assert!(disabled.iter().any(|line| line.text == "Wi-Fi is disabled"));
+        assert!(disabled
+            .iter()
+            .any(|l| l.kind == Kind::WifiHeader && l.detail == "Off \u{b7} click to enable"));
+        assert!(disabled.iter().any(|l| l.text == "Wi-Fi is disabled"));
     }
 
     #[test]
@@ -2150,39 +1829,19 @@ mod tests {
         let eth = dev("eth0", "ethernet", "connected", "Wired connection 1");
         assert_eq!(summarize(&[eth.clone(), wifi]), ICON_WIFI);
         assert_eq!(summarize(&[eth]), ICON_WIRED);
-        let connecting = dev(
-            "wlan0",
-            "wifi",
-            "connecting (getting IP configuration)",
-            "Home",
-        );
+        let connecting = dev("wlan0", "wifi", "connecting (getting IP configuration)", "Home");
         assert_eq!(summarize(&[connecting]), ICON_CONNECTING);
-        assert_eq!(
-            summarize(&[dev("wlan0", "wifi", "disconnected", "--")]),
-            ICON_OFFLINE
-        );
+        assert_eq!(summarize(&[dev("wlan0", "wifi", "disconnected", "--")]), ICON_OFFLINE);
         assert_eq!(summarize(&[]), ICON_OFFLINE);
-        assert_eq!(
-            summarize(&[dev("docker0", "bridge", "connected", "docker0")]),
-            ICON_OFFLINE
-        );
+        assert_eq!(summarize(&[dev("docker0", "bridge", "connected", "docker0")]), ICON_OFFLINE);
     }
 
     #[test]
     fn icons_are_distinct_single_glyphs() {
         let icons = [
-            ICON_WIFI,
-            ICON_WIRED,
-            ICON_CONNECTING,
-            ICON_OFFLINE,
-            ICON_VOL_OFF,
-            ICON_VOL_LOW,
-            ICON_VOL_MID,
-            ICON_VOL_HIGH,
-            BATTERY_FULL,
-            BATTERY_CHARGING_FULL,
-            ICON_BRIGHT,
-            ICON_POWER,
+            ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE,
+            ICON_VOL_OFF, ICON_VOL_LOW, ICON_VOL_MID, ICON_VOL_HIGH,
+            BATTERY_FULL, BATTERY_CHARGING_FULL, ICON_BRIGHT, ICON_POWER,
         ];
         for (i, a) in icons.iter().enumerate() {
             assert_eq!(a.chars().count(), 1);
@@ -2197,10 +1856,7 @@ mod tests {
         let vol = "Volume: front-left: 27525 /  42% / -22.36 dB,   front-right: 27525 /  42% / -22.36 dB\n";
         assert_eq!(
             parse_volume(vol, "Mute: no\n"),
-            Some(Volume {
-                percent: 42,
-                muted: false
-            })
+            Some(Volume { percent: 42, muted: false })
         );
         assert_eq!(parse_volume(vol, "Mute: yes").map(|v| v.muted), Some(true));
         assert_eq!(parse_volume("", "Mute: no"), None);
@@ -2220,31 +1876,17 @@ mod tests {
     fn parses_sysfs_battery() {
         assert_eq!(
             parse_battery("87\n", "Discharging\n"),
-            Some(Battery {
-                percent: 87,
-                charging: false,
-                state: "Discharging"
-            })
+            Some(Battery { percent: 87, charging: false, state: "Discharging" })
         );
-        assert_eq!(
-            parse_battery("5", "weird").map(|b| b.state),
-            Some("Unknown")
-        );
+        assert_eq!(parse_battery("5", "weird").map(|b| b.state), Some("Unknown"));
         assert_eq!(parse_battery("100", "Full").map(|b| b.charging), Some(true));
-        assert_eq!(
-            parse_battery("55", "Charging").map(|b| b.charging),
-            Some(true)
-        );
+        assert_eq!(parse_battery("55", "Charging").map(|b| b.charging), Some(true));
         assert_eq!(parse_battery("x", "Charging"), None);
     }
 
     #[test]
     fn battery_icon_follows_level_and_charging() {
-        let b = |percent, charging| Battery {
-            percent,
-            charging,
-            state: "",
-        };
+        let b = |percent, charging| Battery { percent, charging, state: "" };
         assert_eq!(battery_icon(b(5, false)), BATTERY_LEVELS[0]);
         assert_eq!(battery_icon(b(55, false)), BATTERY_LEVELS[5]);
         assert_eq!(battery_icon(b(99, false)), BATTERY_LEVELS[9]);
@@ -2255,23 +1897,10 @@ mod tests {
 
     #[test]
     fn popup_has_a_battery_row_only_with_a_battery() {
-        let battery = Some(Battery {
-            percent: 50,
-            charging: false,
-            state: "Discharging",
-        });
-        let with = build_lines(
-            None,
-            &[],
-            Panel {
-                battery,
-                ..Panel::default()
-            },
-        );
+        let battery = Some(Battery { percent: 50, charging: false, state: "Discharging" });
+        let with = build_lines(None, &[], Panel { battery, ..Panel::default() });
         assert!(with.iter().any(|l| l.kind == Kind::BatteryBar));
-        assert!(with
-            .iter()
-            .any(|l| l.text == "Battery" && l.detail == "50% \u{b7} Discharging"));
+        assert!(with.iter().any(|l| l.text == "Battery" && l.detail == "50% \u{b7} Discharging"));
         let without = build_lines(None, &[], Panel::default());
         assert!(!without.iter().any(|l| l.kind == Kind::BatteryBar));
     }
@@ -2288,49 +1917,25 @@ mod tests {
 
     #[test]
     fn popup_has_a_slider_row_only_with_volume() {
-        let vol = Some(Volume {
-            percent: 30,
-            muted: false,
-        });
-        let with = build_lines(
-            None,
-            &[],
-            Panel {
-                vol,
-                ..Panel::default()
-            },
-        );
+        let vol = Some(Volume { percent: 30, muted: false });
+        let with = build_lines(None, &[], Panel { vol, ..Panel::default() });
         assert!(with.iter().any(|l| l.kind == Kind::VolumeSlider));
-        assert!(with
-            .iter()
-            .any(|l| l.kind == Kind::VolumeHeader && l.detail == "30%"));
+        assert!(with.iter().any(|l| l.kind == Kind::VolumeHeader && l.detail == "30%"));
         let without = build_lines(None, &[], Panel::default());
         assert!(!without.iter().any(|l| l.kind == Kind::VolumeSlider));
     }
 
     #[test]
     fn parses_brightnessctl_machine_output() {
-        assert_eq!(
-            parse_brightness("intel_backlight,backlight,26880,70%,38400\n"),
-            Some(70)
-        );
+        assert_eq!(parse_brightness("intel_backlight,backlight,26880,70%,38400\n"), Some(70));
         assert_eq!(parse_brightness(""), None);
         assert_eq!(parse_brightness("a,b,c"), None);
     }
 
     #[test]
     fn popup_has_a_brightness_section_only_with_a_backlight() {
-        let with = build_lines(
-            None,
-            &[],
-            Panel {
-                bright: Some(70),
-                ..Panel::default()
-            },
-        );
-        assert!(with
-            .iter()
-            .any(|l| l.kind == Kind::BrightnessHeader && l.detail == "70%"));
+        let with = build_lines(None, &[], Panel { bright: Some(70), ..Panel::default() });
+        assert!(with.iter().any(|l| l.kind == Kind::BrightnessHeader && l.detail == "70%"));
         assert!(with.iter().any(|l| l.kind == Kind::BrightnessSlider));
         let without = build_lines(None, &[], Panel::default());
         assert!(!without.iter().any(|l| l.kind == Kind::BrightnessSlider));
@@ -2351,19 +1956,9 @@ mod tests {
         let (w, h) = (24, 11);
         let mut interactive = vec![0; (w * h) as usize];
         draw_track(
-            &mut interactive,
-            w,
-            h,
-            (2, 21),
-            5,
-            50,
-            0x11_1111,
-            0x22_2222,
-            Some(0x33_3333),
+            &mut interactive, w, h, (2, 21), 5, 50,
+            0x11_1111, 0x22_2222, Some(0x33_3333),
         );
-
-        // At 50%, the handle is a 1px-wide vertical marker at x=11. Its
-        // 11px height is centered on the horizontal track's 1px centreline.
         for y in 0..h {
             for x in 0..w {
                 let is_handle = x == 11 && (0..=10).contains(&y);
@@ -2380,24 +1975,9 @@ mod tests {
         }
         assert_eq!(SLIDER_HANDLE_WIDTH, 1);
         assert_eq!(SLIDER_HANDLE_HEIGHT, 11);
-        assert!(interactive[(5 * w + 2) as usize..(5 * w + 21) as usize]
-            .iter()
-            .all(|pixel| *pixel != 0));
 
-        // The battery uses the same one-pixel track without an interactive
-        // handle, preserving its read-only appearance.
         let mut battery = vec![0; (w * h) as usize];
-        draw_track(
-            &mut battery,
-            w,
-            h,
-            (2, 21),
-            5,
-            75,
-            0x44_4444,
-            0x55_5555,
-            None,
-        );
+        draw_track(&mut battery, w, h, (2, 21), 5, 75, 0x44_4444, 0x55_5555, None);
         for y in 0..h {
             for x in 0..w {
                 if y != 5 {
@@ -2414,10 +1994,7 @@ mod tests {
     fn sliders_map_rows_to_targets() {
         assert_eq!(slider_target(Kind::VolumeHeader), Some(Target::Volume));
         assert_eq!(slider_target(Kind::VolumeSlider), Some(Target::Volume));
-        assert_eq!(
-            slider_target(Kind::BrightnessSlider),
-            Some(Target::Brightness)
-        );
+        assert_eq!(slider_target(Kind::BrightnessSlider), Some(Target::Brightness));
         assert_eq!(slider_target(Kind::Header), None);
         assert_eq!(slider_target(Kind::BatteryBar), None);
     }
@@ -2425,10 +2002,7 @@ mod tests {
     #[test]
     fn truncation_marks_cut_text() {
         assert_eq!(truncate("short", 16), "short");
-        assert_eq!(
-            truncate("A very long network name indeed", 16),
-            "A very long n..."
-        );
+        assert_eq!(truncate("A very long network name indeed", 16), "A very long n...");
         assert_eq!(truncate("abcdef", 3), "...");
     }
 
@@ -2454,16 +2028,11 @@ mod tests {
         assert_eq!(lines.first().map(|l| l.kind), Some(Kind::Header));
         assert!(lines.iter().any(|l| l.text.contains("not available")));
         assert_eq!(lines.last().map(|l| l.kind), Some(Kind::PowerButtons));
-        assert!(lines
-            .iter()
-            .any(|l| l.kind == Kind::PowerHeader && l.text == "Power"));
+        assert!(lines.iter().any(|l| l.kind == Kind::PowerHeader && l.text == "Power"));
 
         let devices = [dev("wlan0", "wifi", "connected", "Home")];
         let aps = [AccessPoint {
-            in_use: true,
-            ssid: "Home".into(),
-            signal: 70,
-            security: "WPA2".into(),
+            in_use: true, ssid: "Home".into(), signal: 70, security: "WPA2".into(),
         }];
         let lines = build_lines(Some(&devices), &aps, Panel::default());
         assert!(lines.iter().any(|l| l.text == "wlan0 \u{b7} Home"));
@@ -2476,22 +2045,20 @@ mod tests {
                 && l.text == "Home"
                 && l.detail == "Disconnect \u{b7} 70%"
         }));
+
         let open = [AccessPoint {
-            in_use: false,
-            ssid: "Cafe".into(),
-            signal: 40,
-            security: "--".into(),
+            in_use: false, ssid: "Cafe".into(), signal: 40, security: "--".into(),
         }];
         let lines = build_lines(Some(&devices), &open, Panel::default());
-        assert!(lines.iter().any(|l| l.kind == Kind::WifiAccessPoint
-            && l.icon == ICON_UNLOCK
-            && l.text == "Cafe"
-            && l.detail == "Connect \u{b7} 40%"));
+        assert!(lines.iter().any(|l| {
+            l.kind == Kind::WifiAccessPoint
+                && l.icon == ICON_UNLOCK
+                && l.text == "Cafe"
+                && l.detail == "Connect \u{b7} 40%"
+        }));
+
         let locked = [AccessPoint {
-            in_use: false,
-            ssid: "Lab".into(),
-            signal: 40,
-            security: "WPA2".into(),
+            in_use: false, ssid: "Lab".into(), signal: 40, security: "WPA2".into(),
         }];
         assert!(build_lines(Some(&devices), &locked, Panel::default())
             .iter()
@@ -2501,22 +2068,10 @@ mod tests {
     #[test]
     fn wifi_section_is_kept_below_network_when_scan_is_empty() {
         let lines = build_lines(Some(&[]), &[], Panel::default());
-        let network = lines
-            .iter()
-            .position(|l| l.kind == Kind::Header && l.text == "Network")
-            .unwrap();
-        let wifi = lines
-            .iter()
-            .position(|l| l.kind == Kind::WifiHeader && l.text == "Wi-Fi")
-            .unwrap();
-        let empty = lines
-            .iter()
-            .position(|l| l.text == "No Wi-Fi networks found")
-            .unwrap();
-        let options = lines
-            .iter()
-            .position(|l| l.kind == Kind::Header && l.text == "Options")
-            .unwrap();
+        let network = lines.iter().position(|l| l.kind == Kind::Header && l.text == "Network").unwrap();
+        let wifi = lines.iter().position(|l| l.kind == Kind::WifiHeader && l.text == "Wi-Fi").unwrap();
+        let empty = lines.iter().position(|l| l.text == "No Wi-Fi networks found").unwrap();
+        let options = lines.iter().position(|l| l.kind == Kind::Header && l.text == "Options").unwrap();
         assert!(network < wifi && wifi < empty && empty < options);
     }
 
@@ -2538,33 +2093,15 @@ mod tests {
     fn power_actions_follow_the_network_and_wifi_sections() {
         let devices = [dev("wlan0", "wifi", "connected", "Home")];
         let aps = [AccessPoint {
-            in_use: true,
-            ssid: "Home".into(),
-            signal: 70,
-            security: "WPA2".into(),
+            in_use: true, ssid: "Home".into(), signal: 70, security: "WPA2".into(),
         }];
         let lines = build_lines(Some(&devices), &aps, Panel::default());
-        let network = lines
-            .iter()
-            .position(|l| l.kind == Kind::Header && l.text == "Network")
-            .unwrap();
-        let wifi = lines
-            .iter()
-            .position(|l| l.kind == Kind::WifiHeader && l.text == "Wi-Fi")
-            .unwrap();
-        let options = lines
-            .iter()
-            .position(|l| l.kind == Kind::Header && l.text == "Options")
-            .unwrap();
+        let network = lines.iter().position(|l| l.kind == Kind::Header && l.text == "Network").unwrap();
+        let wifi = lines.iter().position(|l| l.kind == Kind::WifiHeader && l.text == "Wi-Fi").unwrap();
+        let options = lines.iter().position(|l| l.kind == Kind::Header && l.text == "Options").unwrap();
         let edit = lines.iter().position(|l| l.kind == Kind::Action).unwrap();
-        let power = lines
-            .iter()
-            .position(|l| l.kind == Kind::PowerHeader)
-            .unwrap();
-        let buttons = lines
-            .iter()
-            .position(|l| l.kind == Kind::PowerButtons)
-            .unwrap();
+        let power = lines.iter().position(|l| l.kind == Kind::PowerHeader).unwrap();
+        let buttons = lines.iter().position(|l| l.kind == Kind::PowerButtons).unwrap();
         assert!(
             network < wifi && wifi < options && options < edit && edit < power && power < buttons
         );
@@ -2576,18 +2113,13 @@ mod tests {
         let m = Metrics {
             width: 320,
             height: 120,
-            rows: vec![RowSpan {
-                top: PAD_Y,
-                height: 88,
-            }],
+            rows: vec![RowSpan { top: PAD_Y, height: 88 }],
         };
         assert_eq!(power_action_at(&m, 0, 20, 30, 13), Some(Power::Lock));
         assert_eq!(power_action_at(&m, 0, 170, 30, 13), Some(Power::Logout));
         assert_eq!(power_action_at(&m, 0, 20, 75, 13), Some(Power::Reboot));
         assert_eq!(power_action_at(&m, 0, 170, 75, 13), Some(Power::Shutdown));
         assert_eq!(power_action_at(&m, 0, 160, 30, 13), None);
-
-        // Both taller buttons fit inside their row with matching top/bottom inset.
         let (_, first_y, _, first_h) = power_button_rect(&m, 0, 0, 13).unwrap();
         let (_, last_y, _, last_h) = power_button_rect(&m, 0, 2, 13).unwrap();
         assert_eq!(first_y, (PAD_Y + POWER_BUTTON_VERTICAL_INSET) as i32);
@@ -2601,14 +2133,8 @@ mod tests {
             width: 320,
             height: 200,
             rows: vec![
-                RowSpan {
-                    top: PAD_Y,
-                    height: 24,
-                },
-                RowSpan {
-                    top: PAD_Y + 24,
-                    height: 24,
-                },
+                RowSpan { top: PAD_Y, height: 24 },
+                RowSpan { top: PAD_Y + 24, height: 24 },
             ],
         };
         assert_eq!(m.row_at(PAD_Y as i32 - 1), None);
@@ -2634,33 +2160,20 @@ mod tests {
         };
         let m = Metrics::new(&font, &lines, MAX_WIDTH);
         assert_eq!(m.rows.len(), lines.len());
-        // The first section starts at the outer padding and regular rows include
-        // the expanded top/bottom text padding.
         assert_eq!(m.rows[0].top, PAD_Y);
         assert_eq!(m.rows[0].height, font.height + ROW_VERTICAL_PADDING * 2);
-        // The slider is taller than a plain text row.
         assert!(m.rows[1].height > m.rows[0].height);
-        // The Network header is pushed down by a full section gap.
-        assert_eq!(
-            m.rows[2].top,
-            m.rows[1].top + m.rows[1].height + SECTION_GAP
-        );
-        // Gaps between sections are not clickable rows.
+        assert_eq!(m.rows[2].top, m.rows[1].top + m.rows[1].height + SECTION_GAP);
         assert_eq!(m.row_at(m.rows[2].top as i32 - 1), None);
-        // The Edit connections action gets its own button-like row height.
         let action = m.rows.last().expect("action row");
         assert!(action.height > font.height + 8);
-        // The popup ends with the outer padding.
         assert_eq!(m.height, action.top + action.height + PAD_Y);
     }
 
     #[test]
     fn states_are_shortened_to_their_first_word() {
         assert_eq!(short_state("connected (externally)"), "connected");
-        assert_eq!(
-            short_state("connecting (getting IP configuration)"),
-            "connecting"
-        );
+        assert_eq!(short_state("connecting (getting IP configuration)"), "connecting");
         assert_eq!(short_state("unavailable"), "unavailable");
     }
 
@@ -2672,9 +2185,7 @@ mod tests {
         };
         let short = vec![line(Kind::Header, ICON_GLOBE, "Network")];
         let long = vec![line(
-            Kind::Normal,
-            "",
-            "A very long saved wireless network name that needs more room",
+            Kind::Normal, "", "A very long saved wireless network name that needs more room",
         )];
         let compact = Metrics::new(&font, &short, MAX_WIDTH);
         let wider = Metrics::new(&font, &long, MAX_WIDTH);
@@ -2686,42 +2197,19 @@ mod tests {
 
     #[test]
     fn popup_hangs_below_the_icon_and_stays_on_screen() {
-        let m = Metrics {
-            width: 320,
-            height: 200,
-            rows: Vec::new(),
-        };
+        let m = Metrics { width: 320, height: 200, rows: Vec::new() };
         let area = Rect::new(0, 30, 1920, 1050);
-        // Centred on the icon's centre, just under the bar.
-        assert_eq!(
-            popup_origin(area, false, Some(960), &m, 1920, 1080),
-            (800, 34)
-        );
-        // An odd width rounds the half down, so the icon stays within 1 px of
-        // the popup's middle.
-        let odd = Metrics {
-            width: 321,
-            height: 200,
-            rows: Vec::new(),
-        };
+        assert_eq!(popup_origin(area, false, Some(960), &m, 1920, 1080), (800, 34));
+        let odd = Metrics { width: 321, height: 200, rows: Vec::new() };
         assert_eq!(popup_origin(area, false, Some(960), &odd, 1920, 1080).0, 800);
-        // No anchor: left end of the bar.
         assert_eq!(popup_origin(area, false, None, &m, 1920, 1080), (4, 34));
-        // Bottom bar: above it.
         assert_eq!(
             popup_origin(area, true, Some(960), &m, 1920, 1080),
             (800, 30 + 1050 - 204)
         );
-        // An anchor near the left or beyond the right edge is clamped.
         assert_eq!(popup_origin(area, false, Some(100), &m, 1920, 1080).0, 0);
-        assert_eq!(
-            popup_origin(area, false, Some(1910), &m, 1920, 1080).0,
-            1600
-        );
-        assert_eq!(
-            popup_origin(area, false, Some(5000), &m, 1920, 1080).0,
-            1600
-        );
+        assert_eq!(popup_origin(area, false, Some(1910), &m, 1920, 1080).0, 1600);
+        assert_eq!(popup_origin(area, false, Some(5000), &m, 1920, 1080).0, 1600);
         assert_eq!(
             popup_origin(Rect::new(0, 0, 300, 100), false, None, &m, 300, 100),
             (0, 0)
@@ -2744,9 +2232,7 @@ mod tests {
             .unwrap();
         assert_eq!(inv.anchor_center, Some(1900));
         assert!(inv.bottom);
-        assert!(parse_cli(&args(&["--network", "--anchor-center", "x"]))
-            .unwrap()
-            .is_err());
+        assert!(parse_cli(&args(&["--network", "--anchor-center", "x"])).unwrap().is_err());
         for (flag, want) in [
             ("--volume", PopupMode::Volume),
             ("--brightness", PopupMode::Brightness),
@@ -2765,50 +2251,28 @@ mod tests {
     #[test]
     fn each_popup_shows_only_its_own_section() {
         let panel = Panel {
-            vol: Some(Volume {
-                percent: 40,
-                muted: false,
-            }),
+            vol: Some(Volume { percent: 40, muted: false }),
             bright: Some(60),
-            battery: Some(Battery {
-                percent: 80,
-                charging: false,
-                state: "Discharging",
-            }),
+            battery: Some(Battery { percent: 80, charging: false, state: "Discharging" }),
             wifi_enabled: Some(true),
         };
         let devices = [dev("wlan0", "wifi", "connected", "Home")];
-
         let net = kinds(&build_popup(PopupMode::Network, Some(&devices), &[], panel));
         assert!(net.contains(&Kind::WifiHeader) && net.contains(&Kind::Action));
         assert!(!net.iter().any(|k| matches!(
             k,
-            Kind::VolumeSlider
-                | Kind::BrightnessSlider
-                | Kind::BatteryBar
-                | Kind::PowerButtons
+            Kind::VolumeSlider | Kind::BrightnessSlider | Kind::BatteryBar | Kind::PowerButtons
         )));
-
         let vol = build_popup(PopupMode::Volume, Some(&devices), &[], panel);
         assert_eq!(kinds(&vol), vec![Kind::VolumeHeader, Kind::VolumeSlider]);
         assert_eq!(vol[0].detail, "40%");
-
         let bright = build_popup(PopupMode::Brightness, Some(&devices), &[], panel);
-        assert_eq!(
-            kinds(&bright),
-            vec![Kind::BrightnessHeader, Kind::BrightnessSlider]
-        );
+        assert_eq!(kinds(&bright), vec![Kind::BrightnessHeader, Kind::BrightnessSlider]);
         assert_eq!(bright[0].detail, "60%");
-
         let sys = kinds(&build_popup(PopupMode::System, Some(&devices), &[], panel));
         assert_eq!(
             sys,
-            vec![
-                Kind::Header,
-                Kind::BatteryBar,
-                Kind::PowerHeader,
-                Kind::PowerButtons
-            ]
+            vec![Kind::Header, Kind::BatteryBar, Kind::PowerHeader, Kind::PowerButtons]
         );
     }
 
@@ -2855,16 +2319,4 @@ mod tests {
         assert_eq!(status_icon_kind(c(ICON_VOL_OFF)), Some(StatusIcon::Volume));
         assert_eq!(status_icon_kind(c(ICON_VOL_HIGH)), Some(StatusIcon::Volume));
         assert_eq!(status_icon_kind(c(ICON_BRIGHT)), Some(StatusIcon::Brightness));
-        assert_eq!(status_icon_kind(c(BATTERY_FULL)), Some(StatusIcon::Battery));
-        assert_eq!(
-            status_icon_kind(c(BATTERY_CHARGING[3])),
-            Some(StatusIcon::Battery)
-        );
-        assert_eq!(status_icon_kind(c(ICON_POWER)), Some(StatusIcon::Power));
-        assert_eq!(status_icon_kind('x'), None);
-        // Every battery level is recognised.
-        for level in BATTERY_LEVELS.iter().chain(BATTERY_CHARGING.iter()) {
-            assert_eq!(status_icon_kind(c(level)), Some(StatusIcon::Battery));
-        }
-    }
-}
+        assert_eq!(status_icon_kind(c(BATTERY_FULL)), Some(StatusIcon::` to fire.

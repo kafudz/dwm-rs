@@ -9,20 +9,19 @@ use tracing_subscriber::EnvFilter;
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
 
-    // The WM launches this same executable as a short-lived menu child. It
-    // stays pure Rust and needs no external dmenu binary.
+    // The WM launches this same executable as short-lived popup children, so
+    // no external dmenu / zenity / yad binary is ever required.
     if let Some(invocation) = menu::parse_cli(&args) {
         return menu::run(invocation?);
     }
-    // Same idea for the clock's month-calendar popup.
     if let Some(invocation) = calendar::parse_cli(&args) {
         return calendar::run(invocation?);
     }
-    // Network, volume, brightness and battery/power each get their own popup.
     if let Some(parsed) = network::parse_cli(&args) {
         let (mode, invocation) = parsed?;
         return network::run(mode, invocation);
     }
+
     if !args.is_empty() {
         eprintln!("ignoring unknown dwm-rs arguments: {}", args.join(" "));
     }
