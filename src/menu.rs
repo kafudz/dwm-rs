@@ -17,8 +17,9 @@ use anyhow::{anyhow, Result};
 use x11rb::connection::Connection;
 use x11rb::image::Image;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
-    GrabMode, GrabStatus, InputFocus, PropMode, StackMode, Window, WindowClass,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, CreateGCAux,
+    CreateWindowAux, EventMask, Gcontext, GrabMode, GrabStatus, InputFocus, PropMode, StackMode,
+    Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -1320,6 +1321,61 @@ impl<'a> PopupSession<'a> {
         // If flushing fails, `session` is dropped and releases both grabs.
         conn.flush()?;
         Ok(session)
+    }
+}
+
+/// Closes a popup when the user switches workspace.
+///
+/// dwm-rs publishes the tag set shown on every monitor in
+/// `_DWM_RS_SELECTED_TAGS` on the root window. The popup watches it itself, so
+/// it goes away on a workspace change even if the window manager could not
+/// stop it.
+pub(crate) struct WorkspaceWatch {
+    root: Window,
+    atom: Atom,
+    last: Vec<u32>,
+}
+
+impl WorkspaceWatch {
+    pub(crate) fn new(conn: &RustConnection, root: Window) -> Option<Self> {
+        let atom = conn
+            .intern_atom(false, b"_DWM_RS_SELECTED_TAGS")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        conn.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .ok()?;
+        let last = Self::read(conn, root, atom);
+        Some(Self { root, atom, last })
+    }
+
+    fn read(conn: &RustConnection, root: Window, atom: Atom) -> Vec<u32> {
+        conn.get_property(false, root, atom, AtomEnum::CARDINAL, 0, 64)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| reply.value32().map(|values| values.collect()))
+            .unwrap_or_default()
+    }
+
+    /// Whether `event` reports a different set of visible workspaces than the
+    /// one the popup was opened on. Rewrites of the same value are ignored.
+    pub(crate) fn changed(&mut self, conn: &RustConnection, event: &Event) -> bool {
+        let Event::PropertyNotify(e) = event else {
+            return false;
+        };
+        if e.window != self.root || e.atom != self.atom {
+            return false;
+        }
+        let now = Self::read(conn, self.root, self.atom);
+        if now == self.last {
+            return false;
+        }
+        self.last = now;
+        true
     }
 }
 

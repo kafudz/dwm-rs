@@ -28,7 +28,7 @@ use crate::calendar::{parse_args, CalendarInvocation};
 use crate::config::DEFAULT_CONFIG;
 use crate::font::FontSet;
 use crate::keys::KeyMap;
-use crate::menu::{keymap, mix, round_corners, PopupSession};
+use crate::menu::{keymap, mix, round_corners, PopupSession, WorkspaceWatch};
 use crate::util::Rect;
 
 const NET_WM_CLASS: &[u8] = b"dwm-rs-network\0dwm-rs-network\0";
@@ -1550,6 +1550,7 @@ fn popup_loop(
     devices: Option<&[Device]>,
     panel: &mut Panel,
     root_depth: u8,
+    mut watch: Option<WorkspaceWatch>,
 ) -> Result<Option<PopupAction>> {
     let (tx0, tx1) = track_bounds(m);
     let icon_edge = (PAD + ICON_COL) as i32;
@@ -1568,7 +1569,14 @@ fn popup_loop(
             root_depth,
         )?;
         conn.flush()?;
-        match conn.wait_for_event()? {
+        let event = conn.wait_for_event()?;
+        if watch
+            .as_mut()
+            .is_some_and(|watch| watch.changed(conn, &event))
+        {
+            return Ok(None);
+        }
+        match event {
             Event::MotionNotify(e) => {
                 if let Some(target) = dragging {
                     apply_target(
@@ -1801,6 +1809,7 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
     )?;
 
     let map = keymap(&conn)?;
+    let watch = WorkspaceWatch::new(&conn, screen.root);
     let result = {
         let _session = PopupSession::acquire(
             &conn,
@@ -1819,6 +1828,7 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
             devices.as_deref(),
             &mut panel,
             screen.root_depth,
+            watch,
         )
     };
 

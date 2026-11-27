@@ -33,7 +33,7 @@ use crate::clock::date_output;
 use crate::config::DEFAULT_CONFIG;
 use crate::font::FontSet;
 use crate::keys::KeyMap;
-use crate::menu::{keymap, mix, parse_rect, PopupSession};
+use crate::menu::{keymap, mix, parse_rect, PopupSession, WorkspaceWatch};
 use crate::util::Rect;
 
 const CAL_WM_CLASS: &[u8] = b"dwm-rs-calendar\0dwm-rs-calendar\0";
@@ -720,6 +720,7 @@ fn calendar_loop(
     mut weather: Weather,
     weather_rx: Receiver<Weather>,
     root_depth: u8,
+    mut watch: Option<WorkspaceWatch>,
 ) -> Result<()> {
     let today = today();
     let home = View {
@@ -765,6 +766,12 @@ fn calendar_loop(
         let Some(event) = event else {
             continue;
         };
+        if watch
+            .as_mut()
+            .is_some_and(|watch| watch.changed(conn, &event))
+        {
+            break;
+        }
         match event {
             Event::KeyPress(e) => {
                 let sym = map.lookup(e.detail, 0).unwrap_or(0);
@@ -884,6 +891,7 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
     )?;
 
     let map = keymap(&conn)?;
+    let watch = WorkspaceWatch::new(&conn, screen.root);
     let result = {
         let _session = PopupSession::acquire(
             &conn,
@@ -900,6 +908,7 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
             weather,
             weather_rx,
             screen.root_depth,
+            watch,
         )
     };
     result
