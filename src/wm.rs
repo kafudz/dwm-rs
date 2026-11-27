@@ -615,20 +615,16 @@ impl Wm {
         self.focused.filter(|&k| self.clients.contains(k))
     }
 
-    /// Upstream's `attachaside()`: insert a client next to the first tiled
-    /// client sharing one of its tags, or at the head when there is none.
-    pub(crate) fn attach_client(&mut self, key: usize, mon_idx: usize, tags: u32) {
-        let clients = &self.clients;
+    /// Add a client at the end of the tiling order, so windows appear in the
+    /// order they were opened: the spiral layout puts the first one on the
+    /// left, the second to its right, and so on. It still goes on top of the
+    /// focus stack.
+    pub(crate) fn attach_client(&mut self, key: usize, mon_idx: usize) {
         let Some(mon) = self.monitors.get_mut(mon_idx) else {
             return;
         };
         mon.detach(key);
-        let pos = mon.clients.iter().position(|&k| {
-            clients
-                .get(k)
-                .is_some_and(|c| !c.is_floating && c.tags & tags != 0)
-        });
-        mon.clients.insert(pos.map_or(0, |p| p + 1), key);
+        mon.clients.push(key);
         mon.stack.insert(0, key);
     }
 
@@ -755,7 +751,7 @@ impl Wm {
         }
 
         if mon_idx < self.monitors.len() {
-            self.attach_client(key, mon_idx, tags);
+            self.attach_client(key, mon_idx);
         }
         self.update_window_type(key);
         self.update_wm_hints(key);
@@ -1164,8 +1160,7 @@ impl Wm {
         self.clients[key].monitor = new;
         // Upstream `sendmon()` adopts the destination monitor's active tags.
         self.clients[key].tags = self.monitors[new].selected_tags;
-        let tags = self.clients[key].tags;
-        self.attach_client(key, new, tags);
+        self.attach_client(key, new);
         self.update_client_desktop(key);
         self.focused_monitor = new;
         self.arrange(old);
@@ -1184,6 +1179,9 @@ impl Wm {
         if mask == old {
             return;
         }
+        // The calendar/network popups belong to the workspace they were opened
+        // on; leaving it must not carry them along.
+        self.stop_popup_child();
         let mon = &mut self.monitors[idx];
         mon.selected_tagset ^= 1;
         std::mem::swap(&mut mon.selected_tags, &mut mon.previous_tags);
@@ -1226,6 +1224,7 @@ impl Wm {
             return;
         }
         mon.selected_tags = new;
+        self.stop_popup_child();
         self.apply_tag_settings(idx);
         self.focus_visible();
         self.arrange(idx);
