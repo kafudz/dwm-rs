@@ -63,10 +63,10 @@ pub struct Config {
     /// click outside them, such as a menu window of your own. Empty by default.
     pub dismiss_classes: &'static [&'static str],
     pub layouts: &'static [LayoutKind],
-    /// Share of the remaining space each window of the spiral layout takes
-    /// (0.50 is the classic Fibonacci halving).
+    /// Share of the width taken by the left column of the clockwise layout
+    /// (0.50 gives equal columns).
     pub master_factor: f32,
-    /// Kept for per-tag state and `IncNmMaster`; the spiral layout ignores it.
+    /// Kept for per-tag state and `IncNmMaster`; the clockwise layout ignores it.
     pub master_count: usize,
     pub resize_hints: bool,
     pub lock_fullscreen: bool,
@@ -340,7 +340,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     ],
     dismiss_classes: &[],
     layouts: &[
-        LayoutKind::Spiral,
+        LayoutKind::Clockwise,
         LayoutKind::Floating,
         LayoutKind::Monocle,
     ],

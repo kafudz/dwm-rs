@@ -78,14 +78,14 @@ impl Monitor {
             selected_tags: 1,
             previous_tags: 1,
             selected_tagset: 0,
-            layout_slots: [LayoutKind::Spiral, LayoutKind::Monocle],
+            layout_slots: [LayoutKind::Clockwise, LayoutKind::Monocle],
             selected_layout: 0,
             master_count: 1,
             master_factor: 0.50,
             pertag: [TagSettings {
                 master_count: 1,
                 master_factor: 0.50,
-                layout_slots: [LayoutKind::Spiral, LayoutKind::Monocle],
+                layout_slots: [LayoutKind::Clockwise, LayoutKind::Monocle],
                 selected_layout: 0,
                 showbar: true,
             }; NUM_TAGS + 1],
@@ -254,7 +254,7 @@ mod tests {
         m.selected_tags = 1 << 1;
         m.switch_tag_settings();
         assert_eq!(m.master_count, 1);
-        assert_eq!(m.layout(), LayoutKind::Spiral);
+        assert_eq!(m.layout(), LayoutKind::Clockwise);
         m.master_factor = 0.7;
         m.showbar = false;
         // Back on tag 1 everything is as it was left, including the bar.

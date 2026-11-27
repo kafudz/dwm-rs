@@ -635,8 +635,8 @@ impl Wm {
     }
 
     /// Add a client at the end of the tiling order, so windows appear in the
-    /// order they were opened: the spiral layout puts the first one on the
-    /// left, the second to its right, and so on. It still goes on top of the
+    /// order they were opened: the clockwise layout puts the first one on
+    /// the left, the second to its right, and so on. It still goes on top of the
     /// focus stack.
     pub(crate) fn attach_client(&mut self, key: usize, mon_idx: usize) {
         let Some(mon) = self.monitors.get_mut(mon_idx) else {
@@ -2929,12 +2929,12 @@ mod tests {
     #[test]
     fn next_layout_cycles_every_configured_layout() {
         let layouts = [
-            LayoutKind::Spiral,
+            LayoutKind::Clockwise,
             LayoutKind::Floating,
             LayoutKind::Monocle,
         ];
         assert_eq!(
-            next_layout_kind(&layouts, LayoutKind::Spiral),
+            next_layout_kind(&layouts, LayoutKind::Clockwise),
             LayoutKind::Floating
         );
         assert_eq!(
@@ -2943,7 +2943,7 @@ mod tests {
         );
         assert_eq!(
             next_layout_kind(&layouts, LayoutKind::Monocle),
-            LayoutKind::Spiral
+            LayoutKind::Clockwise
         );
     }
 

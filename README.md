@@ -28,7 +28,7 @@ Start your session with `startx` or via your display manager.
 
 ## Features
 
-* **Layouts:** Fibonacci spiral (default), Monocle, Floating, with `pertag` support. Windows spiral inwards: left, top, right, bottom, ... and `Mod+h` / `Mod+l` change the split ratio.
+* **Layouts:** Clockwise (default), Monocle, Floating, with `pertag` support. The clockwise layout places windows in the order they open: left, right, below right, below left, and so on. `Mod+h` / `Mod+l` change the column width.
 * **Multi-monitor:** RandR hotplug and per-monitor tags.
 * **Systray:** Native XEmbed system tray.
 * **Menu:** Built-in application/command launcher (no `dmenu` required).

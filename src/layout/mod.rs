@@ -1,6 +1,6 @@
 //! Layout algorithms. Geometry calculation is pure and independently testable.
 
-pub mod fibonacci;
+pub mod clockwise;
 pub mod floating;
 pub mod monocle;
 
@@ -12,9 +12,9 @@ use crate::util::Rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutKind {
-    /// Nerd Font glyph plus `S` — Fibonacci spiral: every window takes a share
-    /// of the space left by the previous one, turning a quarter each time.
-    Spiral,
+    /// Nerd Font glyph plus `C` — two columns filled clockwise: left, right,
+    /// below right, below left, and so on.
+    Clockwise,
     /// Nerd Font glyph plus `F` — clients keep their own geometry.
     Floating,
     /// Nerd Font glyph plus `M` — one maximised client at a time.
@@ -26,7 +26,7 @@ impl LayoutKind {
     /// NOTE: restore your original glyph codepoints here; upload stripped them.
     pub const fn symbol(self) -> &'static str {
         match self {
-            Self::Spiral => "  S",
+            Self::Clockwise => "  C",
             Self::Floating => "  F",
             Self::Monocle => "  M",
         }
@@ -72,7 +72,7 @@ pub fn arrange(ctx: &LayoutContext<'_>) -> Vec<(usize, Rect)> {
     let rects = match ctx.monitor.layout() {
         // Tiled rectangles describe the available area; the border is part of
         // the client window's X geometry, so it is subtracted here.
-        LayoutKind::Spiral => fibonacci::spiral_rects(area, count, ctx.monitor.master_factor)
+        LayoutKind::Clockwise => clockwise::clockwise_rects(area, count, ctx.monitor.master_factor)
             .into_iter()
             .map(|r| r.inset_border(ctx.border_px))
             .collect(),
@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn symbols_match_upstream() {
-        assert_eq!(LayoutKind::Spiral.symbol(), "  S");
+        assert_eq!(LayoutKind::Clockwise.symbol(), "  C");
         assert_eq!(LayoutKind::Floating.symbol(), "  F");
         assert_eq!(LayoutKind::Monocle.symbol(), "  M");
     }
