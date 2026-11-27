@@ -96,10 +96,7 @@ fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<O
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            "command stdout pipe was not created",
-        ));
+        return Err(io::Error::other("command stdout pipe was not created"));
     };
     let reader = thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -374,7 +371,7 @@ fn read_wifi_enabled() -> Option<bool> {
     parse_wifi_radio_state(&nmcli(&["-t", "radio", "wifi"])?)
 }
 
-fn wifi_interface<'a>(devices: Option<&'a [Device]>) -> Option<&'a str> {
+fn wifi_interface(devices: Option<&[Device]>) -> Option<&str> {
     // Unwrap the optional slice once. Calling `.iter()` on `Option<&[Device]>`
     // iterates the option itself (yielding `&&[Device]`), not its devices.
     let devices = devices?;
@@ -1128,15 +1125,15 @@ pub enum StatusIcon {
 
 /// Which status icon a bar glyph is. `None` for any other character.
 pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
-    let is = |icon: &str| icon.chars().next() == Some(c);
+    let is = |icon: &str| icon.starts_with(c);
     if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE]
         .iter()
-        .any(|i| is(*i))
+        .any(|i| is(i))
     {
         Some(StatusIcon::Network)
     } else if [ICON_VOL_OFF, ICON_VOL_LOW, ICON_VOL_MID, ICON_VOL_HIGH]
         .iter()
-        .any(|i| is(*i))
+        .any(|i| is(i))
     {
         Some(StatusIcon::Volume)
     } else if is(ICON_BRIGHT) {
@@ -1145,7 +1142,7 @@ pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
         .iter()
         .chain(BATTERY_CHARGING.iter())
         .chain([BATTERY_FULL, BATTERY_CHARGING_FULL].iter())
-        .any(|i| is(*i))
+        .any(|i| is(i))
     {
         Some(StatusIcon::Battery)
     } else if is(ICON_POWER) {
@@ -1229,8 +1226,7 @@ impl Metrics {
             y + PAD_Y
         };
         let width = Self::content_width(font, lines)
-            .max(MIN_WIDTH)
-            .min(MAX_WIDTH)
+            .clamp(MIN_WIDTH, MAX_WIDTH)
             .min(available_width.max(1));
         Self {
             width,
