@@ -2211,7 +2211,7 @@ mod tests {
         // 11px height is centered on the horizontal track's 1px centreline.
         for y in 0..h {
             for x in 0..w {
-                let is_handle = x == 11 && (y == 0..=10).contains(&y);
+                let is_handle = x == 11 && (0..=10).contains(&y);
                 let is_track = y == 5 && (2..21).contains(&x);
                 if is_handle {
                     assert_eq!(interactive[(y * w + x) as usize], 0x33_3333);
