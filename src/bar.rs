@@ -39,9 +39,9 @@ pub const STATUS_GAP: u32 = 6;
 
 /// Side length of one compact status icon cell, in pixels. Fixed so every
 /// status glyph is rendered at exactly the same size.
-const STATUS_ICON_BOX: u32 = 16;
-/// Compact spacing between adjacent status/system icon cells.
-const STATUS_ICON_GAP: u32 = 5;
+const STATUS_ICON_BOX: u32 = 14;
+/// Spacing between adjacent status/system icon cells.
+const STATUS_ICON_GAP: u32 = 25;
 /// Small leading inset before the status/system icon cluster.
 const STATUS_ICON_LEFT_PAD: u32 = 2;
 
@@ -877,14 +877,14 @@ mod tests {
 
     #[test]
     fn all_bar_icons_are_lifted_two_pixels_and_clamped() {
-        // For a 32 px bar, 16 px glyphs start 2 px above the mathematical
-        // centre. Clock, network, volume, brightness, battery, and power icons
-        // share this calculation. Short bars clamp the offset to zero.
-        assert_eq!(centered_icon_y(32, 16), 8);
-        assert_eq!(bar_icon_y(32, 16), 6);
+        // For a 32 px bar, 14 px status glyphs start 2 px above the
+        // mathematical centre (7). The 16 px clock glyph starts at 6.
+        // Short bars clamp the offset to zero.
+        assert_eq!(centered_icon_y(32, STATUS_ICON_BOX), 9);
+        assert_eq!(bar_icon_y(32, STATUS_ICON_BOX), 7);
         assert_eq!(clock_icon_y(32), 6);
-        assert_eq!(bar_icon_y(33, 16), 6);
-        assert_eq!(bar_icon_y(31, 16), 5);
+        assert_eq!(bar_icon_y(33, STATUS_ICON_BOX), 7);
+        assert_eq!(bar_icon_y(31, STATUS_ICON_BOX), 6);
         assert_eq!(bar_icon_y(8, 8), 0);
         assert_eq!(bar_icon_y(1, 1), 0);
         assert_eq!(bar_icon_y(0, 1), 0);
@@ -892,8 +892,8 @@ mod tests {
 
     #[test]
     fn status_icon_geometry_matches_compact_bar_spec() {
-        assert_eq!(STATUS_ICON_BOX, 16);
-        assert_eq!(STATUS_ICON_GAP, 5);
+        assert_eq!(STATUS_ICON_BOX, 14);
+        assert_eq!(STATUS_ICON_GAP, 25);
         assert_eq!(STATUS_ICON_LEFT_PAD, 2);
     }
 
