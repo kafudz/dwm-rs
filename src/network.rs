@@ -2313,12 +2313,33 @@ mod tests {
     #[test]
     fn bar_glyphs_map_to_their_status_icon() {
         let c = |s: &str| s.chars().next().unwrap();
+
         assert_eq!(status_icon_kind(c(ICON_WIFI)), Some(StatusIcon::Network));
         assert_eq!(status_icon_kind(c(ICON_WIRED)), Some(StatusIcon::Network));
         assert_eq!(status_icon_kind(c(ICON_OFFLINE)), Some(StatusIcon::Network));
+
         assert_eq!(status_icon_kind(c(ICON_VOL_OFF)), Some(StatusIcon::Volume));
         assert_eq!(status_icon_kind(c(ICON_VOL_HIGH)), Some(StatusIcon::Volume));
+
         assert_eq!(status_icon_kind(c(ICON_BRIGHT)), Some(StatusIcon::Brightness));
-        assert_eq!(status_icon_kind(c(BATTERY_FULL)), Some(StatusIcon::BatteryFull));
+
+        // `BatteryFull` is an icon constant, not a StatusIcon variant.
+        // The popup/bar classifies all battery glyphs as `StatusIcon::Battery`.
+        assert_eq!(status_icon_kind(c(BATTERY_FULL)), Some(StatusIcon::Battery));
+        assert_eq!(
+            status_icon_kind(c(BATTERY_CHARGING_FULL)),
+            Some(StatusIcon::Battery)
+        );
+        assert_eq!(
+            status_icon_kind(c(BATTERY_CHARGING[3])),
+            Some(StatusIcon::Battery)
+        );
+
+        assert_eq!(status_icon_kind(c(ICON_POWER)), Some(StatusIcon::Power));
+        assert_eq!(status_icon_kind('x'), None);
+
+        for level in BATTERY_LEVELS.iter().chain(BATTERY_CHARGING.iter()) {
+            assert_eq!(status_icon_kind(c(level)), Some(StatusIcon::Battery));
+        }
     }
 }
