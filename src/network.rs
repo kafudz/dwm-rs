@@ -9,6 +9,7 @@
 //! `dwm-rs --network` (status, Wi-Fi, connection editor), `--volume`,
 //! `--brightness`, and `--system` (battery and power buttons).
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Read};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -467,19 +468,21 @@ pub fn read_volume() -> Option<Volume> {
     parse_volume(&volume, &mute)
 }
 
-fn set_volume(percent: u32) {
+fn set_volume(percent: u32) -> bool {
     let arg = format!("{}%", percent.min(100));
-    let _ = status_with_timeout(
+    status_with_timeout(
         Command::new("pactl").args(["set-sink-volume", "@DEFAULT_SINK@", &arg]),
-        READ_COMMAND_TIMEOUT,
-    );
+        ACTION_COMMAND_TIMEOUT,
+    )
+    .is_ok_and(|status| status.success())
 }
 
-fn toggle_mute() {
-    let _ = status_with_timeout(
+fn toggle_mute() -> bool {
+    status_with_timeout(
         Command::new("pactl").args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"]),
-        READ_COMMAND_TIMEOUT,
-    );
+        ACTION_COMMAND_TIMEOUT,
+    )
+    .is_ok_and(|status| status.success())
 }
 
 /// Volume for an x coordinate on the slider track, 0..=100.
@@ -574,12 +577,13 @@ pub fn read_brightness() -> Option<u32> {
     .and_then(|text| parse_brightness(&text))
 }
 
-fn set_brightness(percent: u32) {
+fn set_brightness(percent: u32) -> bool {
     let arg = format!("{percent}%");
-    let _ = status_with_timeout(
+    status_with_timeout(
         Command::new("brightnessctl").args(["set", &arg]),
-        READ_COMMAND_TIMEOUT,
-    );
+        ACTION_COMMAND_TIMEOUT,
+    )
+    .is_ok_and(|status| status.success())
 }
 
 /// Current network icon, then the volume icon, for the bar. One label, one
@@ -898,6 +902,54 @@ fn line_detail(
     }
 }
 
+/// Header percentage for volume. Keep the number visible even when muted so
+/// wheel and drag actions still show their effect.
+fn volume_detail(v: Volume) -> String {
+    if v.muted {
+        format!("{}% \u{b7} Muted", v.percent)
+    } else {
+        format!("{}%", v.percent)
+    }
+}
+
+/// Header percentage for brightness.
+fn brightness_detail(percent: u32) -> String {
+    format!("{percent}%")
+}
+
+/// Icon for a header whose state can change while the popup is open.
+fn live_icon(l: &Line, panel: &Panel) -> &'static str {
+    match l.kind {
+        Kind::VolumeHeader => panel.vol.map_or(l.icon, volume_icon),
+        _ => l.icon,
+    }
+}
+
+/// Detail text for a header, read from live panel state instead of the frozen
+/// popup line so percentages update without reopening the popup.
+fn live_detail<'a>(l: &'a Line, panel: &Panel) -> Cow<'a, str> {
+    match l.kind {
+        Kind::VolumeHeader => panel
+            .vol
+            .map(volume_detail)
+            .map_or_else(|| Cow::Borrowed(l.detail.as_str()), Cow::Owned),
+        Kind::BrightnessHeader => panel
+            .bright
+            .map(brightness_detail)
+            .map_or_else(|| Cow::Borrowed(l.detail.as_str()), Cow::Owned),
+        _ => Cow::Borrowed(&l.detail),
+    }
+}
+
+/// Reserve enough width for the longest detail a header can show.
+fn reserved_detail(l: &Line) -> &str {
+    match l.kind {
+        Kind::VolumeHeader => "100% \u{b7} Muted",
+        Kind::BrightnessHeader => "100%",
+        _ => &l.detail,
+    }
+}
+
 /// `nmcli` states carry detail in parentheses; the popup shows the first word.
 fn short_state(state: &str) -> &str {
     state.split(' ').next().unwrap_or(state)
@@ -920,16 +972,11 @@ pub enum PopupMode {
 
 fn push_volume(lines: &mut Vec<Line>, panel: Panel) {
     if let Some(v) = panel.vol {
-        let detail = if v.muted {
-            "Muted".to_owned()
-        } else {
-            format!("{}%", v.percent)
-        };
         lines.push(line_detail(
             Kind::VolumeHeader,
             volume_icon(v),
             "Volume",
-            detail,
+            volume_detail(v),
         ));
         lines.push(line(Kind::VolumeSlider, "", ""));
     }
@@ -941,7 +988,7 @@ fn push_brightness(lines: &mut Vec<Line>, panel: Panel) {
             Kind::BrightnessHeader,
             ICON_BRIGHT,
             "Brightness",
-            format!("{p}%"),
+            brightness_detail(p),
         ));
         lines.push(line(Kind::BrightnessSlider, "", ""));
     }
@@ -1245,10 +1292,11 @@ impl Metrics {
             } else {
                 PAD.saturating_add(ICON_COL)
             };
-            let detail_width = if l.detail.is_empty() {
+            let detail = reserved_detail(l);
+            let detail_width = if detail.is_empty() {
                 0
             } else {
-                font.text_width(&l.detail).saturating_add(DETAIL_GAP)
+                font.text_width(detail).saturating_add(DETAIL_GAP)
             };
             let required = text_x
                 .saturating_add(font.text_width(&l.text))
@@ -1310,8 +1358,11 @@ fn apply_target(panel: &mut Panel, target: Target, percent: u32) {
             if let Some(v) = panel.vol.as_mut() {
                 let percent = percent.min(100);
                 if v.percent != percent {
-                    set_volume(percent);
-                    v.percent = percent;
+                    if set_volume(percent) {
+                        v.percent = percent;
+                    } else if let Some(actual) = read_volume() {
+                        *v = actual;
+                    }
                 }
             }
         }
@@ -1320,8 +1371,11 @@ fn apply_target(panel: &mut Panel, target: Target, percent: u32) {
                 // Never let the slider black out the screen.
                 let percent = percent.clamp(5, 100);
                 if *b != percent {
-                    set_brightness(percent);
-                    *b = percent;
+                    if set_brightness(percent) {
+                        *b = percent;
+                    } else if let Some(actual) = read_brightness() {
+                        *b = actual;
+                    }
                 }
             }
         }
@@ -1601,19 +1655,17 @@ fn draw(
             round_corners(&mut pixels, w, h, rx, ry, row_w, rh, bg);
         }
         let y = top + (row_h.saturating_sub(font.height) / 2) as i32 - 1;
-        if !l.icon.is_empty() {
-            font.draw_text_at(&mut pixels, w, h, PAD as i32, y, ICON_COL, 0, l.icon, fg);
+        let icon = live_icon(l, &panel);
+        if !icon.is_empty() {
+            font.draw_text_at(&mut pixels, w, h, PAD as i32, y, ICON_COL, 0, icon, fg);
         }
         // Icon-less rows (text under a header) start at the left edge.
-        let x = if l.icon.is_empty() {
-            PAD as i32
-        } else {
-            text_x
-        };
-        let detail_w = if l.detail.is_empty() {
+        let x = if icon.is_empty() { PAD as i32 } else { text_x };
+        let detail = live_detail(l, &panel);
+        let detail_w = if detail.is_empty() {
             0
         } else {
-            font.text_width(&l.detail) + DETAIL_GAP
+            font.text_width(&detail) + DETAIL_GAP
         };
         let text_w = (right_edge - x).max(0) as u32;
         font.draw_text_at(
@@ -1627,8 +1679,8 @@ fn draw(
             &l.text,
             fg,
         );
-        if !l.detail.is_empty() {
-            let dw = font.text_width(&l.detail);
+        if !detail.is_empty() {
+            let dw = font.text_width(&detail);
             let detail_fg = if l.kind == Kind::Active {
                 mix(accent, colors.sel_fg, 0.75)
             } else {
@@ -1642,7 +1694,7 @@ fn draw(
                 y,
                 dw,
                 0,
-                &l.detail,
+                &detail,
                 detail_fg,
             );
         }
@@ -1747,10 +1799,14 @@ fn popup_loop(
                         }
                         Some(Kind::VolumeHeader) if x < icon_edge => {
                             pending_power = None;
-                            // Click on the speaker symbol: mute.
+                            // Click on the speaker symbol: mute. Keep the
+                            // displayed percentage in sync with the backend.
                             if let Some(v) = panel.vol.as_mut() {
-                                toggle_mute();
-                                v.muted = !v.muted;
+                                if toggle_mute() {
+                                    v.muted = !v.muted;
+                                } else if let Some(actual) = read_volume() {
+                                    *v = actual;
+                                }
                             }
                         }
                         Some(k @ (Kind::VolumeSlider | Kind::BrightnessSlider)) => {
@@ -2302,6 +2358,60 @@ mod tests {
             .any(|l| l.kind == Kind::VolumeHeader && l.detail == "30%"));
         let without = build_lines(None, &[], Panel::default());
         assert!(!without.iter().any(|l| l.kind == Kind::VolumeSlider));
+    }
+
+    #[test]
+    fn header_percentages_follow_live_panel_state() {
+        let volume_line = line_detail(
+            Kind::VolumeHeader,
+            volume_icon(Volume {
+                percent: 30,
+                muted: false,
+            }),
+            "Volume",
+            volume_detail(Volume {
+                percent: 30,
+                muted: false,
+            }),
+        );
+        let panel = Panel {
+            vol: Some(Volume {
+                percent: 65,
+                muted: true,
+            }),
+            bright: Some(45),
+            ..Panel::default()
+        };
+        assert_eq!(live_detail(&volume_line, &panel), "65% \u{b7} Muted");
+        assert_eq!(live_icon(&volume_line, &panel), ICON_VOL_OFF);
+
+        let brightness_line = line_detail(
+            Kind::BrightnessHeader,
+            ICON_BRIGHT,
+            "Brightness",
+            brightness_detail(30),
+        );
+        assert_eq!(live_detail(&brightness_line, &panel), "45%");
+        assert_eq!(reserved_detail(&volume_line), "100% \u{b7} Muted");
+        assert_eq!(reserved_detail(&brightness_line), "100%");
+    }
+
+    #[test]
+    fn muted_volume_detail_keeps_the_percentage_visible() {
+        assert_eq!(
+            volume_detail(Volume {
+                percent: 40,
+                muted: true,
+            }),
+            "40% \u{b7} Muted"
+        );
+        assert_eq!(
+            volume_detail(Volume {
+                percent: 40,
+                muted: false,
+            }),
+            "40%"
+        );
     }
 
     #[test]
