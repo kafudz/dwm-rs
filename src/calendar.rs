@@ -264,10 +264,13 @@ pub struct CalendarInvocation {
     /// Anchor to the bottom edge of the area (bar at the bottom of the screen).
     pub bottom: bool,
     /// Absolute x of the right edge of the bar item the popup belongs to
-    /// (`--anchor-right N`). Used by the network popup and by the power button,
-    /// which hangs the system popup below itself; the clock leaves it unset so
-    /// the calendar stays centred.
+    /// (`--anchor-right N`). Right-aligns the popup under that item; the clock
+    /// leaves it unset so the calendar stays centred.
     pub anchor_right: Option<i32>,
+    /// Absolute x of the centre of the bar icon a status popup belongs to
+    /// (`--anchor-center N`). The popup is centred under that point (kept on
+    /// screen), so it hangs exactly below the icon.
+    pub anchor_center: Option<i32>,
 }
 
 /// Parse `--calendar [--geometry x,y,w,h] [--bottom]`. `None` means the
@@ -283,6 +286,7 @@ pub(crate) fn parse_args(rest: &[String]) -> Result<CalendarInvocation> {
     let mut geometry = None;
     let mut bottom = false;
     let mut anchor_right = None;
+    let mut anchor_center = None;
     let mut i = 0;
     while i < rest.len() {
         let arg = rest[i].as_str();
@@ -301,6 +305,12 @@ pub(crate) fn parse_args(rest: &[String]) -> Result<CalendarInvocation> {
                 .ok_or_else(|| anyhow!("--anchor-right needs a pixel position"))?;
             anchor_right = Some(value.parse()?);
             i += 2;
+        } else if arg == "--anchor-center" {
+            let value = rest
+                .get(i + 1)
+                .ok_or_else(|| anyhow!("--anchor-center needs a pixel position"))?;
+            anchor_center = Some(value.parse()?);
+            i += 2;
         } else if arg == "--bottom" {
             bottom = true;
             i += 1;
@@ -312,6 +322,7 @@ pub(crate) fn parse_args(rest: &[String]) -> Result<CalendarInvocation> {
         geometry,
         bottom,
         anchor_right,
+        anchor_center,
     })
 }
 
@@ -1024,6 +1035,14 @@ mod tests {
         .unwrap();
         assert_eq!(inv.geometry, Some(Rect::new(0, 30, 1920, 1050)));
         assert!(inv.bottom);
+        assert_eq!(inv.anchor_center, None);
+        let inv = parse_cli(&args(&["--calendar", "--anchor-center", "960"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.anchor_center, Some(960));
+        assert!(parse_cli(&args(&["--calendar", "--anchor-center"]))
+            .unwrap()
+            .is_err());
         assert!(parse_cli(&args(&["--calendar", "--bogus"]))
             .unwrap()
             .is_err());

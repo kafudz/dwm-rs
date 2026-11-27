@@ -2160,12 +2160,12 @@ impl Wm {
         self.spawn_popup(PopupKind::Calendar, "--calendar", None);
     }
 
-    /// Open a status popup hanging directly below its own bar icon: its right
-    /// edge lines up with the icon's.
+    /// Open a status popup hanging exactly below its own bar icon: the popup is
+    /// centred on the icon's centre.
     fn spawn_status_popup(&mut self, kind: PopupKind, flag: &str, icon: StatusIcon) {
         let anchor = self.monitors.get(self.focused_monitor).and_then(|mon| {
             self.status_icon_span(self.focused_monitor, icon)
-                .map(|(x, w)| mon.full_geometry.x + x + w as i32)
+                .map(|(x, w)| mon.full_geometry.x + x + (w / 2) as i32)
         });
         self.spawn_popup(kind, flag, anchor);
     }
@@ -2196,7 +2196,7 @@ impl Wm {
     }
 
     /// Start `dwm-rs <flag> --geometry <work area> [--bottom]` as a child.
-    fn spawn_popup(&mut self, kind: PopupKind, flag: &str, anchor_right: Option<i32>) {
+    fn spawn_popup(&mut self, kind: PopupKind, flag: &str, anchor_center: Option<i32>) {
         let mut finished = false;
         let mut active_kind = None;
         if let Some((active, child)) = self.popup_child.as_mut() {
@@ -2238,8 +2238,8 @@ impl Wm {
         if !self.config.top_bar {
             cmd.arg("--bottom");
         }
-        if let Some(right) = anchor_right {
-            cmd.arg("--anchor-right").arg(right.to_string());
+        if let Some(centre) = anchor_center {
+            cmd.arg("--anchor-center").arg(centre.to_string());
         }
         match cmd
             .stdin(Stdio::null())

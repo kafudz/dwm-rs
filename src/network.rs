@@ -1332,20 +1332,20 @@ fn apply_target(panel: &mut Panel, target: Target, percent: u32) {
     }
 }
 
-/// Top-left corner. With an anchor the popup's right edge lines up with the
-/// bar icon's right edge, so it hangs directly below (or, for a bottom bar,
-/// above) the icon; without one it sits at the bar's left end. Always kept on
-/// screen.
+/// Top-left corner. With an anchor the popup is centred on the bar icon's
+/// centre, so it hangs exactly below (or, for a bottom bar, above) the icon;
+/// without one it sits at the bar's left end. Always kept on screen, so an
+/// icon near the screen edge pushes the popup flush against that edge.
 fn popup_origin(
     area: Rect,
     bottom: bool,
-    anchor_right: Option<i32>,
+    anchor_center: Option<i32>,
     m: &Metrics,
     screen_w: u32,
     screen_h: u32,
 ) -> (i16, i16) {
-    let x = match anchor_right {
-        Some(right) => right.saturating_sub(m.width as i32),
+    let x = match anchor_center {
+        Some(centre) => centre.saturating_sub((m.width / 2) as i32),
         None => area.x.saturating_add(EDGE_GAP as i32),
     };
     let y = if bottom {
@@ -1791,7 +1791,7 @@ fn popup_loop(
 }
 
 /// Parse `--network | --volume | --brightness | --system` followed by the
-/// usual `[--geometry x,y,w,h] [--bottom] [--anchor-right N]`. `None` means the
+/// usual `[--geometry x,y,w,h] [--bottom] [--anchor-center N]`. `None` means the
 /// arguments are not a status-popup invocation.
 pub fn parse_cli(args: &[String]) -> Option<Result<(PopupMode, CalendarInvocation)>> {
     let mode = match args.first().map(String::as_str)? {
@@ -1896,7 +1896,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     let (x, y) = popup_origin(
         area,
         invocation.bottom,
-        invocation.anchor_right,
+        invocation.anchor_center,
         &m,
         screen_w,
         screen_h,
@@ -2692,20 +2692,32 @@ mod tests {
             rows: Vec::new(),
         };
         let area = Rect::new(0, 30, 1920, 1050);
-        // Right edge aligned with the icon's right edge, just under the bar.
+        // Centred on the icon's centre, just under the bar.
         assert_eq!(
-            popup_origin(area, false, Some(1900), &m, 1920, 1080),
-            (1580, 34)
+            popup_origin(area, false, Some(960), &m, 1920, 1080),
+            (800, 34)
         );
+        // An odd width rounds the half down, so the icon stays within 1 px of
+        // the popup's middle.
+        let odd = Metrics {
+            width: 321,
+            height: 200,
+            rows: Vec::new(),
+        };
+        assert_eq!(popup_origin(area, false, Some(960), &odd, 1920, 1080).0, 800);
         // No anchor: left end of the bar.
         assert_eq!(popup_origin(area, false, None, &m, 1920, 1080), (4, 34));
         // Bottom bar: above it.
         assert_eq!(
-            popup_origin(area, true, Some(1900), &m, 1920, 1080),
-            (1580, 30 + 1050 - 204)
+            popup_origin(area, true, Some(960), &m, 1920, 1080),
+            (800, 30 + 1050 - 204)
         );
         // An anchor near the left or beyond the right edge is clamped.
         assert_eq!(popup_origin(area, false, Some(100), &m, 1920, 1080).0, 0);
+        assert_eq!(
+            popup_origin(area, false, Some(1910), &m, 1920, 1080).0,
+            1600
+        );
         assert_eq!(
             popup_origin(area, false, Some(5000), &m, 1920, 1080).0,
             1600
@@ -2726,13 +2738,13 @@ mod tests {
         assert_eq!(mode, PopupMode::Network);
         assert_eq!(inv.geometry, Some(Rect::new(0, 30, 1920, 1050)));
         assert!(!inv.bottom);
-        assert_eq!(inv.anchor_right, None);
-        let (_, inv) = parse_cli(&args(&["--network", "--anchor-right", "1900", "--bottom"]))
+        assert_eq!(inv.anchor_center, None);
+        let (_, inv) = parse_cli(&args(&["--network", "--anchor-center", "1900", "--bottom"]))
             .unwrap()
             .unwrap();
-        assert_eq!(inv.anchor_right, Some(1900));
+        assert_eq!(inv.anchor_center, Some(1900));
         assert!(inv.bottom);
-        assert!(parse_cli(&args(&["--network", "--anchor-right", "x"]))
+        assert!(parse_cli(&args(&["--network", "--anchor-center", "x"]))
             .unwrap()
             .is_err());
         for (flag, want) in [
