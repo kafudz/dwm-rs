@@ -739,7 +739,7 @@ impl MenuState {
     }
 }
 
-pub(crate) fn keysym_to_char(sym: u32) -> Option<char> {
+fn keysym_to_char(sym: u32) -> Option<char> {
     if sym & 0xff00_0000 == 0x0100_0000 {
         return char::from_u32(sym & 0x00ff_ffff);
     }
