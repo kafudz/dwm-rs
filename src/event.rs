@@ -162,6 +162,7 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                 }
             }
         }
+        Event::XkbStateNotify(e) => wm.set_caps_lock_from_mods(u16::from(e.locked_mods)),
         Event::KeyPress(e) => {
             let state = u16::from(e.state);
             wm.update_caps_lock_from_event(state);

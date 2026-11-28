@@ -49,8 +49,10 @@ const STATUS_ICON_GAP: u32 = 25;
 const STATUS_ICON_LEFT_PAD: u32 = 2;
 /// Right inset after the power button, the last icon in the cluster.
 const STATUS_ICON_RIGHT_PAD: u32 = 10;
-/// Accent line drawn above a bar icon while its popup is open.
+/// Accent line drawn at the top of the bar above the active popup icon.
 const POPUP_OVERLINE_HEIGHT: u32 = 2;
+/// Vertical inset of that accent line; it hugs the bar's top edge.
+const POPUP_OVERLINE_Y: i32 = 0;
 
 /// Which bar icon opened the active popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,7 +684,7 @@ impl Bar {
         // tray and just left of the status area. Each glyph is scaled into the same square cell, so the icons
         // all have the same size regardless of their natural ink bounds.
         let mut right_limit = status_x;
-        let mut overline: Option<(i32, i32, u32)> = None;
+        let mut overline: Option<(i32, u32)> = None;
         let network_left = network_span.filter(|&(nx, _)| nx >= x).map(|(nx, nw)| {
             FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
             self.draw_status_icons(
@@ -696,12 +698,7 @@ impl Bar {
             );
             if let Some(PopupAnchor::Status(icon)) = active_popup {
                 if let Some(index) = status_icon_index_for(network_text, icon) {
-                    let y = bar_icon_y(height, self.status_icon_box())
-                        .saturating_sub(POPUP_OVERLINE_HEIGHT as i32)
-                        .max(0);
-                    overline = self
-                        .status_icon_span((nx, nw), network_text, index)
-                        .map(|(x, w)| (x, y, w));
+                    overline = self.status_icon_span((nx, nw), network_text, index);
                 }
             }
             right_limit = right_limit.min(nx);
@@ -750,8 +747,7 @@ impl Bar {
                         );
                     }
                     if active_popup == Some(PopupAnchor::Clock) {
-                        let y = icon_y.saturating_sub(POPUP_OVERLINE_HEIGHT as i32).max(0);
-                        overline = Some((icon_x, y, CLOCK_ICON_SIZE));
+                        overline = Some((icon_x, CLOCK_ICON_SIZE));
                     }
                     let text_x = icon_x.saturating_add(CLOCK_ICON_SIZE as i32);
                     let tail_width = self.workspace_text_width(tail);
@@ -800,13 +796,13 @@ impl Bar {
             }
         }
 
-        if let Some((ox, oy, ow)) = overline {
+        if let Some((ox, ow)) = overline {
             FontSet::fill_rect(
                 &mut pixels,
                 width,
                 height,
                 ox,
-                oy,
+                POPUP_OVERLINE_Y,
                 ow,
                 POPUP_OVERLINE_HEIGHT,
                 c.sel_bg,
@@ -1009,6 +1005,7 @@ mod tests {
     fn popup_overline_finds_the_clicked_status_icon() {
         use crate::network::{ICON_VOL_MID, ICON_WIFI};
 
+        assert_eq!((POPUP_OVERLINE_Y, POPUP_OVERLINE_HEIGHT), (0, 2));
         let text = format!("{ICON_WIFI} {ICON_VOL_MID}");
         assert_eq!(status_icon_index_for(&text, StatusIcon::Network), Some(0));
         assert_eq!(status_icon_index_for(&text, StatusIcon::Volume), Some(1));

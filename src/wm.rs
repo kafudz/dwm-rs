@@ -59,6 +59,51 @@ fn caps_lock_active(conn: &RustConnection) -> Option<bool> {
         .map(|state| u16::from(state.locked_mods) & LOCK != 0)
 }
 
+/// Subscribe to XKB lock-modifier changes. Plain Caps Lock key events go to
+/// the focused client, not the WM, so polling key events cannot see the toggle;
+/// `XkbStateNotify` is delivered directly to clients that select it.
+fn watch_caps_lock(conn: &RustConnection) -> bool {
+    use x11rb::protocol::xkb;
+
+    // The extension must be initialised before event selection is honoured;
+    // without this the server accepts the request but sends no notifications.
+    if !xkb::use_extension(conn, 1, 0)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .is_some_and(|reply| reply.supported)
+    {
+        return false;
+    }
+
+    let state = xkb::StatePart::MODIFIER_LOCK | xkb::StatePart::MODIFIER_STATE;
+    let selected = xkb::select_events(
+        conn,
+        u16::from(xkb::ID::USE_CORE_KBD),
+        xkb::EventType::default(),
+        xkb::EventType::default(),
+        xkb::MapPart::default(),
+        xkb::MapPart::default(),
+        &xkb::SelectEventsAux {
+            new_keyboard_notify: None,
+            state_notify: Some(xkb::SelectEventsAuxStateNotify {
+                affect_state: state,
+                state_details: state,
+            }),
+            controls_notify: None,
+            indicator_state_notify: None,
+            indicator_map_notify: None,
+            names_notify: None,
+            compat_map_notify: None,
+            bell_notify: None,
+            action_message: None,
+            access_x_notify: None,
+            extension_device_notify: None,
+        },
+    )
+    .is_ok();
+    selected && conn.flush().is_ok()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PopupKind {
     Calendar,
@@ -243,6 +288,9 @@ impl Wm {
             keymap.keysyms_per_keycode,
             keymap.keysyms.clone(),
         );
+        // Initialise XKB before querying its state so the first bar draw is
+        // already correct, then subscribe to later lock-modifier changes.
+        let _ = watch_caps_lock(&conn);
         let caps_lock = caps_lock_active(&conn).unwrap_or(false);
 
         // Probe once at startup. RandR is optional: a missing or broken
@@ -2141,10 +2189,19 @@ impl Wm {
         self.draw_all_bars();
     }
 
-    /// Keyboard activity: refresh the clock label only when Caps Lock flips.
-    /// Without XKB, fall back to the core modifier bit carried by the event.
+    /// XKB state notification: refresh the clock label only when Caps Lock flips.
+    pub fn set_caps_lock_from_mods(&mut self, locked_mods: u16) {
+        self.set_caps_lock(locked_mods & LOCK != 0);
+    }
+
+    /// Fallback for clients without XKB state notifications: use the modifier
+    /// bits carried by a keyboard event.
     pub fn update_caps_lock_from_event(&mut self, event_state: u16) {
         let caps = caps_lock_active(&self.conn).unwrap_or(event_state & LOCK != 0);
+        self.set_caps_lock(caps);
+    }
+
+    fn set_caps_lock(&mut self, caps: bool) {
         if caps == self.caps_lock {
             return;
         }
