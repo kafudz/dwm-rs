@@ -519,6 +519,127 @@ fn toggle_microphone_mute() -> bool {
     .is_ok_and(|status| status.success())
 }
 
+/// One selectable output sink. `label` is deliberately short: PipeWire and
+/// ALSA descriptions repeat the chipset name on every port, which makes the
+/// popup unreadably long.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputDevice {
+    pub name: String,
+    pub label: String,
+    pub active: bool,
+}
+
+/// Turn a long sink name into a compact label such as `Headphones` or `HDMI3`.
+pub fn short_output_label(name: &str) -> String {
+    let stem = name.strip_suffix("__sink").unwrap_or(name);
+    let raw = stem
+        .rsplit_once("__")
+        .map_or(stem, |(_, value)| value)
+        .rsplit('.')
+        .next()
+        .unwrap_or(stem)
+        .replace('_', " ");
+    let label: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if label.is_empty() {
+        "Output".to_owned()
+    } else if label.starts_with("analog") && label.contains("stereo") {
+        "Stereo".to_owned()
+    } else {
+        label.chars().take(10).collect()
+    }
+}
+
+/// Parse `pactl list short sinks`, marking the current default sink active.
+pub fn parse_outputs(text: &str, default_sink: &str) -> Vec<OutputDevice> {
+    text.lines()
+        .filter_map(|line| {
+            let name = line.split('\t').nth(1)?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(OutputDevice {
+                name: name.to_owned(),
+                label: short_output_label(name),
+                active: name == default_sink,
+            })
+        })
+        .collect()
+}
+
+fn read_default_sink() -> Option<String> {
+    pactl(&["get-default-sink"]).map(|text| text.trim().to_owned())
+}
+
+/// Available outputs with the current default marked active.
+pub fn read_outputs() -> Vec<OutputDevice> {
+    let sinks = pactl(&["list", "short", "sinks"]).unwrap_or_default();
+    let default = read_default_sink().unwrap_or_default();
+    parse_outputs(&sinks, &default)
+}
+
+fn move_sink_inputs_to(name: &str) {
+    let Some(inputs) = pactl(&["list", "short", "sink-inputs"]) else {
+        return;
+    };
+    for line in inputs.lines() {
+        let id = line.split('\t').next().unwrap_or("").trim();
+        if id.is_empty() {
+            continue;
+        }
+        let _ = status_with_timeout(
+            Command::new("pactl").args(["move-sink-input", id, name]),
+            ACTION_COMMAND_TIMEOUT,
+        );
+    }
+}
+
+fn set_default_output(name: &str) -> bool {
+    if !status_with_timeout(
+        Command::new("pactl").args(["set-default-sink", name]),
+        ACTION_COMMAND_TIMEOUT,
+    )
+    .is_ok_and(|status| status.success())
+    {
+        return false;
+    }
+    move_sink_inputs_to(name);
+    true
+}
+
+/// Index of the next output in either direction, wrapping around.
+fn next_output_index(outputs: &[OutputDevice], current: usize, delta: i32) -> usize {
+    if outputs.is_empty() {
+        return 0;
+    }
+    let len = outputs.len() as i32;
+    (current as i32 + delta).rem_euclid(len) as usize
+}
+
+/// Cycle the default output and refresh the volume slider for the new sink.
+fn cycle_output(outputs: &mut [OutputDevice], delta: i32, panel: &mut Panel) -> bool {
+    if outputs.len() < 2 {
+        return false;
+    }
+    let current = outputs.iter().position(|o| o.active).unwrap_or(0);
+    let next = next_output_index(outputs, current, delta);
+    let name = outputs[next].name.clone();
+    if !set_default_output(&name) {
+        if let Some(actual) = read_default_sink() {
+            for output in outputs.iter_mut() {
+                output.active = output.name == actual;
+            }
+        }
+        return false;
+    }
+    for (index, output) in outputs.iter_mut().enumerate() {
+        output.active = index == next;
+    }
+    if let Some(volume) = read_volume() {
+        panel.vol = Some(volume);
+    }
+    true
+}
+
 /// Volume for an x coordinate on the slider track, 0..=100.
 fn slider_percent(x: i32, x0: i32, x1: i32) -> u32 {
     if x1 <= x0 {
@@ -678,6 +799,8 @@ enum Kind {
     BatteryHeader,
     /// Header of the brightness section.
     BrightnessHeader,
+    /// Compact output-device switcher; click or wheel cycles sinks.
+    OutputSwitcher,
     Normal,
     /// Connected Wi-Fi network: highlighted, clickable row.
     Active,
@@ -994,7 +1117,7 @@ fn live_icon(l: &Line, panel: &Panel) -> &'static str {
 
 /// Detail text for a header, read from live panel state instead of the frozen
 /// popup line so percentages update without reopening the popup.
-fn live_detail<'a>(l: &'a Line, panel: &Panel) -> Cow<'a, str> {
+fn live_detail<'a>(l: &'a Line, panel: &Panel, outputs: &'a [OutputDevice]) -> Cow<'a, str> {
     match l.kind {
         Kind::VolumeHeader => panel
             .vol
@@ -1012,6 +1135,10 @@ fn live_detail<'a>(l: &'a Line, panel: &Panel) -> Cow<'a, str> {
             .bright
             .map(brightness_detail)
             .map_or_else(|| Cow::Borrowed(l.detail.as_str()), Cow::Owned),
+        Kind::OutputSwitcher => outputs.iter().find(|output| output.active).map_or_else(
+            || Cow::Borrowed(l.detail.as_str()),
+            |output| Cow::Borrowed(output.label.as_str()),
+        ),
         _ => Cow::Borrowed(&l.detail),
     }
 }
@@ -1022,6 +1149,7 @@ fn reserved_detail(l: &Line) -> &str {
         Kind::VolumeHeader | Kind::MicrophoneHeader => "100% \u{b7} Muted",
         Kind::BatteryHeader => "100% \u{b7} Not charging",
         Kind::BrightnessHeader => "100%",
+        Kind::OutputSwitcher => "Headphones",
         _ => &l.detail,
     }
 }
@@ -1068,6 +1196,22 @@ fn push_microphone(lines: &mut Vec<Line>, panel: Panel) {
         ));
         lines.push(line(Kind::MicrophoneSlider, "", ""));
     }
+}
+
+fn push_output(lines: &mut Vec<Line>, outputs: &[OutputDevice]) {
+    let Some(active) = outputs
+        .iter()
+        .find(|output| output.active)
+        .or_else(|| outputs.first())
+    else {
+        return;
+    };
+    lines.push(line_detail(
+        Kind::OutputSwitcher,
+        ICON_VOL_MID,
+        "Output",
+        active.label.clone(),
+    ));
 }
 
 fn push_brightness(lines: &mut Vec<Line>, panel: Panel) {
@@ -1203,6 +1347,7 @@ fn build_popup(
     mode: PopupMode,
     devices: Option<&[Device]>,
     aps: &[AccessPoint],
+    outputs: &[OutputDevice],
     panel: Panel,
 ) -> Vec<Line> {
     let mut lines = Vec::new();
@@ -1210,6 +1355,7 @@ fn build_popup(
         PopupMode::Network => push_network(&mut lines, devices, aps, panel),
         PopupMode::Volume => {
             push_volume(&mut lines, panel);
+            push_output(&mut lines, outputs);
             push_microphone(&mut lines, panel);
             if lines.is_empty() {
                 lines.push(line(Kind::Dim, "", "Volume control unavailable (pactl)"));
@@ -1218,11 +1364,7 @@ fn build_popup(
         PopupMode::Brightness => {
             push_brightness(&mut lines, panel);
             if lines.is_empty() {
-                lines.push(line(
-                    Kind::Dim,
-                    "",
-                    "No backlight found (brightnessctl)",
-                ));
+                lines.push(line(Kind::Dim, "", "No backlight found (brightnessctl)"));
             }
         }
         PopupMode::System => {
@@ -1242,6 +1384,7 @@ fn build_popup(
 fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) -> Vec<Line> {
     let mut lines = Vec::new();
     push_volume(&mut lines, panel);
+    push_output(&mut lines, &[]);
     push_microphone(&mut lines, panel);
     push_brightness(&mut lines, panel);
     push_battery(&mut lines, panel);
@@ -1603,6 +1746,7 @@ fn draw(
     font: &FontSet,
     m: &Metrics,
     lines: &[Line],
+    outputs: &[OutputDevice],
     panel: Panel,
     pending_power: Option<Power>,
     root_depth: u8,
@@ -1779,7 +1923,7 @@ fn draw(
         }
         // Icon-less rows (text under a header) start at the left edge.
         let x = if icon.is_empty() { PAD as i32 } else { text_x };
-        let detail = live_detail(l, &panel);
+        let detail = live_detail(l, &panel, outputs);
         let detail_w = if detail.is_empty() {
             0
         } else {
@@ -1835,6 +1979,7 @@ fn popup_loop(
     m: &Metrics,
     mode: PopupMode,
     lines: &[Line],
+    outputs: &mut [OutputDevice],
     access_points: &[AccessPoint],
     devices: Option<&[Device]>,
     panel: &mut Panel,
@@ -1854,6 +1999,7 @@ fn popup_loop(
             font,
             m,
             lines,
+            outputs,
             *panel,
             pending_power,
             root_depth,
@@ -1951,6 +2097,10 @@ fn popup_loop(
                                 }
                             }
                         }
+                        Some(Kind::OutputSwitcher) => {
+                            pending_power = None;
+                            cycle_output(outputs, 1, panel);
+                        }
                         Some(Kind::MicrophoneHeader) if x < icon_edge => {
                             pending_power = None;
                             // Click on the microphone symbol: mute input.
@@ -1977,7 +2127,10 @@ fn popup_loop(
                     },
                     4 | 5 => {
                         pending_power = None;
-                        if let Some(target) = kind.and_then(slider_target) {
+                        let wheel_delta = if e.detail == 4 { 1 } else { -1 };
+                        if kind == Some(Kind::OutputSwitcher) {
+                            cycle_output(outputs, wheel_delta, panel);
+                        } else if let Some(target) = kind.and_then(slider_target) {
                             if let Some(now) = current_percent(panel, target) {
                                 let delta = if e.detail == 4 {
                                     WHEEL_STEP
@@ -2022,61 +2175,76 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     let want_volume = mode == PopupMode::Volume;
     let want_brightness = mode == PopupMode::Brightness;
     let want_battery = mode == PopupMode::System;
-    let (devices, wifi_enabled, mut aps, vol, mic, bright, battery) = thread::scope(|scope| {
-        let devices_task = scope.spawn(move || {
-            if !want_network {
-                return None;
-            }
-            nmcli(&[
-                "-t",
-                "-f",
-                "DEVICE,TYPE,STATE,CONNECTION",
-                "device",
-                "status",
-            ])
-            .map(|text| parse_devices(&text))
-        });
-        let wifi_task = scope.spawn(move || {
-            if want_network {
-                read_wifi_enabled()
-            } else {
-                None
-            }
-        });
-        let aps_task = scope.spawn(move || {
-            if !want_network {
-                return Vec::new();
-            }
-            nmcli(&[
-                "-t",
-                "-f",
-                "IN-USE,SSID,SIGNAL,SECURITY",
-                "device",
-                "wifi",
-                "list",
-                "--rescan",
-                "no",
-            ])
-            .map(|text| parse_access_points(&text))
-            .unwrap_or_default()
-        });
-        let volume_task = scope.spawn(move || if want_volume { read_volume() } else { None });
-        let microphone_task =
-            scope.spawn(move || if want_volume { read_microphone() } else { None });
-        let brightness_task =
-            scope.spawn(move || if want_brightness { read_brightness() } else { None });
-        let battery_task = scope.spawn(move || if want_battery { read_battery() } else { None });
+    let (devices, wifi_enabled, mut aps, vol, mic, mut outputs, bright, battery) =
+        thread::scope(|scope| {
+            let devices_task = scope.spawn(move || {
+                if !want_network {
+                    return None;
+                }
+                nmcli(&[
+                    "-t",
+                    "-f",
+                    "DEVICE,TYPE,STATE,CONNECTION",
+                    "device",
+                    "status",
+                ])
+                .map(|text| parse_devices(&text))
+            });
+            let wifi_task = scope.spawn(move || {
+                if want_network {
+                    read_wifi_enabled()
+                } else {
+                    None
+                }
+            });
+            let aps_task = scope.spawn(move || {
+                if !want_network {
+                    return Vec::new();
+                }
+                nmcli(&[
+                    "-t",
+                    "-f",
+                    "IN-USE,SSID,SIGNAL,SECURITY",
+                    "device",
+                    "wifi",
+                    "list",
+                    "--rescan",
+                    "no",
+                ])
+                .map(|text| parse_access_points(&text))
+                .unwrap_or_default()
+            });
+            let volume_task = scope.spawn(move || if want_volume { read_volume() } else { None });
+            let microphone_task =
+                scope.spawn(move || if want_volume { read_microphone() } else { None });
+            let output_task = scope.spawn(move || {
+                if want_volume {
+                    read_outputs()
+                } else {
+                    Vec::new()
+                }
+            });
+            let brightness_task = scope.spawn(move || {
+                if want_brightness {
+                    read_brightness()
+                } else {
+                    None
+                }
+            });
+            let battery_task =
+                scope.spawn(move || if want_battery { read_battery() } else { None });
 
-        (
-            devices_task.join().ok().flatten(),
-            wifi_task.join().ok().flatten(),
-            aps_task.join().unwrap_or_default(),
-            volume_task.join().ok().flatten(),
-            microphone_task.join().ok().flatten(),
-            brightness_task.join().ok().flatten(),
-            battery_task.join().ok().flatten(),
-        )
-    });
+            (
+                devices_task.join().ok().flatten(),
+                wifi_task.join().ok().flatten(),
+                aps_task.join().unwrap_or_default(),
+                volume_task.join().ok().flatten(),
+                microphone_task.join().ok().flatten(),
+                output_task.join().unwrap_or_default(),
+                brightness_task.join().ok().flatten(),
+                battery_task.join().ok().flatten(),
+            )
+        });
     if wifi_enabled == Some(false) {
         aps.clear();
     }
@@ -2103,7 +2271,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         .unwrap_or_else(|| Rect::new(0, 0, screen_w, screen_h));
 
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX))?;
-    let lines = build_popup(mode, devices.as_deref(), &aps, panel);
+    let lines = build_popup(mode, devices.as_deref(), &aps, &outputs, panel);
     let available_width = area.w.saturating_sub(EDGE_GAP.saturating_mul(2));
     let m = Metrics::new(&font, &lines, available_width);
     let (x, y) = popup_origin(
@@ -2183,6 +2351,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             &m,
             mode,
             &lines,
+            &mut outputs,
             &aps,
             devices.as_deref(),
             &mut panel,
@@ -2409,6 +2578,58 @@ mod tests {
     }
 
     #[test]
+    fn short_output_labels_drop_the_chipset_prefix() {
+        assert_eq!(
+            short_output_label(
+                "alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Headphones__sink"
+            ),
+            "Headphones"
+        );
+        assert_eq!(
+            short_output_label(
+                "alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__HDMI3__sink"
+            ),
+            "HDMI3"
+        );
+        assert_eq!(
+            short_output_label("alsa_output.usb-Speaker_Thing.analog-stereo"),
+            "Stereo"
+        );
+        assert_eq!(short_output_label(""), "Output");
+    }
+
+    #[test]
+    fn parses_compact_output_list() {
+        let text = "1017\talsa_output...HDMI3__sink\tmodule\tformat\tSUSPENDED\n\
+                    1020\talsa_output...Headphones__sink\tmodule\tformat\tRUNNING\n";
+        let outputs = parse_outputs(text, "alsa_output...Headphones__sink");
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].label, "HDMI3");
+        assert!(!outputs[0].active);
+        assert_eq!(outputs[1].label, "Headphones");
+        assert!(outputs[1].active);
+    }
+
+    #[test]
+    fn output_cycling_wraps_in_both_directions() {
+        let outputs = [
+            OutputDevice {
+                name: "hdmi".to_owned(),
+                label: "HDMI3".to_owned(),
+                active: false,
+            },
+            OutputDevice {
+                name: "headphones".to_owned(),
+                label: "Headphones".to_owned(),
+                active: true,
+            },
+        ];
+        assert_eq!(next_output_index(&outputs, 1, 1), 0);
+        assert_eq!(next_output_index(&outputs, 0, -1), 1);
+        assert_eq!(next_output_index(&outputs, 0, 1), 1);
+    }
+
+    #[test]
     fn parses_pactl_volume_and_mute() {
         let vol = "Volume: front-left: 27525 /  42% / -22.36 dB,   front-right: 27525 /  42% / -22.36 dB\n";
         assert_eq!(
@@ -2555,7 +2776,7 @@ mod tests {
             }),
             ..Panel::default()
         };
-        assert_eq!(live_detail(&volume_line, &panel), "65% \u{b7} Muted");
+        assert_eq!(live_detail(&volume_line, &panel, &[]), "65% \u{b7} Muted");
         assert_eq!(live_icon(&volume_line, &panel), ICON_VOL_OFF);
 
         let microphone_line = line_detail(
@@ -2570,7 +2791,10 @@ mod tests {
                 muted: false,
             }),
         );
-        assert_eq!(live_detail(&microphone_line, &panel), "20% \u{b7} Muted");
+        assert_eq!(
+            live_detail(&microphone_line, &panel, &[]),
+            "20% \u{b7} Muted"
+        );
         assert_eq!(live_icon(&microphone_line, &panel), ICON_MIC_OFF);
 
         let battery_line = line_detail(
@@ -2583,7 +2807,10 @@ mod tests {
                 state: "Full",
             }),
         );
-        assert_eq!(live_detail(&battery_line, &panel), "78% \u{b7} Discharging");
+        assert_eq!(
+            live_detail(&battery_line, &panel, &[]),
+            "78% \u{b7} Discharging"
+        );
         assert_eq!(live_icon(&battery_line, &panel), BATTERY_LEVELS[7]);
 
         let brightness_line = line_detail(
@@ -2592,7 +2819,24 @@ mod tests {
             "Brightness",
             brightness_detail(30),
         );
-        assert_eq!(live_detail(&brightness_line, &panel), "45%");
+        assert_eq!(live_detail(&brightness_line, &panel, &[]), "45%");
+
+        let outputs = [
+            OutputDevice {
+                name: "hdmi".to_owned(),
+                label: "HDMI3".to_owned(),
+                active: false,
+            },
+            OutputDevice {
+                name: "headphones".to_owned(),
+                label: "Headphones".to_owned(),
+                active: true,
+            },
+        ];
+        let output_line = line(Kind::OutputSwitcher, ICON_VOL_MID, "Output");
+        assert_eq!(live_detail(&output_line, &panel, &outputs), "Headphones");
+        assert_eq!(reserved_detail(&output_line), "Headphones");
+
         assert_eq!(reserved_detail(&volume_line), "100% \u{b7} Muted");
         assert_eq!(reserved_detail(&microphone_line), "100% \u{b7} Muted");
         assert_eq!(reserved_detail(&battery_line), "100% \u{b7} Not charging");
@@ -3032,7 +3276,10 @@ mod tests {
             height: 200,
             rows: Vec::new(),
         };
-        assert_eq!(popup_origin(area, false, Some(960), &odd, 1920, 1080).0, 800);
+        assert_eq!(
+            popup_origin(area, false, Some(960), &odd, 1920, 1080).0,
+            800
+        );
         // No anchor: left end of the bar.
         assert_eq!(popup_origin(area, false, None, &m, 1920, 1080), (4, 34));
         // Bottom bar: above it.
@@ -3111,7 +3358,13 @@ mod tests {
         };
         let devices = [dev("wlan0", "wifi", "connected", "Home")];
 
-        let net = kinds(&build_popup(PopupMode::Network, Some(&devices), &[], panel));
+        let net = kinds(&build_popup(
+            PopupMode::Network,
+            Some(&devices),
+            &[],
+            &[],
+            panel,
+        ));
         assert!(net.contains(&Kind::WifiHeader) && net.contains(&Kind::Action));
         assert!(!net.iter().any(|k| matches!(
             k,
@@ -3122,27 +3375,40 @@ mod tests {
                 | Kind::PowerButtons
         )));
 
-        let vol = build_popup(PopupMode::Volume, Some(&devices), &[], panel);
+        let outputs = [OutputDevice {
+            name: "headphones".to_owned(),
+            label: "Headphones".to_owned(),
+            active: true,
+        }];
+        let vol = build_popup(PopupMode::Volume, Some(&devices), &[], &outputs, panel);
         assert_eq!(
             kinds(&vol),
             vec![
                 Kind::VolumeHeader,
                 Kind::VolumeSlider,
+                Kind::OutputSwitcher,
                 Kind::MicrophoneHeader,
                 Kind::MicrophoneSlider
             ]
         );
         assert_eq!(vol[0].detail, "40%");
-        assert_eq!(vol[2].detail, "55%");
+        assert_eq!(vol[2].detail, "Headphones");
+        assert_eq!(vol[3].detail, "55%");
 
-        let bright = build_popup(PopupMode::Brightness, Some(&devices), &[], panel);
+        let bright = build_popup(PopupMode::Brightness, Some(&devices), &[], &[], panel);
         assert_eq!(
             kinds(&bright),
             vec![Kind::BrightnessHeader, Kind::BrightnessSlider]
         );
         assert_eq!(bright[0].detail, "60%");
 
-        let sys = kinds(&build_popup(PopupMode::System, Some(&devices), &[], panel));
+        let sys = kinds(&build_popup(
+            PopupMode::System,
+            Some(&devices),
+            &[],
+            &[],
+            panel,
+        ));
         assert_eq!(
             sys,
             vec![
@@ -3157,13 +3423,13 @@ mod tests {
     #[test]
     fn popups_explain_a_missing_data_source() {
         let none = Panel::default();
-        let vol = build_popup(PopupMode::Volume, None, &[], none);
+        let vol = build_popup(PopupMode::Volume, None, &[], &[], none);
         assert_eq!(kinds(&vol), vec![Kind::Dim]);
         assert!(vol[0].text.contains("pactl"));
-        let bright = build_popup(PopupMode::Brightness, None, &[], none);
+        let bright = build_popup(PopupMode::Brightness, None, &[], &[], none);
         assert_eq!(kinds(&bright), vec![Kind::Dim]);
         assert!(bright[0].text.contains("brightnessctl"));
-        let sys = build_popup(PopupMode::System, None, &[], none);
+        let sys = build_popup(PopupMode::System, None, &[], &[], none);
         assert_eq!(sys[0].text, "No battery found");
         assert!(sys.iter().any(|l| l.kind == Kind::PowerButtons));
     }
@@ -3196,7 +3462,10 @@ mod tests {
         assert_eq!(status_icon_kind(c(ICON_OFFLINE)), Some(StatusIcon::Network));
         assert_eq!(status_icon_kind(c(ICON_VOL_OFF)), Some(StatusIcon::Volume));
         assert_eq!(status_icon_kind(c(ICON_VOL_HIGH)), Some(StatusIcon::Volume));
-        assert_eq!(status_icon_kind(c(ICON_BRIGHT)), Some(StatusIcon::Brightness));
+        assert_eq!(
+            status_icon_kind(c(ICON_BRIGHT)),
+            Some(StatusIcon::Brightness)
+        );
         assert_eq!(status_icon_kind(c(BATTERY_FULL)), Some(StatusIcon::Battery));
         assert_eq!(
             status_icon_kind(c(BATTERY_CHARGING[3])),
