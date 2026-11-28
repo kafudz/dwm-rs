@@ -21,7 +21,7 @@ use x11rb::connection::Connection;
 use x11rb::image::Image;
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
-    PropMode, StackMode, Window, WindowClass,
+    PropMode, Screen, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -30,8 +30,10 @@ use crate::bar::write_pixels;
 use crate::calendar::{parse_args, CalendarInvocation};
 use crate::config::DEFAULT_CONFIG;
 use crate::font::FontSet;
-use crate::keys::KeyMap;
-use crate::menu::{exit_when_orphaned, keymap, mix, round_corners, PopupSession, WorkspaceWatch};
+use crate::keys::{KeyMap, CLEANMASK, CONTROL, LOCK, MOD4, SHIFT};
+use crate::menu::{
+    exit_when_orphaned, keymap, keysym_to_char, mix, round_corners, PopupSession, WorkspaceWatch,
+};
 use crate::util::Rect;
 
 const NET_WM_CLASS: &[u8] = b"dwm-rs-network\0dwm-rs-network\0";
@@ -39,6 +41,10 @@ const NET_TITLE: &[u8] = b"dwm-rs network";
 
 const XK_ESCAPE: u32 = 0xff1b;
 const ASCII_Q: u32 = 0x0071;
+const ASCII_U: u32 = 0x0075;
+const XK_BACKSPACE: u32 = 0xff08;
+const XK_RETURN: u32 = 0xff0d;
+const XK_KP_ENTER: u32 = 0xff8d;
 
 const PAD: u32 = 12;
 /// Outer top and bottom padding; horizontal padding remains `PAD`.
@@ -845,45 +851,77 @@ fn run_wifi_disconnect(device: Option<&str>, ssid: &str) -> Result<()> {
     }
 }
 
-/// Start the Wi-Fi connection flow in a terminal so `nmcli --ask` can request
-/// a passphrase for secured networks without putting credentials in argv.
-fn run_wifi_connect(ssid: &str) -> Result<()> {
-    // First try a saved profile or an open network without opening a terminal.
-    // If NetworkManager needs a passphrase, retry with --ask in a terminal.
+/// Try to join a network without asking for anything: an open network or a
+/// saved profile. `Ok(false)` means NetworkManager refused, which for a secured
+/// network usually means it needs a passphrase (the caller then shows the
+/// password popup).
+fn try_wifi_connect(ssid: &str) -> Result<bool> {
     match status_with_timeout(
         Command::new("nmcli").args(["device", "wifi", "connect", ssid]),
         ACTION_COMMAND_TIMEOUT,
     ) {
-        Ok(status) if status.success() => return Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(anyhow!(
-                "nmcli is not installed; Wi-Fi controls require NetworkManager"
-            ));
-        }
-        Err(err) if err.kind() == io::ErrorKind::TimedOut => {
-            return Err(anyhow!(
-                "NetworkManager did not respond before the Wi-Fi connection timed out"
-            ));
-        }
-        _ => {}
+        Ok(status) => Ok(status.success()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(anyhow!(
+            "nmcli is not installed; Wi-Fi controls require NetworkManager"
+        )),
+        Err(err) if err.kind() == io::ErrorKind::TimedOut => Err(anyhow!(
+            "NetworkManager did not respond before the Wi-Fi connection timed out"
+        )),
+        Err(err) => Err(anyhow!("could not run nmcli: {err}")),
     }
+}
 
-    let command = ["nmcli", "--ask", "device", "wifi", "connect", ssid];
-    for terminal in ["st", "x-terminal-emulator", "xterm"] {
-        match Command::new(terminal)
-            .arg("-e")
-            .args(command)
-            .stdin(Stdio::null())
-            .spawn()
-        {
-            Ok(_) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(anyhow!("could not start {terminal}: {err}")),
-        }
+fn saved_profile_exists(ssid: &str) -> bool {
+    nmcli(&["-t", "-f", "NAME", "connection", "show"]).is_some_and(|text| {
+        text.lines()
+            .any(|line| split_terse(line).first().map(String::as_str) == Some(ssid))
+    })
+}
+
+/// Join a secured network with a typed passphrase. The passphrase goes to
+/// `nmcli --ask` on stdin, never on the command line where `ps` would show it.
+fn connect_with_password(ssid: &str, password: &str) -> Result<()> {
+    use std::io::Write;
+    let existed = saved_profile_exists(ssid);
+    let mut child = Command::new("nmcli")
+        .args(["--ask", "device", "wifi", "connect", ssid])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                anyhow!("nmcli is not installed; Wi-Fi controls require NetworkManager")
+            } else {
+                anyhow!("could not start nmcli: {err}")
+            }
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, "{password}");
     }
-    Err(anyhow!(
-        "no supported terminal found; install st or xterm to enter Wi-Fi passwords"
-    ))
+    let deadline = Instant::now() + PASSWORD_CONNECT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(anyhow!("connecting to {ssid} timed out"));
+            }
+            Err(err) => return Err(anyhow!("could not wait for nmcli: {err}")),
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    // A failed attempt leaves a half-made profile with the wrong key behind;
+    // remove it so the next try starts clean. A profile that existed before is
+    // the user's and is left alone.
+    if !existed {
+        let _ = checked_command("nmcli", &["connection", "delete", "id", ssid]);
+    }
+    Err(anyhow!("could not connect to {ssid}; check the password"))
 }
 
 fn report_action_error(action: &str, error: anyhow::Error) {
@@ -2261,6 +2299,438 @@ fn popup_loop(
     }
 }
 
+// -------------------------------------------------------- password prompt
+
+const PROMPT_WIDTH: u32 = 340;
+const PROMPT_MIN_WIDTH: u32 = 260;
+/// Vertical gap between the prompt's four rows.
+const PROMPT_GAP: u32 = 6;
+/// Inner padding of the password field.
+const FIELD_PAD: u32 = 10;
+/// Longest passphrase the field accepts (WPA allows 63 characters).
+const MAX_PASSWORD_LEN: usize = 128;
+/// A password attempt may include the radio handshake, so it gets longer than
+/// an ordinary action.
+const PASSWORD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Geometry of the Wi-Fi password popup: title, field, hint, buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PromptLayout {
+    width: u32,
+    height: u32,
+    row_h: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptHit {
+    Connect,
+    Cancel,
+    Nothing,
+}
+
+impl PromptLayout {
+    fn new(font_height: u32, available_width: u32) -> Self {
+        let row_h = font_height + 2 * ROW_VERTICAL_PADDING;
+        Self {
+            width: PROMPT_WIDTH.min(available_width).max(PROMPT_MIN_WIDTH),
+            height: 2 * PAD_Y + 4 * row_h + 3 * PROMPT_GAP,
+            row_h,
+        }
+    }
+
+    /// Top y of row `index` (0 title, 1 field, 2 hint, 3 buttons).
+    fn row_top(&self, index: u32) -> i32 {
+        (PAD_Y + index * (self.row_h + PROMPT_GAP)) as i32
+    }
+
+    /// `(x, width)` of the Connect and Cancel buttons.
+    fn buttons(&self) -> [(i32, u32); 2] {
+        let inner = self.width.saturating_sub(2 * PAD);
+        let bw = inner.saturating_sub(PROMPT_GAP) / 2;
+        [(PAD as i32, bw), ((PAD + bw + PROMPT_GAP) as i32, bw)]
+    }
+
+    fn contains(&self, x: i32, y: i32) -> bool {
+        x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32
+    }
+
+    fn hit(&self, x: i32, y: i32) -> PromptHit {
+        let top = self.row_top(3);
+        if y < top || y >= top + self.row_h as i32 {
+            return PromptHit::Nothing;
+        }
+        let [(cx, cw), (px, pw)] = self.buttons();
+        if x >= cx && x < cx + cw as i32 {
+            PromptHit::Connect
+        } else if x >= px && x < px + pw as i32 {
+            PromptHit::Cancel
+        } else {
+            PromptHit::Nothing
+        }
+    }
+}
+
+/// One bullet per typed character, never more than fit in the field.
+fn masked(text: &str, capacity: usize) -> String {
+    "\u{2022}".repeat(text.chars().count().min(capacity))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_prompt(
+    conn: &RustConnection,
+    gc: Gcontext,
+    window: Window,
+    font: &FontSet,
+    layout: &PromptLayout,
+    ssid: &str,
+    text: &str,
+    root_depth: u8,
+) -> Result<()> {
+    let colors = DEFAULT_CONFIG.colors;
+    let bg = colors.norm_bg & 0x00ff_ffff;
+    let dim = mix(bg, colors.norm_fg, 0.55);
+    let accent = colors.sel_bg & 0x00ff_ffff;
+    let border = mix(colors.norm_border, accent, 0.6);
+    let action_bg = mix(bg, colors.norm_fg, 0.09);
+    let field_bg = mix(bg, 0x0000_0000, 0.35);
+    let (w, h) = (layout.width, layout.height);
+
+    let mut pixels = vec![bg; w as usize * h as usize];
+    FontSet::fill_rect(&mut pixels, w, h, 0, 0, w, 1, border);
+    FontSet::fill_rect(&mut pixels, w, h, 0, h as i32 - 1, w, 1, border);
+    FontSet::fill_rect(&mut pixels, w, h, 0, 0, 1, h, border);
+    FontSet::fill_rect(&mut pixels, w, h, w as i32 - 1, 0, 1, h, border);
+
+    let text_y = |top: i32| top + (layout.row_h.saturating_sub(font.height) / 2) as i32 - 1;
+    let text_x = (PAD + ICON_COL) as i32;
+
+    // Title.
+    let top = layout.row_top(0);
+    font.draw_text_at(
+        &mut pixels,
+        w,
+        h,
+        PAD as i32,
+        text_y(top),
+        ICON_COL,
+        0,
+        ICON_LOCK,
+        colors.sel_fg,
+    );
+    font.draw_text_at(
+        &mut pixels,
+        w,
+        h,
+        text_x,
+        text_y(top),
+        (w - PAD).saturating_sub(text_x as u32),
+        0,
+        &format!("Connect to {ssid}"),
+        colors.sel_fg,
+    );
+
+    // Password field.
+    let top = layout.row_top(1);
+    let field_w = w - 2 * PAD;
+    FontSet::fill_rect(
+        &mut pixels,
+        w,
+        h,
+        PAD as i32,
+        top,
+        field_w,
+        layout.row_h,
+        accent,
+    );
+    FontSet::fill_rect(
+        &mut pixels,
+        w,
+        h,
+        PAD as i32 + 1,
+        top + 1,
+        field_w - 2,
+        layout.row_h - 2,
+        field_bg,
+    );
+    let inner_w = field_w.saturating_sub(2 * FIELD_PAD);
+    let bullet_w = font.text_width("\u{2022}").max(1);
+    let capacity = (inner_w.saturating_sub(4) / bullet_w) as usize;
+    let shown = masked(text, capacity);
+    let field_x = (PAD + FIELD_PAD) as i32;
+    let caret_x = if text.is_empty() {
+        font.draw_text_at(
+            &mut pixels,
+            w,
+            h,
+            field_x + 4,
+            text_y(top),
+            inner_w,
+            0,
+            "Password",
+            dim,
+        );
+        field_x
+    } else {
+        font.draw_text_at(
+            &mut pixels,
+            w,
+            h,
+            field_x,
+            text_y(top),
+            inner_w,
+            0,
+            &shown,
+            colors.sel_fg,
+        );
+        field_x + font.text_width(&shown) as i32 + 1
+    };
+    FontSet::fill_rect(
+        &mut pixels,
+        w,
+        h,
+        caret_x,
+        top + 4,
+        1,
+        layout.row_h.saturating_sub(8),
+        colors.sel_fg,
+    );
+
+    // Hint.
+    let top = layout.row_top(2);
+    font.draw_text_at(
+        &mut pixels,
+        w,
+        h,
+        PAD as i32,
+        text_y(top),
+        w - 2 * PAD,
+        0,
+        "Enter to connect \u{b7} Esc to cancel",
+        dim,
+    );
+
+    // Buttons.
+    let top = layout.row_top(3);
+    let ready = !text.is_empty();
+    for (i, (bx, bw)) in layout.buttons().into_iter().enumerate() {
+        let (label, face, fg) = if i == 0 {
+            if ready {
+                ("Connect", accent, colors.sel_fg)
+            } else {
+                ("Connect", action_bg, dim)
+            }
+        } else {
+            ("Cancel", action_bg, colors.norm_fg)
+        };
+        FontSet::fill_rect(&mut pixels, w, h, bx, top, bw, layout.row_h, face);
+        round_corners(&mut pixels, w, h, bx, top, bw, layout.row_h, bg);
+        let tw = font.text_width(label);
+        let tx = bx + (bw.saturating_sub(tw) / 2) as i32;
+        font.draw_text_at(&mut pixels, w, h, tx, text_y(top), tw + 2, 0, label, fg);
+    }
+
+    let mut image = Image::allocate_native(w as u16, h as u16, root_depth, conn.setup())?;
+    write_pixels(&mut image, &pixels);
+    image.put(conn, window, gc, 0, 0)?;
+    Ok(())
+}
+
+/// Collect a passphrase. `Some(password)` on Enter or the Connect button,
+/// `None` on Escape, Cancel or a click outside the window.
+#[allow(clippy::too_many_arguments)]
+fn prompt_loop(
+    conn: &RustConnection,
+    gc: Gcontext,
+    window: Window,
+    font: &FontSet,
+    map: &KeyMap,
+    layout: &PromptLayout,
+    ssid: &str,
+    root_depth: u8,
+) -> Result<Option<String>> {
+    let mut text = String::new();
+    loop {
+        draw_prompt(conn, gc, window, font, layout, ssid, &text, root_depth)?;
+        conn.flush()?;
+        match conn.wait_for_event()? {
+            Event::KeyPress(e) => {
+                let key_state = u16::from(e.state);
+                let clean = key_state & CLEANMASK;
+                let caps_letter = key_state & LOCK != 0
+                    && map
+                        .lookup(e.detail, 0)
+                        .and_then(char::from_u32)
+                        .is_some_and(char::is_alphabetic);
+                let level = u8::from(key_state & SHIFT != 0 || caps_letter);
+                let sym = map
+                    .lookup(e.detail, level)
+                    .or_else(|| map.lookup(e.detail, 0))
+                    .unwrap_or(0);
+                if clean & CONTROL != 0 {
+                    match sym {
+                        // Ctrl+U clears the field, like a terminal prompt.
+                        ASCII_U | 0x0055 => text.clear(),
+                        0x0063 | 0x0043 => return Ok(None),
+                        _ => {}
+                    }
+                    continue;
+                }
+                match sym {
+                    XK_ESCAPE => return Ok(None),
+                    XK_RETURN | XK_KP_ENTER => {
+                        if !text.is_empty() {
+                            return Ok(Some(text));
+                        }
+                    }
+                    XK_BACKSPACE => {
+                        text.pop();
+                    }
+                    _ => {
+                        if clean & MOD4 == 0 {
+                            if let Some(c) = keysym_to_char(sym) {
+                                if !c.is_control() && text.chars().count() < MAX_PASSWORD_LEN {
+                                    text.push(c);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Event::ButtonPress(e) => {
+                let (x, y) = (i32::from(e.event_x), i32::from(e.event_y));
+                if e.event != window || !layout.contains(x, y) {
+                    return Ok(None);
+                }
+                match layout.hit(x, y) {
+                    PromptHit::Connect => {
+                        if !text.is_empty() {
+                            return Ok(Some(text));
+                        }
+                    }
+                    PromptHit::Cancel => return Ok(None),
+                    PromptHit::Nothing => {}
+                }
+            }
+            Event::UnmapNotify(e) if e.window == window => return Ok(None),
+            Event::DestroyNotify(e) if e.window == window => return Ok(None),
+            _ => {}
+        }
+    }
+}
+
+/// Show the password popup below the same bar icon as the network popup.
+#[allow(clippy::too_many_arguments)]
+fn prompt_wifi_password(
+    conn: &RustConnection,
+    screen: &Screen,
+    gc: Gcontext,
+    font: &FontSet,
+    map: &KeyMap,
+    area: Rect,
+    invocation: &CalendarInvocation,
+    ssid: &str,
+) -> Result<Option<String>> {
+    let (screen_w, screen_h) = (
+        u32::from(screen.width_in_pixels),
+        u32::from(screen.height_in_pixels),
+    );
+    let available_width = area.w.saturating_sub(EDGE_GAP.saturating_mul(2));
+    let layout = PromptLayout::new(font.height, available_width);
+    let m = Metrics {
+        width: layout.width,
+        height: layout.height,
+        rows: Vec::new(),
+    };
+    let (x, y) = popup_origin(
+        area,
+        invocation.bottom,
+        invocation.anchor_center,
+        &m,
+        screen_w,
+        screen_h,
+    );
+    let window = open_popup_window(conn, screen, x, y, layout.width, layout.height)?;
+    let result = {
+        let _session = PopupSession::acquire(
+            conn,
+            window,
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+        )?;
+        prompt_loop(
+            conn,
+            gc,
+            window,
+            font,
+            map,
+            &layout,
+            ssid,
+            screen.root_depth,
+        )
+    };
+    let _ = conn.destroy_window(window);
+    let _ = conn.flush();
+    result
+}
+
+/// Create, name, map and raise one override-redirect popup window.
+fn open_popup_window(
+    conn: &RustConnection,
+    screen: &Screen,
+    x: i16,
+    y: i16,
+    width: u32,
+    height: u32,
+) -> Result<Window> {
+    let window = conn.generate_id()?;
+    conn.create_window(
+        screen.root_depth,
+        window,
+        screen.root,
+        x,
+        y,
+        width.min(u32::from(u16::MAX)) as u16,
+        height.min(u32::from(u16::MAX)) as u16,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(DEFAULT_CONFIG.colors.norm_bg)
+            .override_redirect(1)
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::KEY_PRESS
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::BUTTON1_MOTION
+                    | EventMask::STRUCTURE_NOTIFY,
+            ),
+    )?;
+    conn.change_property(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        8,
+        NET_WM_CLASS.len() as u32,
+        NET_WM_CLASS,
+    )?;
+    conn.change_property(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        8,
+        NET_TITLE.len() as u32,
+        NET_TITLE,
+    )?;
+    conn.map_window(window)?;
+    conn.configure_window(
+        window,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+    )?;
+    Ok(window)
+}
+
 /// Parse `--network | --volume | --brightness | --system` followed by the
 /// usual `[--geometry x,y,w,h] [--bottom] [--anchor-center N]`. `None` means the
 /// arguments are not a status-popup invocation.
@@ -2488,8 +2958,42 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             }
         }
         Some(PopupAction::ConnectWifi(ssid)) => {
-            if let Err(err) = run_wifi_connect(&ssid) {
-                report_action_error("Connect to Wi-Fi", err);
+            // Close the network popup first; a password prompt replaces it.
+            let _ = conn.destroy_window(window);
+            let _ = conn.flush();
+            match try_wifi_connect(&ssid) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let secured = aps.iter().any(|ap| {
+                        ap.ssid == ssid && !(ap.security.is_empty() || ap.security == "--")
+                    });
+                    if secured {
+                        match prompt_wifi_password(
+                            &conn,
+                            &screen,
+                            gc,
+                            &font,
+                            &map,
+                            area,
+                            &invocation,
+                            &ssid,
+                        ) {
+                            Ok(Some(password)) => {
+                                if let Err(err) = connect_with_password(&ssid, &password) {
+                                    report_action_error("Connect to Wi-Fi", err);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => report_action_error("Connect to Wi-Fi", err),
+                        }
+                    } else {
+                        report_action_error(
+                            "Connect to Wi-Fi",
+                            anyhow!("could not connect to {ssid}"),
+                        );
+                    }
+                }
+                Err(err) => report_action_error("Connect to Wi-Fi", err),
             }
         }
         Some(PopupAction::DisconnectWifi { device, ssid }) => {
@@ -3616,5 +4120,48 @@ Sink #2
         assert_eq!(lines[0].icon, ICON_HEADPHONES);
         assert_eq!(lines[1].kind, Kind::Output);
         assert_eq!(lines[2].kind, Kind::OutputActive);
+    }
+
+    #[test]
+    fn password_prompt_layout_is_compact_and_hit_tests_buttons() {
+        let layout = PromptLayout::new(16, 1920);
+        assert_eq!(layout.width, PROMPT_WIDTH);
+        assert_eq!(layout.row_h, 16 + 2 * ROW_VERTICAL_PADDING);
+        assert_eq!(layout.height, 2 * PAD_Y + 4 * layout.row_h + 3 * PROMPT_GAP);
+        // Rows stack top to bottom without overlapping.
+        for i in 0..3 {
+            assert_eq!(
+                layout.row_top(i + 1) - layout.row_top(i),
+                (layout.row_h + PROMPT_GAP) as i32
+            );
+        }
+        let [(cx, cw), (px, pw)] = layout.buttons();
+        assert_eq!(cx, PAD as i32);
+        assert_eq!(cw, pw);
+        assert_eq!(px, cx + cw as i32 + PROMPT_GAP as i32);
+        assert_eq!(px + pw as i32, (layout.width - PAD) as i32);
+        let y = layout.row_top(3) + 2;
+        assert_eq!(layout.hit(cx + 3, y), PromptHit::Connect);
+        assert_eq!(layout.hit(px + 3, y), PromptHit::Cancel);
+        assert_eq!(layout.hit(cx + cw as i32 + 1, y), PromptHit::Nothing);
+        assert_eq!(
+            layout.hit(cx + 3, layout.row_top(1) + 2),
+            PromptHit::Nothing
+        );
+        assert!(layout.contains(0, 0));
+        assert!(!layout.contains(layout.width as i32, 0));
+        // A narrow screen shrinks the popup but never below the minimum.
+        assert_eq!(PromptLayout::new(16, 100).width, PROMPT_MIN_WIDTH);
+        assert_eq!(PromptLayout::new(16, 300).width, 300);
+    }
+
+    #[test]
+    fn password_field_shows_bullets_never_the_text() {
+        assert_eq!(masked("", 10), "");
+        assert_eq!(masked("secret", 10), "\u{2022}".repeat(6));
+        assert_eq!(masked("secret", 4), "\u{2022}".repeat(4));
+        assert!(!masked("secret", 10).contains('s'));
+        // Multi-byte characters count once each.
+        assert_eq!(masked("p\u{e4}ss", 10).chars().count(), 4);
     }
 }
