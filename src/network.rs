@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Read};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output as ProcessOutput, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -91,7 +91,7 @@ const ACTION_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Capture a small command's output without allowing a stalled desktop service
 /// (NetworkManager, PulseAudio, etc.) to block a popup indefinitely.
-fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<ProcessOutput> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -132,7 +132,7 @@ fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<O
         }
     };
     let stdout = reader.join().unwrap_or_default();
-    Ok(Output {
+    Ok(ProcessOutput {
         status,
         stdout,
         stderr: Vec::new(),
@@ -1712,13 +1712,13 @@ fn popup_origin(
     )
 }
 
-/// Interactive and read-only tracks are rendered as crisp one-pixel lines.
+/// Interactive and read-only tracks are rendered as crisp two-pixel lines.
 /// The volume/brightness handle is a tall, one-pixel-wide vertical marker.
-const TRACK_THICKNESS: u32 = 1;
+const TRACK_THICKNESS: u32 = 2;
 const SLIDER_HANDLE_WIDTH: u32 = 1;
 const SLIDER_HANDLE_HEIGHT: u32 = 11;
 
-/// Draw a one-pixel horizontal track from `x0` to `x1`, filled up to `percent`,
+/// Draw a two-pixel horizontal track from `x0` to `x1`, filled up to `percent`,
 /// with an optional 1px-wide, 11px-tall vertical handle at the fill endpoint.
 #[allow(clippy::too_many_arguments)]
 fn draw_track(
@@ -1733,11 +1733,23 @@ fn draw_track(
     knob: Option<u32>,
 ) {
     let len = (x1 - x0).max(1);
-    FontSet::fill_rect(pixels, w, h, x0, mid, len as u32, TRACK_THICKNESS, empty);
+    // Centre the band on `mid` with the same rule used for the handle below:
+    // an even thickness grows upward, so the old 1px centreline stays covered.
+    let track_top = mid.saturating_sub((TRACK_THICKNESS / 2) as i32);
+    FontSet::fill_rect(
+        pixels,
+        w,
+        h,
+        x0,
+        track_top,
+        len as u32,
+        TRACK_THICKNESS,
+        empty,
+    );
     let end = x0 + (i64::from(len) * i64::from(percent.min(100)) / 100) as i32;
     let filled = (end - x0).max(0) as u32;
     if filled > 0 {
-        FontSet::fill_rect(pixels, w, h, x0, mid, filled, TRACK_THICKNESS, fill);
+        FontSet::fill_rect(pixels, w, h, x0, track_top, filled, TRACK_THICKNESS, fill);
     }
     if let Some(color) = knob {
         let handle_top = mid.saturating_sub((SLIDER_HANDLE_HEIGHT / 2) as i32);
@@ -2885,15 +2897,21 @@ mod tests {
     }
 
     #[test]
-    fn volume_brightness_and_battery_tracks_are_one_pixel_thick() {
+    fn all_popup_slider_tracks_are_two_pixels_thick() {
+        assert_eq!(TRACK_THICKNESS, 2);
         let (w, h) = (24, 11);
+        let mid = 5;
+        let track_top = mid - (TRACK_THICKNESS / 2) as i32;
+        let track_rows: Vec<u32> = (track_top..track_top + TRACK_THICKNESS as i32)
+            .map(|y| y as u32)
+            .collect();
         let mut interactive = vec![0; (w * h) as usize];
         draw_track(
             &mut interactive,
             w,
             h,
             (2, 21),
-            5,
+            mid,
             50,
             0x11_1111,
             0x22_2222,
@@ -2901,11 +2919,12 @@ mod tests {
         );
 
         // At 50%, the handle is a 1px-wide vertical marker at x=11. Its
-        // 11px height is centered on the horizontal track's 1px centreline.
+        // 11px height is centred on `mid`, the same centreline the 2px
+        // track is anchored to, so both track rows stay under the handle.
         for y in 0..h {
             for x in 0..w {
                 let is_handle = x == 11 && (0..=10).contains(&y);
-                let is_track = y == 5 && (2..21).contains(&x);
+                let is_track = track_rows.contains(&y) && (2..21).contains(&x);
                 if is_handle {
                     assert_eq!(interactive[(y * w + x) as usize], 0x33_3333);
                 } else if is_track {
@@ -2918,11 +2937,13 @@ mod tests {
         }
         assert_eq!(SLIDER_HANDLE_WIDTH, 1);
         assert_eq!(SLIDER_HANDLE_HEIGHT, 11);
-        assert!(interactive[(5 * w + 2) as usize..(5 * w + 21) as usize]
-            .iter()
-            .all(|pixel| *pixel != 0));
+        for y in track_rows.clone() {
+            assert!(interactive[(y * w + 2) as usize..(y * w + 21) as usize]
+                .iter()
+                .all(|pixel| *pixel != 0));
+        }
 
-        // The battery uses the same one-pixel track without an interactive
+        // The battery uses the same two-pixel track without an interactive
         // handle, preserving its read-only appearance.
         let mut battery = vec![0; (w * h) as usize];
         draw_track(
@@ -2930,7 +2951,7 @@ mod tests {
             w,
             h,
             (2, 21),
-            5,
+            mid,
             75,
             0x44_4444,
             0x55_5555,
@@ -2938,14 +2959,15 @@ mod tests {
         );
         for y in 0..h {
             for x in 0..w {
-                if y != 5 {
+                if !track_rows.contains(&y) {
                     assert_eq!(battery[(y * w + x) as usize], 0);
                 }
             }
         }
-        assert_eq!(battery[(5 * w + 2) as usize], 0x44_4444);
-        assert_eq!(battery[(5 * w + 20) as usize], 0x55_5555);
-        assert_eq!(TRACK_THICKNESS, 1);
+        for y in track_rows {
+            assert_eq!(battery[(y * w + 2) as usize], 0x44_4444);
+            assert_eq!(battery[(y * w + 20) as usize], 0x55_5555);
+        }
     }
 
     #[test]
