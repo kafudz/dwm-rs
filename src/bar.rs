@@ -173,18 +173,24 @@ fn icon_index_at(
         .map(|(i, _)| i)
 }
 
-/// Width of the clock's rendered content: 14 px icon, a 5 px gap, the time,
-/// then (when Caps Lock is on) another 5 px gap and a 14 px lock icon.
+/// Width of the clock's rendered content: 14 px icon, a 10 px gap, the time,
+/// then (when Caps Lock is on) another 10 px gap and a 14 px lock icon.
 fn clock_content_width(text_width: u32, caps_lock: bool) -> u32 {
-    let mut width = CLOCK_ICON_SIZE
-        .saturating_add(CLOCK_ICON_GAP)
-        .saturating_add(text_width);
+    let mut width = clock_overline_width(text_width);
     if caps_lock {
         width = width
             .saturating_add(CAPS_ICON_GAP)
             .saturating_add(CAPS_ICON_SIZE);
     }
     width
+}
+
+/// Width of the popup overline: the clock icon, its gap, and the time. The
+/// Caps Lock suffix is deliberately outside the accent.
+fn clock_overline_width(text_width: u32) -> u32 {
+    CLOCK_ICON_SIZE
+        .saturating_add(CLOCK_ICON_GAP)
+        .saturating_add(text_width)
 }
 
 pub struct Bar {
@@ -452,7 +458,7 @@ impl Bar {
             return None;
         }
         // The clock glyph and optional lock glyph are fixed 14 px cells with
-        // exact 5 px gaps; the time itself uses the workspace font size.
+        // exact 10 px gaps; the time itself uses the workspace font size.
         let content_width = match clock_text_parts(text) {
             Some((tail, caps)) => clock_content_width(self.workspace_text_width(tail), caps),
             None => self.workspace_text_width(text),
@@ -752,13 +758,13 @@ impl Bar {
                             c.sel_fg,
                         );
                     }
-                    if active_popup == Some(PopupAnchor::Clock) {
-                        overline = Some((icon_x, CLOCK_ICON_SIZE));
-                    }
                     let text_x = icon_x
                         .saturating_add(CLOCK_ICON_SIZE as i32)
                         .saturating_add(CLOCK_ICON_GAP as i32);
                     let tail_width = self.workspace_text_width(tail);
+                    if active_popup == Some(PopupAnchor::Clock) {
+                        overline = Some((icon_x, clock_overline_width(tail_width)));
+                    }
                     wfont.draw_text(
                         &mut pixels,
                         width,
@@ -984,11 +990,12 @@ mod tests {
     }
 
     #[test]
-    fn clock_gaps_are_exactly_five_pixels() {
-        assert_eq!(CLOCK_ICON_GAP, 5);
-        assert_eq!(CAPS_ICON_GAP, 5);
-        assert_eq!(clock_content_width(40, false), 14 + 5 + 40);
-        assert_eq!(clock_content_width(40, true), 14 + 5 + 40 + 5 + 14);
+    fn clock_gaps_are_exactly_ten_pixels() {
+        assert_eq!(CLOCK_ICON_GAP, 10);
+        assert_eq!(CAPS_ICON_GAP, 10);
+        assert_eq!(clock_content_width(40, false), 14 + 10 + 40);
+        assert_eq!(clock_content_width(40, true), 14 + 10 + 40 + 10 + 14);
+        assert_eq!(clock_overline_width(40), 14 + 10 + 40);
     }
 
     #[test]

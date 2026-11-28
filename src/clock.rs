@@ -22,15 +22,15 @@ pub const CLOCK_ICON: &str = "\u{f017}";
 /// Fixed pixel size of the clock glyph in the bar.
 pub const CLOCK_ICON_SIZE: u32 = 14;
 /// Gap between the clock glyph and the time text.
-pub const CLOCK_ICON_GAP: u32 = 5;
+pub const CLOCK_ICON_GAP: u32 = 10;
 /// Nerd Font padlock (nf-fa-lock) shown after the time while Caps Lock is on.
 pub const CAPS_ICON: &str = "\u{f023}";
 /// Fixed pixel size of the Caps Lock glyph in the bar.
 pub const CAPS_ICON_SIZE: u32 = 14;
 /// Gap between the time text and the Caps Lock glyph.
-pub const CAPS_ICON_GAP: u32 = 5;
+pub const CAPS_ICON_GAP: u32 = 10;
 
-/// Current local time as bar text, e.g. `16:51`. The bar draws explicit 5 px
+/// Current local time as bar text, e.g. `16:51`. The bar draws explicit 10 px
 /// gaps around the time, so the string itself carries no separator spaces. An
 /// active Caps Lock appends a lock glyph on the right. Empty when `date` is
 /// unavailable, in which case the bar simply shows no clock.
@@ -193,10 +193,10 @@ mod tests {
     fn clock_icon_is_a_single_glyph_rendered_at_fourteen_pixels() {
         assert_eq!(CLOCK_ICON.chars().count(), 1);
         assert_eq!(CLOCK_ICON_SIZE, 14);
-        assert_eq!(CLOCK_ICON_GAP, 5);
+        assert_eq!(CLOCK_ICON_GAP, 10);
         assert_eq!(CAPS_ICON.chars().count(), 1);
         assert_eq!(CAPS_ICON_SIZE, 14);
-        assert_eq!(CAPS_ICON_GAP, 5);
+        assert_eq!(CAPS_ICON_GAP, 10);
         assert_eq!(CLOCK_FORMAT, "+%H:%M");
     }
 
