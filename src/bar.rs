@@ -27,7 +27,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
 use crate::clock::{
-    clock_text_parts, CAPS_ICON, CAPS_ICON_GAP, CAPS_ICON_SIZE, CLOCK_ICON, CLOCK_ICON_SIZE,
+    clock_text_parts, CAPS_ICON, CAPS_ICON_GAP, CAPS_ICON_SIZE, CLOCK_ICON, CLOCK_ICON_GAP,
+    CLOCK_ICON_SIZE,
 };
 use crate::config::Config;
 use crate::font::FontSet;
@@ -170,6 +171,20 @@ fn icon_index_at(
         })
         .min_by_key(|&(_, distance)| distance)
         .map(|(i, _)| i)
+}
+
+/// Width of the clock's rendered content: 14 px icon, a 5 px gap, the time,
+/// then (when Caps Lock is on) another 5 px gap and a 14 px lock icon.
+fn clock_content_width(text_width: u32, caps_lock: bool) -> u32 {
+    let mut width = CLOCK_ICON_SIZE
+        .saturating_add(CLOCK_ICON_GAP)
+        .saturating_add(text_width);
+    if caps_lock {
+        width = width
+            .saturating_add(CAPS_ICON_GAP)
+            .saturating_add(CAPS_ICON_SIZE);
+    }
+    width
 }
 
 pub struct Bar {
@@ -436,19 +451,10 @@ impl Bar {
         if text.is_empty() || !cfg!(feature = "text") {
             return None;
         }
-        // The clock glyph is rendered in its own fixed 14 px cell; the time
-        // and its existing separator still use the 16 px workspace font size.
-        // An active Caps Lock adds a second 14 px cell after the time.
+        // The clock glyph and optional lock glyph are fixed 14 px cells with
+        // exact 5 px gaps; the time itself uses the workspace font size.
         let content_width = match clock_text_parts(text) {
-            Some((tail, caps)) => {
-                let mut width = CLOCK_ICON_SIZE.saturating_add(self.workspace_text_width(tail));
-                if caps {
-                    width = width
-                        .saturating_add(CAPS_ICON_GAP)
-                        .saturating_add(CAPS_ICON_SIZE);
-                }
-                width
-            }
+            Some((tail, caps)) => clock_content_width(self.workspace_text_width(tail), caps),
             None => self.workspace_text_width(text),
         };
         let w = content_width.saturating_add(self.workspace_lrpad());
@@ -728,9 +734,9 @@ impl Bar {
                     // Keep the clock glyph visually 14x14 even when the
                     // workspace font is configured smaller. Centre its cell
                     // in the full bar height; draw_icon_fitted() centres the
-                    // glyph ink inside that cell. The separator and time
-                    // remain normal text, and clock_span() measures this same
-                    // layout for click hit-testing.
+                    // glyph ink inside that cell. Both gaps are exact pixels,
+                    // and clock_span() measures this same layout so the click
+                    // target stays in sync.
                     let icon_x = cx.saturating_add(left_pad as i32);
                     let icon_y = clock_icon_y(height);
                     if let Some(icon) = CLOCK_ICON.chars().next() {
@@ -749,7 +755,9 @@ impl Bar {
                     if active_popup == Some(PopupAnchor::Clock) {
                         overline = Some((icon_x, CLOCK_ICON_SIZE));
                     }
-                    let text_x = icon_x.saturating_add(CLOCK_ICON_SIZE as i32);
+                    let text_x = icon_x
+                        .saturating_add(CLOCK_ICON_SIZE as i32)
+                        .saturating_add(CLOCK_ICON_GAP as i32);
                     let tail_width = self.workspace_text_width(tail);
                     wfont.draw_text(
                         &mut pixels,
@@ -973,6 +981,14 @@ mod tests {
         assert_eq!(STATUS_ICON_GAP, 25);
         assert_eq!(STATUS_ICON_LEFT_PAD, 2);
         assert_eq!(STATUS_ICON_RIGHT_PAD, 10);
+    }
+
+    #[test]
+    fn clock_gaps_are_exactly_five_pixels() {
+        assert_eq!(CLOCK_ICON_GAP, 5);
+        assert_eq!(CAPS_ICON_GAP, 5);
+        assert_eq!(clock_content_width(40, false), 14 + 5 + 40);
+        assert_eq!(clock_content_width(40, true), 14 + 5 + 40 + 5 + 14);
     }
 
     #[test]
