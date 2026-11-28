@@ -48,6 +48,9 @@ type IconCache = HashMap<IconKey, Option<Rc<Glyph>>>;
 /// window manager. Cleared wholesale when the limit is reached.
 const MAX_CACHED_GLYPHS: usize = 4096;
 
+/// Fixed size of glyphs drawn as icons inside every popup window.
+pub const POPUP_ICON_SIZE: u32 = 12;
+
 /// A small font set: the requested face plus fallbacks for missing glyphs.
 pub struct FontSet {
     fonts: Vec<Font>,

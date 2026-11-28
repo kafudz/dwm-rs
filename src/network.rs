@@ -29,7 +29,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::bar::write_pixels;
 use crate::calendar::{parse_args, CalendarInvocation};
 use crate::config::DEFAULT_CONFIG;
-use crate::font::FontSet;
+use crate::font::{FontSet, POPUP_ICON_SIZE};
 use crate::keys::{KeyMap, CLEANMASK, CONTROL, LOCK, MOD4, SHIFT};
 use crate::menu::{
     exit_when_orphaned, keymap, keysym_to_char, mix, round_corners, PopupSession, WorkspaceWatch,
@@ -1802,13 +1802,13 @@ fn popup_origin(
     )
 }
 
-/// Interactive and read-only tracks are rendered as crisp two-pixel lines.
+/// Interactive and read-only tracks are rendered as crisp four-pixel bands.
 /// The volume/brightness handle is a tall, one-pixel-wide vertical marker.
-const TRACK_THICKNESS: u32 = 2;
+const TRACK_THICKNESS: u32 = 4;
 const SLIDER_HANDLE_WIDTH: u32 = 1;
 const SLIDER_HANDLE_HEIGHT: u32 = 11;
 
-/// Draw a two-pixel horizontal track from `x0` to `x1`, filled up to `percent`,
+/// Draw a four-pixel horizontal track from `x0` to `x1`, filled up to `percent`,
 /// with an optional 1px-wide, 11px-tall vertical handle at the fill endpoint.
 #[allow(clippy::too_many_arguments)]
 fn draw_track(
@@ -2069,8 +2069,19 @@ fn draw(
         }
         let y = top + (row_h.saturating_sub(font.height) / 2) as i32 - 1;
         let icon = live_icon(l, &panel);
-        if !icon.is_empty() {
-            font.draw_text_at(&mut pixels, w, h, PAD as i32, y, ICON_COL, 0, icon, fg);
+        if let Some(glyph) = icon.chars().next() {
+            let icon_y = top + (row_h.saturating_sub(POPUP_ICON_SIZE) / 2) as i32;
+            font.draw_icon_fitted(
+                &mut pixels,
+                w,
+                h,
+                PAD as i32,
+                icon_y,
+                POPUP_ICON_SIZE,
+                POPUP_ICON_SIZE,
+                glyph,
+                fg,
+            );
         }
         // Icon-less rows (text under a header) start at the left edge.
         let x = if icon.is_empty() { PAD as i32 } else { text_x };
@@ -2406,15 +2417,16 @@ fn draw_prompt(
 
     // Title.
     let top = layout.row_top(0);
-    font.draw_text_at(
+    let icon_y = top + (layout.row_h.saturating_sub(POPUP_ICON_SIZE) / 2) as i32;
+    font.draw_icon_fitted(
         &mut pixels,
         w,
         h,
         PAD as i32,
-        text_y(top),
-        ICON_COL,
-        0,
-        ICON_LOCK,
+        icon_y,
+        POPUP_ICON_SIZE,
+        POPUP_ICON_SIZE,
+        ICON_LOCK.chars().next().unwrap_or(' '),
         colors.sel_fg,
     );
     font.draw_text_at(
@@ -3453,8 +3465,13 @@ mod tests {
     }
 
     #[test]
-    fn all_popup_slider_tracks_are_two_pixels_thick() {
-        assert_eq!(TRACK_THICKNESS, 2);
+    fn popup_icons_share_one_twelve_pixel_size() {
+        assert_eq!(POPUP_ICON_SIZE, 12);
+    }
+
+    #[test]
+    fn all_popup_slider_tracks_are_four_pixels_thick() {
+        assert_eq!(TRACK_THICKNESS, 4);
         let (w, h) = (24, 11);
         let mid = 5;
         let track_top = mid - (TRACK_THICKNESS / 2) as i32;
@@ -3475,8 +3492,8 @@ mod tests {
         );
 
         // At 50%, the handle is a 1px-wide vertical marker at x=11. Its
-        // 11px height is centred on `mid`, the same centreline the 2px
-        // track is anchored to, so both track rows stay under the handle.
+        // 11px height is centred on `mid`, the same centreline the 4px
+        // track is anchored to, so every track row stays under the handle.
         for y in 0..h {
             for x in 0..w {
                 let is_handle = x == 11 && (0..=10).contains(&y);
@@ -3499,7 +3516,7 @@ mod tests {
                 .all(|pixel| *pixel != 0));
         }
 
-        // The battery uses the same two-pixel track without an interactive
+        // The battery uses the same four-pixel track without an interactive
         // handle, preserving its read-only appearance.
         let mut battery = vec![0; (w * h) as usize];
         draw_track(

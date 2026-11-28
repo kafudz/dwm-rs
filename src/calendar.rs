@@ -31,7 +31,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::bar::write_pixels;
 use crate::clock::date_output;
 use crate::config::DEFAULT_CONFIG;
-use crate::font::FontSet;
+use crate::font::{FontSet, POPUP_ICON_SIZE};
 use crate::keys::KeyMap;
 use crate::menu::{exit_when_orphaned, keymap, mix, parse_rect, PopupSession, WorkspaceWatch};
 use crate::util::Rect;
@@ -554,16 +554,16 @@ fn draw(
     let weather_text_x = (PAD + WEATHER_ICON_COL) as i32;
     let line1_y = weather_top + 2;
     let line2_y = line1_y + font.height as i32;
-    let icon_y = weather_top + (m.weather_h.saturating_sub(font.height) / 2) as i32;
-    font.draw_text_at(
+    let icon_y = weather_top + (m.weather_h.saturating_sub(POPUP_ICON_SIZE) / 2) as i32;
+    font.draw_icon_fitted(
         pixels,
         w,
         h,
         PAD as i32,
         icon_y,
-        WEATHER_ICON_COL,
-        0,
-        weather.icon(),
+        POPUP_ICON_SIZE,
+        POPUP_ICON_SIZE,
+        weather.icon().chars().next().unwrap_or(' '),
         accent,
     );
     let temp_w = if weather.temp.is_empty() {
