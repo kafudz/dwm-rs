@@ -307,10 +307,10 @@ pub const DEFAULT_CONFIG: Config = Config {
     top_bar: true,
     bar_height: 32,
     status_gap: 6,
-    font: "Iosevka Nerd Font:size=16",
-    workspace_font: "Iosevka Nerd Font:size=16",
+    font: "VictorMono Nerd Font:size=12",
+    workspace_font: "VictorMono Nerd Font:size=16",
     workspace_font_size: None,
-    layout_font: "Iosevka Nerd Font:size=16",
+    layout_font: "VictorMono Nerd Font:size=14",
     colors: Colors {
         norm_fg: GRAY3,
         norm_bg: GRAY1,
@@ -469,10 +469,13 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.border_px, 1);
         assert_eq!(DEFAULT_CONFIG.master_factor, 0.50);
         assert_eq!(DEFAULT_CONFIG.refresh_rate, 60);
-        assert_eq!(DEFAULT_CONFIG.font, "Iosevka Nerd Font:size=16");
-        assert_eq!(DEFAULT_CONFIG.workspace_font, "Iosevka Nerd Font:size=16");
+        assert_eq!(DEFAULT_CONFIG.font, "VictorMono Nerd Font:size=12");
+        assert_eq!(
+            DEFAULT_CONFIG.workspace_font,
+            "VictorMono Nerd Font:size=16"
+        );
         assert_eq!(DEFAULT_CONFIG.workspace_font_size, None);
-        assert_eq!(DEFAULT_CONFIG.layout_font, "Iosevka Nerd Font:size=16");
+        assert_eq!(DEFAULT_CONFIG.layout_font, "VictorMono Nerd Font:size=14");
         assert_eq!(DEFAULT_CONFIG.rules.len(), 2);
         assert!(!DEFAULT_CONFIG.keys.is_empty());
         assert!(!DEFAULT_CONFIG.buttons.is_empty());

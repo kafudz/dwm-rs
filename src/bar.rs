@@ -30,6 +30,7 @@ use crate::clock::{CLOCK_ICON, CLOCK_ICON_SIZE};
 use crate::config::Config;
 use crate::font::FontSet;
 use crate::monitor::Monitor;
+use crate::network::{status_icon_kind, StatusIcon};
 
 /// `WM_CLASS` advertised by every bar window, identical to upstream's so
 /// scripts and rules that match the bar keep working.
@@ -39,13 +40,11 @@ pub const STATUS_GAP: u32 = 6;
 
 /// Side length of one compact status icon cell, in pixels. Fixed so every
 /// status glyph is rendered at exactly the same size.
-const STATUS_ICON_BOX: u32 = 14;
-/// Spacing between adjacent status/system icon cells.
+const STATUS_ICON_BOX: u32 = 16;
+/// Compact spacing between adjacent status/system icon cells.
 const STATUS_ICON_GAP: u32 = 25;
 /// Small leading inset before the status/system icon cluster.
 const STATUS_ICON_LEFT_PAD: u32 = 2;
-/// Right inset after the power button, the last icon in the cluster.
-const STATUS_ICON_RIGHT_PAD: u32 = 5;
 
 /// Tint of the power/session button, the last icon in the status cluster.
 const POWER_FG: u32 = 0x00d0_5050;
@@ -293,8 +292,9 @@ impl Bar {
         STATUS_ICON_GAP
     }
 
-    /// Small leading inset before the compact status icon cluster. The
-    /// trailing inset is [`STATUS_ICON_RIGHT_PAD`].
+    /// Small leading inset before the compact status icon cluster. There is
+    /// deliberately no trailing inset: the final icon is flush with the
+    /// cluster's right edge so the bar has no artificial right-side padding.
     fn status_icon_left_pad(&self) -> u32 {
         STATUS_ICON_LEFT_PAD.min(self.status_icon_box())
     }
@@ -309,11 +309,9 @@ impl Bar {
         if content == 0 {
             0
         } else {
-            // draw_status_icons() starts at the same leading inset; the fixed
-            // right inset leaves 5 px after the power button.
-            content
-                .saturating_add(self.status_icon_left_pad())
-                .saturating_add(STATUS_ICON_RIGHT_PAD)
+            // Only the leading edge is padded. draw_status_icons() uses the
+            // same inset, leaving the last glyph flush with the right edge.
+            content.saturating_add(self.status_icon_left_pad())
         }
     }
 
@@ -372,8 +370,10 @@ impl Bar {
         )
     }
 
-    /// Draw the compact status icons in uniform cells, raised 2 px and clamped. The
-    /// final icon (power) is tinted with `power_fg`.
+    /// Draw the compact status icons in uniform cells, raised 2 px and clamped. A
+    /// power glyph (shown only on machines without a battery) is tinted with
+    /// `power_fg`; the battery glyph is the combined battery/power icon and
+    /// keeps the normal colour.
     #[allow(clippy::too_many_arguments)]
     fn draw_status_icons(
         &self,
@@ -387,11 +387,9 @@ impl Bar {
     ) {
         let box_w = self.status_icon_box();
         let gap = self.status_icon_gap();
-        let count = text.chars().filter(|c| !c.is_whitespace()).count();
         let y = bar_icon_y(height, box_w);
         let mut cx = x.saturating_add(self.status_icon_left_pad() as i32);
         let mut first = true;
-        let mut index = 0usize;
         for c in text.chars() {
             if c.is_whitespace() {
                 continue;
@@ -399,12 +397,15 @@ impl Bar {
             if !first {
                 cx = cx.saturating_add(gap as i32);
             }
-            let color = if index + 1 == count { power_fg } else { fg };
+            let color = if status_icon_kind(c) == Some(StatusIcon::Power) {
+                power_fg
+            } else {
+                fg
+            };
             self.workspace_font()
                 .draw_icon_fitted(pixels, width, height, cx, y, box_w, box_w, c, color);
             cx = cx.saturating_add(box_w as i32);
             first = false;
-            index += 1;
         }
     }
 
@@ -415,8 +416,8 @@ impl Bar {
         if text.is_empty() || !cfg!(feature = "text") {
             return None;
         }
-        // The clock glyph is rendered in its own fixed 14 px cell; the time
-        // and its existing separator still use the 16 px workspace font size.
+        // The clock glyph is rendered in its own fixed 16 px cell; the time
+        // and its existing separator use the 16 px workspace font size.
         let content_width = text.strip_prefix(CLOCK_ICON).map_or_else(
             || self.workspace_text_width(text),
             |tail| CLOCK_ICON_SIZE.saturating_add(self.workspace_text_width(tail)),
@@ -688,7 +689,7 @@ impl Bar {
             if fits {
                 let left_pad = wlrpad / 2;
                 if let Some(tail) = clock_text.strip_prefix(CLOCK_ICON) {
-                    // Keep the clock glyph visually 14x14 even when the
+                    // Keep the clock glyph visually 16x16 even when the
                     // workspace font is configured smaller. Centre its cell
                     // in the full bar height; draw_icon_fitted() centres the
                     // glyph ink inside that cell. The separator and time
@@ -874,19 +875,20 @@ mod tests {
     fn layout_font_pattern_loads_at_configured_size() {
         let config = &crate::config::DEFAULT_CONFIG;
         let font = FontSet::load(config.layout_font).expect("layout font must be loadable");
-        assert!((font.size() - 16.0).abs() < 0.01);
+        assert!((font.size() - 14.0).abs() < 0.01);
         assert!(font.text_width("T") > 0);
     }
 
     #[test]
     fn all_bar_icons_are_lifted_two_pixels_and_clamped() {
-        // For a 32 px bar, both 14 px status and clock glyphs start 2 px
-        // above the mathematical centre (7). Short bars clamp to zero.
-        assert_eq!(centered_icon_y(32, STATUS_ICON_BOX), 9);
-        assert_eq!(bar_icon_y(32, STATUS_ICON_BOX), 7);
-        assert_eq!(clock_icon_y(32), 7);
-        assert_eq!(bar_icon_y(33, STATUS_ICON_BOX), 7);
-        assert_eq!(bar_icon_y(31, STATUS_ICON_BOX), 6);
+        // For a 32 px bar, 16 px glyphs start 2 px above the mathematical
+        // centre. Clock, network, volume, brightness, battery, and power icons
+        // share this calculation. Short bars clamp the offset to zero.
+        assert_eq!(centered_icon_y(32, 16), 8);
+        assert_eq!(bar_icon_y(32, 16), 6);
+        assert_eq!(clock_icon_y(32), 6);
+        assert_eq!(bar_icon_y(33, 16), 6);
+        assert_eq!(bar_icon_y(31, 16), 5);
         assert_eq!(bar_icon_y(8, 8), 0);
         assert_eq!(bar_icon_y(1, 1), 0);
         assert_eq!(bar_icon_y(0, 1), 0);
@@ -894,10 +896,9 @@ mod tests {
 
     #[test]
     fn status_icon_geometry_matches_compact_bar_spec() {
-        assert_eq!(STATUS_ICON_BOX, 14);
+        assert_eq!(STATUS_ICON_BOX, 16);
         assert_eq!(STATUS_ICON_GAP, 25);
         assert_eq!(STATUS_ICON_LEFT_PAD, 2);
-        assert_eq!(STATUS_ICON_RIGHT_PAD, 5);
     }
 
     #[test]
@@ -913,16 +914,13 @@ mod tests {
 
     #[test]
     fn power_button_is_the_last_cell() {
-        // Four icons in 16 px cells with 16 px gaps, a 2 px leading inset and
-        // a 5 px trailing inset after the power button.
+        // Four icons in 16 px cells with 16 px gaps and a 2 px leading inset.
+        // The final cell ends exactly at the cluster's right edge.
         let content = status_icons_width_for("A B C D", 16, 16);
-        let span = (100, content + 2 + STATUS_ICON_RIGHT_PAD);
+        let span = (100, content + 2);
         let (x, w) = power_span_for(span, "A B C D", 16, 16, 2).expect("power span");
         assert_eq!((x, w), (100 + 2 + 3 * 32, 16));
-        assert_eq!(
-            x + w as i32,
-            span.0 + (span.1 - STATUS_ICON_RIGHT_PAD) as i32
-        );
+        assert_eq!(x + w as i32, span.0 + span.1 as i32);
         assert!(power_span_for((100, 0), "   ", 16, 16, 2).is_none());
     }
 

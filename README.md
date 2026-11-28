@@ -32,7 +32,7 @@ Start your session with `startx` or via your display manager.
 * **Multi-monitor:** RandR hotplug and per-monitor tags.
 * **Systray:** Native XEmbed system tray.
 * **Menu:** Built-in application/command launcher (no `dmenu` required).
-* **Status bar:** Built-in clock, calendar and network/power popups; the root window name (`xsetroot -name`) is still drawn at the right edge.
+* **Status bar:** Built-in clock, calendar, network, volume, brightness and battery/power popups (battery and power share one icon; Wi-Fi passwords are typed into a popup, not a terminal); the root window name (`xsetroot -name`) is still drawn at the right edge.
 
 ## Default Keybindings
 
