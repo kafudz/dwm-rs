@@ -37,6 +37,19 @@ const fn opaque_border(color: u32) -> u32 {
     color | 0xff00_0000
 }
 
+/// Maximum frequency for mouse-driven X11 geometry updates. A 60 Hz cap is a
+/// good default for ordinary displays; higher polling-rate mice still get
+/// their newest queued position, but do not force hundreds of configure/flush
+/// round trips per second. Zero falls back to the default 60 Hz rate.
+fn mouse_frame_interval(refresh_rate: u32) -> Duration {
+    let hz = if refresh_rate == 0 {
+        60
+    } else {
+        refresh_rate.min(240)
+    };
+    Duration::from_nanos(1_000_000_000 / u64::from(hz))
+}
+
 /// `/proc/self/exe` appends `" (deleted)"` after an in-place upgrade. Strip it
 /// so restart execs the currently installed binary.
 fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
@@ -2778,12 +2791,18 @@ impl Wm {
         if !grabbed {
             return;
         }
+        let frame_interval = if cfg!(feature = "refresh-rate") {
+            Some(mouse_frame_interval(self.config.refresh_rate))
+        } else {
+            None
+        };
 
-        // Smooth dragging: never sleep or drop motion events. Each wake-up
-        // drains every queued event, keeps only the newest pointer position
-        // and applies it once, so the window tracks the cursor with no
-        // backlog. The final position is applied even when the release
-        // arrives in the same batch, and every move is flushed immediately.
+        // Smooth dragging: coalesce queued motion events and cap geometry
+        // updates to the configured refresh rate. The short frame wait lets
+        // the X server accumulate the latest pointer position instead of
+        // flooding it with one configure request per high-rate mouse sample.
+        // Each wake-up still drains queued events and keeps only the newest
+        // pointer position. The final position is applied on release.
         let mut released = false;
         while !released {
             let Ok(first) = self.conn.wait_for_event() else {
@@ -2835,6 +2854,11 @@ impl Wm {
                 .configure_window(win, &ConfigureWindowAux::new().x(x).y(y))
                 .ok();
             let _ = self.conn.flush();
+            if !released {
+                if let Some(interval) = frame_interval {
+                    std::thread::sleep(interval);
+                }
+            }
         }
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
         // ICCCM: tell the client its final geometry (the resize path already
@@ -2890,12 +2914,15 @@ impl Wm {
         if !grabbed {
             return;
         }
+        let frame_interval = if cfg!(feature = "refresh-rate") {
+            Some(mouse_frame_interval(self.config.refresh_rate))
+        } else {
+            None
+        };
 
-        // Smooth resizing: no sleeping and no dropped events. Each wake-up
-        // drains the queue, keeps only the newest pointer position and applies
-        // it once, so the window tracks the cursor without backlog. The final
-        // size is applied even if the release arrives in the same batch, and
-        // every resize is flushed immediately.
+        // Smooth resizing: coalesce queued motion events and cap geometry
+        // updates to the configured refresh rate, preserving the final size
+        // when the release event arrives.
         let mut released = false;
         while !released {
             let Ok(first) = self.conn.wait_for_event() else {
@@ -2940,6 +2967,11 @@ impl Wm {
                 .configure_window(win, &ConfigureWindowAux::new().width(rect.w).height(rect.h))
                 .ok();
             let _ = self.conn.flush();
+            if !released {
+                if let Some(interval) = frame_interval {
+                    std::thread::sleep(interval);
+                }
+            }
         }
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
         self.send_configure_notify(key);
@@ -3091,10 +3123,30 @@ fn normalize_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_layout_kind, normalize_rects, opaque_border, strip_deleted_suffix};
+    use super::{
+        mouse_frame_interval, next_layout_kind, normalize_rects, opaque_border,
+        strip_deleted_suffix,
+    };
     use crate::layout::LayoutKind;
     use crate::util::Rect;
     use std::path::PathBuf;
+    use std::time::Duration;
+
+    #[test]
+    fn mouse_update_rate_is_bounded_and_never_zero() {
+        assert_eq!(
+            mouse_frame_interval(60),
+            Duration::from_nanos(1_000_000_000 / 60)
+        );
+        assert_eq!(
+            mouse_frame_interval(0),
+            Duration::from_nanos(1_000_000_000 / 60)
+        );
+        assert_eq!(
+            mouse_frame_interval(u32::MAX),
+            Duration::from_nanos(1_000_000_000 / 240)
+        );
+    }
 
     #[test]
     fn border_colours_are_opaque_argb() {

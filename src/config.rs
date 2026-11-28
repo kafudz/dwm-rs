@@ -71,7 +71,8 @@ pub struct Config {
     pub resize_hints: bool,
     pub lock_fullscreen: bool,
     pub focus_follows_mouse: bool,
-    /// Throttle for interactive move/resize, in events per second.
+    /// Maximum interactive move/resize update rate, in frames per second.
+    /// Values above 240 are capped; zero falls back to 60 Hz.
     pub refresh_rate: u32,
     pub show_systray: bool,
     /// `None` means "follow the selected monitor"; `Some(n)` pins to monitor n.

@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Read};
 use std::process::{Child, Command, ExitStatus, Output as ProcessOutput, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -94,6 +95,12 @@ const BATTERY_POLL_TICK: Duration = Duration::from_millis(100);
 const EDITOR: &str = "nm-connection-editor";
 /// Hardware/service queries must not keep a just-opened popup waiting forever.
 const READ_COMMAND_TIMEOUT: Duration = Duration::from_millis(1800);
+/// A status helper should never be able to exhaust the WM's memory by writing
+/// an unexpectedly large response (for example, a broken command wrapper).
+const MAX_COMMAND_OUTPUT_BYTES: usize = 256 * 1024;
+/// Do not wait indefinitely for stdout EOF if a child leaves a pipe inherited
+/// by a helper process after the command itself has exited.
+const COMMAND_OUTPUT_CLOSE_GRACE: Duration = Duration::from_millis(250);
 /// Explicit user-requested changes get a little longer, but still must finish.
 const ACTION_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -110,12 +117,26 @@ fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<P
         let _ = child.wait();
         return Err(io::Error::other("command stdout pipe was not created"));
     };
-    let reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut stdout = stdout;
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
+    // Read stdout independently so a full pipe cannot deadlock child.wait.
+    // The `take` cap bounds memory even if a command emits runaway output.
+    // A channel lets us impose a short EOF grace period after the child exits;
+    // a descendant that inherited stdout must never freeze the WM in join().
+    let (output_tx, output_rx) = mpsc::sync_channel(1);
+    let reader = match thread::Builder::new()
+        .name("dwm-rs-command-stdout".into())
+        .spawn(move || {
+            let mut bytes = Vec::with_capacity(4096);
+            let mut stdout = stdout.take((MAX_COMMAND_OUTPUT_BYTES + 1) as u64);
+            let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = output_tx.send(result);
+        })
+    {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = stop_child(&mut child);
+            return Err(error);
+        }
+    };
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -126,7 +147,10 @@ fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<P
             }
             Ok(None) => {
                 let _ = stop_child(&mut child);
-                let _ = reader.join();
+                // Detach the bounded reader rather than risking a blocking
+                // join if a grandchild inherited the pipe.
+                drop(output_rx);
+                drop(reader);
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("command exceeded {} ms", timeout.as_millis()),
@@ -134,12 +158,37 @@ fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<P
             }
             Err(error) => {
                 let _ = stop_child(&mut child);
-                let _ = reader.join();
+                drop(output_rx);
+                drop(reader);
                 return Err(error);
             }
         }
     };
-    let stdout = reader.join().unwrap_or_default();
+    let stdout = match output_rx.recv_timeout(COMMAND_OUTPUT_CLOSE_GRACE) {
+        Ok(Ok(stdout)) => stdout,
+        Ok(Err(error)) => {
+            drop(reader);
+            return Err(error);
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            drop(reader);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "command stdout pipe stayed open after the command exited",
+            ));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            drop(reader);
+            return Err(io::Error::other("command stdout reader stopped unexpectedly"));
+        }
+    };
+    drop(reader);
+    if stdout.len() > MAX_COMMAND_OUTPUT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("command output exceeded {MAX_COMMAND_OUTPUT_BYTES} bytes"),
+        ));
+    }
     Ok(ProcessOutput {
         status,
         stdout,
@@ -3209,6 +3258,15 @@ mod tests {
             state: state.into(),
             connection: conn.into(),
         }
+    }
+
+    #[test]
+    fn command_output_capture_rejects_oversized_responses() {
+        let mut command = Command::new("head");
+        command.args(["-c", "262145", "/dev/zero"]);
+        let error = output_with_timeout(&mut command, Duration::from_secs(2))
+            .expect_err("oversized command output must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

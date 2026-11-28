@@ -33,6 +33,7 @@ Start your session with `startx` or via your display manager.
 * **Systray:** Native XEmbed system tray.
 * **Menu:** Built-in application/command launcher (no `dmenu` required).
 * **Status bar:** Built-in clock, calendar and network/power popups; the root window name (`xsetroot -name`) is still drawn at the right edge.
+* **Input load control:** Interactive move/resize coalesces pointer events and caps X11 geometry updates at `Config::refresh_rate` (default 60 Hz, maximum 240 Hz).
 
 ## Default Keybindings
 
