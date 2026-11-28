@@ -27,8 +27,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
 use crate::clock::{
-    clock_text_parts, CAPS_ICON, CAPS_ICON_GAP, CAPS_ICON_SIZE, CLOCK_ICON, CLOCK_ICON_GAP,
-    CLOCK_ICON_SIZE,
+    clock_text_parts, CAPS_ICON, CAPS_ICON_GAP, CAPS_ICON_SIZE, CAPS_UNLOCK_ICON, CLOCK_ICON,
+    CLOCK_ICON_GAP, CLOCK_ICON_SIZE,
 };
 use crate::config::Config;
 use crate::font::FontSet;
@@ -174,15 +174,12 @@ fn icon_index_at(
 }
 
 /// Width of the clock's rendered content: 14 px icon, a 10 px gap, the time,
-/// then (when Caps Lock is on) another 10 px gap and a 14 px lock icon.
-fn clock_content_width(text_width: u32, caps_lock: bool) -> u32 {
-    let mut width = clock_overline_width(text_width);
-    if caps_lock {
-        width = width
-            .saturating_add(CAPS_ICON_GAP)
-            .saturating_add(CAPS_ICON_SIZE);
-    }
-    width
+/// then another 10 px gap and a 14 px lock / unlocked-padlock icon. The state
+/// glyph is always present, so the clock does not shift when Caps Lock flips.
+fn clock_content_width(text_width: u32) -> u32 {
+    clock_overline_width(text_width)
+        .saturating_add(CAPS_ICON_GAP)
+        .saturating_add(CAPS_ICON_SIZE)
 }
 
 /// Width of the popup overline: the clock icon, its gap, and the time. The
@@ -457,10 +454,10 @@ impl Bar {
         if text.is_empty() || !cfg!(feature = "text") {
             return None;
         }
-        // The clock glyph and optional lock glyph are fixed 14 px cells with
-        // exact 10 px gaps; the time itself uses the workspace font size.
+        // The clock glyph and the Caps Lock state glyph are fixed 14 px cells
+        // with exact 10 px gaps; the time itself uses the workspace font size.
         let content_width = match clock_text_parts(text) {
-            Some((tail, caps)) => clock_content_width(self.workspace_text_width(tail), caps),
+            Some((tail, _)) => clock_content_width(self.workspace_text_width(tail)),
             None => self.workspace_text_width(text),
         };
         let w = content_width.saturating_add(self.workspace_lrpad());
@@ -737,11 +734,11 @@ impl Bar {
             if fits {
                 let left_pad = wlrpad / 2;
                 if let Some((tail, caps_lock)) = clock_text_parts(clock_text) {
-                    // Keep the clock glyph visually 14x14 even when the
-                    // workspace font is configured smaller. Centre its cell
-                    // in the full bar height; draw_icon_fitted() centres the
-                    // glyph ink inside that cell. Both gaps are exact pixels,
-                    // and clock_span() measures this same layout so the click
+                    // Keep both glyphs visually 14x14 even when the workspace
+                    // font is configured smaller. Centre each cell in the full
+                    // bar height; draw_icon_fitted() centres the glyph ink
+                    // inside that cell. Both gaps are exact pixels, and
+                    // clock_span() measures this same layout so the click
                     // target stays in sync.
                     let icon_x = cx.saturating_add(left_pad as i32);
                     let icon_y = clock_icon_y(height);
@@ -776,23 +773,28 @@ impl Bar {
                         tail,
                         c.sel_fg,
                     );
-                    if caps_lock {
-                        let caps_x = text_x
-                            .saturating_add(tail_width as i32)
-                            .saturating_add(CAPS_ICON_GAP as i32);
-                        if let Some(glyph) = CAPS_ICON.chars().next() {
-                            wfont.draw_icon_fitted(
-                                &mut pixels,
-                                width,
-                                height,
-                                caps_x,
-                                icon_y,
-                                CAPS_ICON_SIZE,
-                                CAPS_ICON_SIZE,
-                                glyph,
-                                c.sel_bg,
-                            );
-                        }
+                    let caps_x = text_x
+                        .saturating_add(tail_width as i32)
+                        .saturating_add(CAPS_ICON_GAP as i32);
+                    // Locked uses the accent; unlocked stays dimmer but is
+                    // always drawn so the state is visible on the right.
+                    let (glyph, glyph_color) = if caps_lock {
+                        (CAPS_ICON.chars().next(), c.sel_bg)
+                    } else {
+                        (CAPS_UNLOCK_ICON.chars().next(), c.norm_fg)
+                    };
+                    if let Some(glyph) = glyph {
+                        wfont.draw_icon_fitted(
+                            &mut pixels,
+                            width,
+                            height,
+                            caps_x,
+                            icon_y,
+                            CAPS_ICON_SIZE,
+                            CAPS_ICON_SIZE,
+                            glyph,
+                            glyph_color,
+                        );
                     }
                 } else {
                     wfont.draw_text(
@@ -964,6 +966,21 @@ mod tests {
     }
 
     #[test]
+    fn layout_symbols_render_a_glyph_wider_than_the_letter_alone() {
+        let config = &crate::config::DEFAULT_CONFIG;
+        let font = FontSet::load(config.layout_font).expect("layout font must be loadable");
+        for kind in [
+            crate::layout::LayoutKind::Clockwise,
+            crate::layout::LayoutKind::Floating,
+            crate::layout::LayoutKind::Monocle,
+        ] {
+            let symbol = kind.symbol();
+            let letter = &symbol[symbol.chars().next().expect("glyph").len_utf8()..];
+            assert!(font.text_width(symbol) > font.text_width(letter));
+        }
+    }
+
+    #[test]
     fn all_bar_icons_are_lifted_two_pixels_and_clamped() {
         // For a 32 px bar, both 14 px status and clock glyphs start 2 px
         // above the mathematical centre (7). Short bars clamp to zero.
@@ -993,9 +1010,10 @@ mod tests {
     fn clock_gaps_are_exactly_ten_pixels() {
         assert_eq!(CLOCK_ICON_GAP, 10);
         assert_eq!(CAPS_ICON_GAP, 10);
-        assert_eq!(clock_content_width(40, false), 14 + 10 + 40);
-        assert_eq!(clock_content_width(40, true), 14 + 10 + 40 + 10 + 14);
+        assert_eq!(clock_content_width(40), 14 + 10 + 40 + 10 + 14);
         assert_eq!(clock_overline_width(40), 14 + 10 + 40);
+        assert_eq!(CAPS_ICON.chars().count(), 1);
+        assert_eq!(CAPS_UNLOCK_ICON.chars().count(), 1);
     }
 
     #[test]

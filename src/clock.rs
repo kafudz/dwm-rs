@@ -25,34 +25,40 @@ pub const CLOCK_ICON_SIZE: u32 = 14;
 pub const CLOCK_ICON_GAP: u32 = 10;
 /// Nerd Font padlock (nf-fa-lock) shown after the time while Caps Lock is on.
 pub const CAPS_ICON: &str = "\u{f023}";
+/// Nerd Font open padlock (nf-fa-unlock) shown after the time while Caps Lock
+/// is off. The indicator is always on the right of the clock.
+pub const CAPS_UNLOCK_ICON: &str = "\u{f09c}";
 /// Fixed pixel size of the Caps Lock glyph in the bar.
 pub const CAPS_ICON_SIZE: u32 = 14;
 /// Gap between the time text and the Caps Lock glyph.
 pub const CAPS_ICON_GAP: u32 = 10;
 
 /// Current local time as bar text, e.g. `16:51`. The bar draws explicit 10 px
-/// gaps around the time, so the string itself carries no separator spaces. An
-/// active Caps Lock appends a lock glyph on the right. Empty when `date` is
-/// unavailable, in which case the bar simply shows no clock.
+/// gaps around the time, so the string itself carries no separator spaces. A
+/// lock or unlocked-padlock glyph always follows the time on the right, so the
+/// Caps Lock state stays visible. Empty when `date` is unavailable, in which
+/// case the bar simply shows no clock.
 pub fn clock_text(caps_lock: bool) -> String {
     with_clock_icon(&date_output(CLOCK_FORMAT), caps_lock)
 }
 
-/// Join the clock glyph, time and optional Caps Lock glyph. Spacing is left to
-/// the bar renderer so both gaps are exact pixels rather than font-dependent
-/// space characters.
+/// Join the clock glyph, time and Caps Lock state glyph. Spacing is left to the
+/// bar renderer so both gaps are exact pixels rather than font-dependent space
+/// characters.
 fn with_clock_icon(time: &str, caps_lock: bool) -> String {
     if time.is_empty() {
         return String::new();
     }
-    let mut text = format!("{CLOCK_ICON}{time}");
-    if caps_lock {
-        text.push_str(CAPS_ICON);
-    }
-    text
+    let state = if caps_lock {
+        CAPS_ICON
+    } else {
+        CAPS_UNLOCK_ICON
+    };
+    format!("{CLOCK_ICON}{time}{state}")
 }
 
-/// Split the bar clock text into its time tail and Caps Lock suffix. The bar
+/// Split the bar clock text into its time tail and Caps Lock state. The bool is
+/// `true` for the locked glyph and `false` for the unlocked one. The bar
 /// renderer uses the tail for ordinary text and draws both icons as fitted
 /// glyphs, so the whole layout stays measured by [`super::bar::Bar::clock_span`].
 pub fn clock_text_parts(text: &str) -> Option<(&str, bool)> {
@@ -60,7 +66,8 @@ pub fn clock_text_parts(text: &str) -> Option<(&str, bool)> {
     if let Some(time) = tail.strip_suffix(CAPS_ICON) {
         Some((time, true))
     } else {
-        Some((tail, false))
+        tail.strip_suffix(CAPS_UNLOCK_ICON)
+            .map(|time| (time, false))
     }
 }
 
@@ -195,6 +202,8 @@ mod tests {
         assert_eq!(CLOCK_ICON_SIZE, 14);
         assert_eq!(CLOCK_ICON_GAP, 10);
         assert_eq!(CAPS_ICON.chars().count(), 1);
+        assert_eq!(CAPS_UNLOCK_ICON.chars().count(), 1);
+        assert_ne!(CAPS_ICON, CAPS_UNLOCK_ICON);
         assert_eq!(CAPS_ICON_SIZE, 14);
         assert_eq!(CAPS_ICON_GAP, 10);
         assert_eq!(CLOCK_FORMAT, "+%H:%M");
@@ -204,20 +213,22 @@ mod tests {
     fn clock_icon_does_not_embed_a_space_before_time() {
         assert_eq!(
             with_clock_icon("21:45", false),
-            format!("{CLOCK_ICON}21:45")
+            format!("{CLOCK_ICON}21:45{CAPS_UNLOCK_ICON}")
         );
         assert!(with_clock_icon("", false).is_empty());
         assert!(with_clock_icon("", true).is_empty());
     }
 
     #[test]
-    fn caps_lock_icon_is_appended_after_the_time() {
-        let plain = with_clock_icon("21:45", false);
-        let caps = with_clock_icon("21:45", true);
-        assert_eq!(caps, format!("{plain}{CAPS_ICON}"));
-        assert_eq!(clock_text_parts(&plain), Some(("21:45", false)));
-        assert_eq!(clock_text_parts(&caps), Some(("21:45", true)));
+    fn caps_lock_state_icon_is_always_appended_after_the_time() {
+        let unlocked = with_clock_icon("21:45", false);
+        let locked = with_clock_icon("21:45", true);
+        assert_eq!(unlocked, format!("{CLOCK_ICON}21:45{CAPS_UNLOCK_ICON}"));
+        assert_eq!(locked, format!("{CLOCK_ICON}21:45{CAPS_ICON}"));
+        assert_eq!(clock_text_parts(&unlocked), Some(("21:45", false)));
+        assert_eq!(clock_text_parts(&locked), Some(("21:45", true)));
         assert_eq!(clock_text_parts(""), None);
+        assert_eq!(clock_text_parts(&format!("{CLOCK_ICON}21:45")), None);
     }
 
     #[test]

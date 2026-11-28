@@ -12,23 +12,24 @@ use crate::util::Rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutKind {
-    /// Nerd Font glyph plus `C` — two columns filled clockwise: left, right,
-    /// below right, below left, and so on.
+    /// Tiling Nerd Font glyph plus `C` — two columns filled clockwise: left,
+    /// right, below right, below left, and so on.
     Clockwise,
-    /// Nerd Font glyph plus `F` — clients keep their own geometry.
+    /// Floating Nerd Font glyph plus `F` — clients keep their own geometry.
     Floating,
-    /// Nerd Font glyph plus `M` — one maximised client at a time.
+    /// Monocle Nerd Font glyph plus `M` — one maximised client at a time.
     Monocle,
 }
 
 impl LayoutKind {
     /// Symbols from upstream `config.h`, including the Nerd Font glyphs.
-    /// NOTE: restore your original glyph codepoints here; upload stripped them.
+    /// Escapes keep the codepoints intact when the source is copied through
+    /// tools that strip literal private-use characters.
     pub const fn symbol(self) -> &'static str {
         match self {
-            Self::Clockwise => "  C",
-            Self::Floating => "  F",
-            Self::Monocle => "  M",
+            Self::Clockwise => "\u{e62a}  C",
+            Self::Floating => "\u{f2d2}  F",
+            Self::Monocle => "\u{eb7f}  M",
         }
     }
 
@@ -104,9 +105,20 @@ mod tests {
 
     #[test]
     fn symbols_match_upstream() {
-        assert_eq!(LayoutKind::Clockwise.symbol(), "  C");
-        assert_eq!(LayoutKind::Floating.symbol(), "  F");
-        assert_eq!(LayoutKind::Monocle.symbol(), "  M");
+        assert_eq!(LayoutKind::Clockwise.symbol(), "\u{e62a}  C");
+        assert_eq!(LayoutKind::Floating.symbol(), "\u{f2d2}  F");
+        assert_eq!(LayoutKind::Monocle.symbol(), "\u{eb7f}  M");
+        for symbol in [
+            LayoutKind::Clockwise.symbol(),
+            LayoutKind::Floating.symbol(),
+            LayoutKind::Monocle.symbol(),
+        ] {
+            assert!(symbol
+                .chars()
+                .next()
+                .is_some_and(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)));
+            assert!(symbol.ends_with(|c: char| c.is_ascii_uppercase()));
+        }
     }
 
     #[test]
