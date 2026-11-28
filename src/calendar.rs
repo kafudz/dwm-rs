@@ -33,7 +33,10 @@ use crate::clock::date_output;
 use crate::config::DEFAULT_CONFIG;
 use crate::font::FontSet;
 use crate::keys::KeyMap;
-use crate::menu::{exit_when_orphaned, keymap, mix, parse_rect, PopupSession, WorkspaceWatch};
+use crate::menu::{
+    draw_frame, exit_when_orphaned, keymap, mix, parse_rect, PopupSession, WorkspaceWatch,
+    POPUP_BORDER,
+};
 use crate::util::Rect;
 
 const CAL_WM_CLASS: &[u8] = b"dwm-rs-calendar\0dwm-rs-calendar\0";
@@ -537,16 +540,13 @@ fn draw(
     let bg = colors.norm_bg & 0x00ff_ffff;
     let dim = mix(bg, colors.norm_fg, 0.55);
     let accent = colors.sel_bg & 0x00ff_ffff;
-    let border = mix(colors.norm_border, accent, 0.6);
+    let border = accent;
     let rule = mix(bg, colors.norm_fg, 0.18);
     let (w, h) = (m.width, m.height);
 
     pixels.clear();
     pixels.resize(w as usize * h as usize, bg);
-    FontSet::fill_rect(pixels, w, h, 0, 0, w, 1, border);
-    FontSet::fill_rect(pixels, w, h, 0, h as i32 - 1, w, 1, border);
-    FontSet::fill_rect(pixels, w, h, 0, 0, 1, h, border);
-    FontSet::fill_rect(pixels, w, h, w as i32 - 1, 0, 1, h, border);
+    draw_frame(pixels, w, h, border, POPUP_BORDER);
 
     // Weather block: condition icon, condition, right-aligned temperature, and
     // the location underneath.
@@ -682,7 +682,7 @@ fn draw(
                 m.cell_h - 2,
                 accent,
             );
-            colors.sel_fg
+            colors.accent_fg
         } else if col == 6 {
             // Sundays are slightly dimmed to mark the end of the week.
             mix(colors.norm_fg, bg, 0.25)

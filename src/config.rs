@@ -14,11 +14,15 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) << 16 | (g as u32) << 8 | b as u32
 }
 
-const GRAY1: u32 = rgb(0x12, 0x13, 0x14);
-const GRAY2: u32 = rgb(0x44, 0x44, 0x44);
-const GRAY3: u32 = rgb(0xbb, 0xbb, 0xbb);
-const GRAY4: u32 = rgb(0xee, 0xee, 0xee);
-const CYAN: u32 = rgb(0x00, 0x55, 0x77);
+// Omarchy's default theme (Tokyo Night): a flat dark surface, soft blue-grey
+// text and a single blue accent. Everything else in the UI is derived from
+// these four colours, so changing them re-themes the bar and every popup.
+const BACKGROUND: u32 = rgb(0x1a, 0x1b, 0x26);
+const FOREGROUND: u32 = rgb(0xa9, 0xb1, 0xd6);
+const MUTED: u32 = rgb(0x44, 0x4b, 0x6a);
+const ACCENT: u32 = rgb(0x7a, 0xa2, 0xf7);
+/// Brighter text for titles, headers and the text being typed.
+const BRIGHT: u32 = rgb(0xc0, 0xca, 0xf5);
 
 const VOL_UP: &[&str] = &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "+5%"];
 const VOL_DOWN: &[&str] = &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"];
@@ -33,6 +37,8 @@ pub struct Colors {
     pub norm_bg: u32,
     pub norm_border: u32,
     pub sel_fg: u32,
+    /// Text drawn on top of an accent fill (selected rows, today's date).
+    pub accent_fg: u32,
     pub sel_bg: u32,
     pub sel_border: u32,
 }
@@ -301,7 +307,7 @@ const fn build_all_keys() -> [KeyBinding; BASE_KEYS.len() + NUM_TAGS * 4] {
 const ALL_KEYS: [KeyBinding; BASE_KEYS.len() + NUM_TAGS * 4] = build_all_keys();
 
 pub const DEFAULT_CONFIG: Config = Config {
-    border_px: 1,
+    border_px: 2,
     snap: 32,
     show_bar: true,
     top_bar: true,
@@ -312,12 +318,13 @@ pub const DEFAULT_CONFIG: Config = Config {
     workspace_font_size: None,
     layout_font: "Iosevka Nerd Font:size=16",
     colors: Colors {
-        norm_fg: GRAY3,
-        norm_bg: GRAY1,
-        norm_border: GRAY2,
-        sel_fg: GRAY4,
-        sel_bg: CYAN,
-        sel_border: CYAN,
+        norm_fg: FOREGROUND,
+        norm_bg: BACKGROUND,
+        norm_border: MUTED,
+        sel_fg: BRIGHT,
+        accent_fg: BACKGROUND,
+        sel_bg: ACCENT,
+        sel_border: ACCENT,
     },
     tags: ["1", "2", "3", "4", "5", "6", "7", "8", "9"],
     rules: &[
@@ -466,7 +473,7 @@ mod tests {
     fn config_matches_upstream_structure() {
         assert_eq!(DEFAULT_CONFIG.layouts.len(), 3);
         assert_eq!(DEFAULT_CONFIG.tags.len(), NUM_TAGS);
-        assert_eq!(DEFAULT_CONFIG.border_px, 1);
+        assert_eq!(DEFAULT_CONFIG.border_px, 2);
         assert_eq!(DEFAULT_CONFIG.master_factor, 0.50);
         assert_eq!(DEFAULT_CONFIG.refresh_rate, 60);
         assert_eq!(DEFAULT_CONFIG.font, "Iosevka Nerd Font:size=16");
@@ -485,6 +492,16 @@ mod tests {
             assert!(!argv.is_empty());
             assert!(!argv[0].starts_with(' ') && !argv[0].ends_with(' '));
         }
+    }
+
+    #[test]
+    fn palette_is_omarchy_tokyo_night() {
+        let c = DEFAULT_CONFIG.colors;
+        assert_eq!(c.norm_bg, 0x001a_1b26);
+        assert_eq!(c.norm_fg, 0x00a9_b1d6);
+        assert_eq!(c.sel_bg, 0x007a_a2f7);
+        // Text on the accent colour must be the dark surface, not the accent.
+        assert_eq!(c.accent_fg, c.norm_bg);
     }
 
     #[test]

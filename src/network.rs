@@ -31,7 +31,10 @@ use crate::calendar::{parse_args, CalendarInvocation};
 use crate::config::DEFAULT_CONFIG;
 use crate::font::FontSet;
 use crate::keys::KeyMap;
-use crate::menu::{exit_when_orphaned, keymap, mix, round_corners, PopupSession, WorkspaceWatch};
+use crate::menu::{
+    draw_frame, exit_when_orphaned, keymap, mix, round_corners, PopupSession, WorkspaceWatch,
+    POPUP_BORDER,
+};
 use crate::util::Rect;
 
 const NET_WM_CLASS: &[u8] = b"dwm-rs-network\0dwm-rs-network\0";
@@ -64,7 +67,7 @@ const POWER_BUTTON_TEXT_GAP: u32 = 8;
 const POWER_BUTTON_COLS: u32 = 2;
 const POWER_BUTTON_ROWS: u32 = 2;
 /// Tint used while confirming a destructive session action.
-const DANGER: u32 = 0x00d0_5050;
+const DANGER: u32 = 0x00f7_768e;
 /// Width of the symbol column at the left of every popup row. It is wider than
 /// the glyphs on purpose: the slack is the gap between symbol and text.
 const ICON_COL: u32 = 34;
@@ -1218,11 +1221,7 @@ fn build_popup(
         PopupMode::Brightness => {
             push_brightness(&mut lines, panel);
             if lines.is_empty() {
-                lines.push(line(
-                    Kind::Dim,
-                    "",
-                    "No backlight found (brightnessctl)",
-                ));
+                lines.push(line(Kind::Dim, "", "No backlight found (brightnessctl)"));
             }
         }
         PopupMode::System => {
@@ -1611,7 +1610,7 @@ fn draw(
     let bg = colors.norm_bg & 0x00ff_ffff;
     let dim = mix(bg, colors.norm_fg, 0.55);
     let accent = colors.sel_bg & 0x00ff_ffff;
-    let border = mix(colors.norm_border, accent, 0.6);
+    let border = accent;
     let rule = mix(bg, colors.norm_fg, 0.18);
     let action_bg = mix(bg, colors.norm_fg, 0.09);
     let empty = mix(bg, colors.norm_fg, 0.22);
@@ -1619,10 +1618,7 @@ fn draw(
     let (w, h) = (m.width, m.height);
 
     let mut pixels = vec![bg; w as usize * h as usize];
-    FontSet::fill_rect(&mut pixels, w, h, 0, 0, w, 1, border);
-    FontSet::fill_rect(&mut pixels, w, h, 0, h as i32 - 1, w, 1, border);
-    FontSet::fill_rect(&mut pixels, w, h, 0, 0, 1, h, border);
-    FontSet::fill_rect(&mut pixels, w, h, w as i32 - 1, 0, 1, h, border);
+    draw_frame(&mut pixels, w, h, border, POPUP_BORDER);
 
     let text_x = (PAD + ICON_COL) as i32;
     let right_edge = (w - PAD) as i32;
@@ -1680,9 +1676,9 @@ fn draw(
                 });
                 // Charging: green. Low and discharging: red.
                 let fill = if b.charging {
-                    0x0050_b070
+                    0x009e_ce6a
                 } else if b.percent <= 15 {
-                    0x00d0_5050
+                    0x00f7_768e
                 } else {
                     bright_fill
                 };
@@ -2063,8 +2059,13 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         let volume_task = scope.spawn(move || if want_volume { read_volume() } else { None });
         let microphone_task =
             scope.spawn(move || if want_volume { read_microphone() } else { None });
-        let brightness_task =
-            scope.spawn(move || if want_brightness { read_brightness() } else { None });
+        let brightness_task = scope.spawn(move || {
+            if want_brightness {
+                read_brightness()
+            } else {
+                None
+            }
+        });
         let battery_task = scope.spawn(move || if want_battery { read_battery() } else { None });
 
         (
@@ -3032,7 +3033,10 @@ mod tests {
             height: 200,
             rows: Vec::new(),
         };
-        assert_eq!(popup_origin(area, false, Some(960), &odd, 1920, 1080).0, 800);
+        assert_eq!(
+            popup_origin(area, false, Some(960), &odd, 1920, 1080).0,
+            800
+        );
         // No anchor: left end of the bar.
         assert_eq!(popup_origin(area, false, None, &m, 1920, 1080), (4, 34));
         // Bottom bar: above it.
@@ -3196,7 +3200,10 @@ mod tests {
         assert_eq!(status_icon_kind(c(ICON_OFFLINE)), Some(StatusIcon::Network));
         assert_eq!(status_icon_kind(c(ICON_VOL_OFF)), Some(StatusIcon::Volume));
         assert_eq!(status_icon_kind(c(ICON_VOL_HIGH)), Some(StatusIcon::Volume));
-        assert_eq!(status_icon_kind(c(ICON_BRIGHT)), Some(StatusIcon::Brightness));
+        assert_eq!(
+            status_icon_kind(c(ICON_BRIGHT)),
+            Some(StatusIcon::Brightness)
+        );
         assert_eq!(status_icon_kind(c(BATTERY_FULL)), Some(StatusIcon::Battery));
         assert_eq!(
             status_icon_kind(c(BATTERY_CHARGING[3])),

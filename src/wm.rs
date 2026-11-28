@@ -1719,14 +1719,6 @@ impl Wm {
         let systray_width = self.systray_width_for(mon_idx);
         let status_width = self.status_width(mon_idx);
         let is_selected = mon_idx == self.focused_monitor;
-        let focused_tags = if is_selected {
-            self.focused_client()
-                .and_then(|k| self.clients.get(k))
-                .filter(|c| c.monitor == mon_idx && c.is_visible_on(mon.selected_tags))
-                .map_or(0, |c| c.tags)
-        } else {
-            0
-        };
         let network_span = self.network_span(mon_idx);
         let conn = &self.conn;
         let atoms = &self.atoms;
@@ -1740,7 +1732,6 @@ impl Wm {
             config,
             occupied,
             urgent,
-            focused_tags,
             systray_width,
             status_width,
             is_selected,
@@ -2054,9 +2045,7 @@ impl Wm {
     /// The status icon under bar x coordinate `x` on monitor `mon_idx`.
     pub fn status_icon_at(&self, mon_idx: usize, x: i32) -> Option<StatusIcon> {
         let span = self.network_span(mon_idx)?;
-        let index = self
-            .bar
-            .status_icon_index_at(span, &self.network_text, x)?;
+        let index = self.bar.status_icon_index_at(span, &self.network_text, x)?;
         self.network_text
             .chars()
             .filter(|c| !c.is_whitespace())
@@ -2182,7 +2171,11 @@ impl Wm {
 
     /// Brightness slider.
     pub fn spawn_brightness(&mut self) {
-        self.spawn_status_popup(PopupKind::Brightness, "--brightness", StatusIcon::Brightness);
+        self.spawn_status_popup(
+            PopupKind::Brightness,
+            "--brightness",
+            StatusIcon::Brightness,
+        );
     }
 
     /// Battery level and power/session actions, below the battery icon.
