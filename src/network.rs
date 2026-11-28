@@ -2215,7 +2215,53 @@ fn open_popup_window(
     width: u32,
     height: u32,
 ) -> Result<Window> {
-    let window = open_popup_window(&conn, &screen, x, y, m.width, m.height)?;
+    let window = conn.generate_id()?;
+    conn.create_window(
+        screen.root_depth,
+        window,
+        screen.root,
+        x,
+        y,
+        width.min(u32::from(u16::MAX)) as u16,
+        height.min(u32::from(u16::MAX)) as u16,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(DEFAULT_CONFIG.colors.norm_bg)
+            .override_redirect(1)
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::KEY_PRESS
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::BUTTON1_MOTION
+                    | EventMask::STRUCTURE_NOTIFY,
+            ),
+    )?;
+    conn.change_property(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        8,
+        NET_WM_CLASS.len() as u32,
+        NET_WM_CLASS,
+    )?;
+    conn.change_property(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        8,
+        NET_TITLE.len() as u32,
+        NET_TITLE,
+    )?;
+    conn.map_window(window)?;
+    conn.configure_window(
+        window,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+    )?;
     Ok(window)
 }
 
@@ -2334,53 +2380,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     let gc = conn.generate_id()?;
     conn.create_gc(gc, screen.root, &CreateGCAux::new())?;
 
-    let window = conn.generate_id()?;
-    conn.create_window(
-        screen.root_depth,
-        window,
-        screen.root,
-        x,
-        y,
-        m.width.min(u32::from(u16::MAX)) as u16,
-        m.height.min(u32::from(u16::MAX)) as u16,
-        0,
-        WindowClass::INPUT_OUTPUT,
-        screen.root_visual,
-        &CreateWindowAux::new()
-            .background_pixel(DEFAULT_CONFIG.colors.norm_bg)
-            .override_redirect(1)
-            .event_mask(
-                EventMask::EXPOSURE
-                    | EventMask::KEY_PRESS
-                    | EventMask::BUTTON_PRESS
-                    | EventMask::BUTTON_RELEASE
-                    | EventMask::BUTTON1_MOTION
-                    | EventMask::STRUCTURE_NOTIFY,
-            ),
-    )?;
-    conn.change_property(
-        PropMode::REPLACE,
-        window,
-        AtomEnum::WM_CLASS,
-        AtomEnum::STRING,
-        8,
-        NET_WM_CLASS.len() as u32,
-        NET_WM_CLASS,
-    )?;
-    conn.change_property(
-        PropMode::REPLACE,
-        window,
-        AtomEnum::WM_NAME,
-        AtomEnum::STRING,
-        8,
-        NET_TITLE.len() as u32,
-        NET_TITLE,
-    )?;
-    conn.map_window(window)?;
-    conn.configure_window(
-        window,
-        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-    )?;
+    let window = open_popup_window(&conn, &screen, x, y, m.width, m.height)?;
 
     let map = keymap(&conn)?;
     let watch = WorkspaceWatch::new(&conn, screen.root);
