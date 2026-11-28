@@ -29,7 +29,6 @@ use crate::atom::Atoms;
 use crate::clock::{CLOCK_ICON, CLOCK_ICON_SIZE};
 use crate::config::Config;
 use crate::font::FontSet;
-use crate::menu::mix;
 use crate::monitor::Monitor;
 
 /// `WM_CLASS` advertised by every bar window, identical to upstream's so
@@ -48,12 +47,8 @@ const STATUS_ICON_LEFT_PAD: u32 = 2;
 /// Right inset after the power button, the last icon in the cluster.
 const STATUS_ICON_RIGHT_PAD: u32 = 5;
 
-/// How much of the text colour an empty workspace label keeps (0 is the
-/// background, 1 the full text colour).
-const EMPTY_TAG_BLEND: f32 = 0.45;
-
 /// Tint of the power/session button, the last icon in the status cluster.
-const POWER_FG: u32 = 0x00f7_768e;
+const POWER_FG: u32 = 0x00d0_5050;
 
 /// Top edge of a square clock-icon cell centred vertically in the bar.
 /// If the bar is shorter than the icon, clamp to its top edge rather than
@@ -475,7 +470,8 @@ impl Bar {
         Ok(())
     }
 
-    /// Draw a complete bar frame.
+    /// Draw a complete bar frame. `focused_tags` is the selected client's tag
+    /// mask, used for the filled occupancy squares.
     ///
     /// `_atoms` is retained for API stability with the WM call sites; the bar
     /// itself issues no property requests while drawing (the old per-draw
@@ -490,6 +486,7 @@ impl Bar {
         config: &Config,
         occupied: u32,
         urgent: u32,
+        focused_tags: u32,
         systray_width: u32,
         status_width: u32,
         is_selected: bool,
@@ -551,18 +548,48 @@ impl Bar {
             let w = self.workspace_text_width(label) + wlrpad;
             let mask = 1u32 << i;
             let selected = monitor.selected_tags & mask != 0;
-            // Omarchy style: a flat row of labels. The active workspace takes
-            // the accent colour, workspaces holding windows keep the normal
-            // text colour and empty ones fade into the background.
             let (fg, bg) = if selected {
-                (c.sel_bg, c.norm_bg)
-            } else if occupied & mask != 0 {
-                (c.norm_fg, c.norm_bg)
+                (c.sel_fg, c.sel_bg)
             } else {
-                (mix(c.norm_bg, c.norm_fg, EMPTY_TAG_BLEND), c.norm_bg)
+                (c.norm_fg, c.norm_bg)
             };
             let invert = urgent & mask != 0;
             text_box(&mut pixels, x, w, label, fg, bg, invert, wfont, wlrpad);
+
+            if occupied & mask != 0 {
+                let boxs = (wlrpad / 9).max(1) as i32;
+                let boxw = (wlrpad / 6 + 2).max(2);
+                let color = if invert { bg } else { fg };
+                let sx = x + boxs;
+                let sy = boxs;
+                let filled = is_selected && focused_tags & mask != 0;
+                if filled {
+                    FontSet::fill_rect(&mut pixels, width, height, sx, sy, boxw, boxw, color);
+                } else {
+                    FontSet::fill_rect(&mut pixels, width, height, sx, sy, boxw, 1, color);
+                    FontSet::fill_rect(
+                        &mut pixels,
+                        width,
+                        height,
+                        sx,
+                        sy + boxw as i32 - 1,
+                        boxw,
+                        1,
+                        color,
+                    );
+                    FontSet::fill_rect(&mut pixels, width, height, sx, sy, 1, boxw, color);
+                    FontSet::fill_rect(
+                        &mut pixels,
+                        width,
+                        height,
+                        sx + boxw as i32 - 1,
+                        sy,
+                        1,
+                        boxw,
+                        color,
+                    );
+                }
+            }
             x += w as i32;
         }
 
@@ -679,7 +706,7 @@ impl Bar {
                             CLOCK_ICON_SIZE,
                             CLOCK_ICON_SIZE,
                             icon,
-                            c.norm_fg,
+                            c.sel_fg,
                         );
                     }
                     let text_x = icon_x.saturating_add(CLOCK_ICON_SIZE as i32);
@@ -693,7 +720,7 @@ impl Bar {
                         text_width,
                         0,
                         tail,
-                        c.norm_fg,
+                        c.sel_fg,
                     );
                 } else {
                     wfont.draw_text(
@@ -705,7 +732,7 @@ impl Bar {
                         cw,
                         left_pad,
                         clock_text,
-                        c.norm_fg,
+                        c.sel_fg,
                     );
                 }
             }

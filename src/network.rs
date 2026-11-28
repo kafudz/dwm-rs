@@ -31,10 +31,7 @@ use crate::calendar::{parse_args, CalendarInvocation};
 use crate::config::DEFAULT_CONFIG;
 use crate::font::FontSet;
 use crate::keys::KeyMap;
-use crate::menu::{
-    draw_frame, exit_when_orphaned, keymap, mix, round_corners, PopupSession, WorkspaceWatch,
-    POPUP_BORDER,
-};
+use crate::menu::{exit_when_orphaned, keymap, mix, round_corners, PopupSession, WorkspaceWatch};
 use crate::util::Rect;
 
 const NET_WM_CLASS: &[u8] = b"dwm-rs-network\0dwm-rs-network\0";
@@ -67,7 +64,7 @@ const POWER_BUTTON_TEXT_GAP: u32 = 8;
 const POWER_BUTTON_COLS: u32 = 2;
 const POWER_BUTTON_ROWS: u32 = 2;
 /// Tint used while confirming a destructive session action.
-const DANGER: u32 = 0x00f7_768e;
+const DANGER: u32 = 0x00d0_5050;
 /// Width of the symbol column at the left of every popup row. It is wider than
 /// the glyphs on purpose: the slack is the gap between symbol and text.
 const ICON_COL: u32 = 34;
@@ -231,6 +228,8 @@ const ICON_UNLOCK: &str = "\u{f09c}";
 const ICON_CHECK: &str = "\u{f00c}";
 const ICON_COG: &str = "\u{f013}";
 /// Microphone input (nf-fa-microphone), shown in the volume popup.
+const ICON_HEADPHONES: &str = "\u{f025}";
+const ICON_SPEAKER: &str = "\u{f028}";
 const ICON_MIC: &str = "\u{f130}";
 /// Muted microphone input (nf-fa-microphone_slash).
 const ICON_MIC_OFF: &str = "\u{f131}";
@@ -693,6 +692,12 @@ enum Kind {
     BrightnessSlider,
     /// Read-only battery level bar.
     BatteryBar,
+    /// Header of the audio output (speakers / headphones) section.
+    OutputHeader,
+    /// Selectable audio output: clicking it switches the output.
+    Output,
+    /// Audio output currently in use: highlighted row.
+    OutputActive,
 }
 
 /// Session actions shown at the bottom of the system popup.
@@ -792,6 +797,8 @@ enum PopupAction {
         ssid: String,
     },
     Power(Power),
+    /// Switch audio output; the string is an `Output::id`.
+    SetOutput(String),
 }
 
 fn wifi_action_for_row(
@@ -929,6 +936,8 @@ struct Line {
     text: String,
     detail: String,
     kind: Kind,
+    /// Opaque payload for clickable rows (audio output id).
+    id: String,
 }
 
 fn line(kind: Kind, icon: &'static str, text: impl Into<String>) -> Line {
@@ -937,6 +946,7 @@ fn line(kind: Kind, icon: &'static str, text: impl Into<String>) -> Line {
         text: text.into(),
         detail: String::new(),
         kind,
+        id: String::new(),
     }
 }
 
@@ -1073,6 +1083,185 @@ fn push_microphone(lines: &mut Vec<Line>, panel: Panel) {
     }
 }
 
+/// One selectable audio output: a port of the default sink or a whole sink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Output {
+    /// `port:<sink>\t<port>` or `sink:<name>`.
+    id: String,
+    label: String,
+    headphones: bool,
+    active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SinkPort {
+    name: String,
+    description: String,
+    available: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SinkInfo {
+    name: String,
+    description: String,
+    ports: Vec<SinkPort>,
+    active_port: Option<String>,
+}
+
+/// Parse `pactl list sinks` (run with `LC_ALL=C`).
+fn parse_sinks(text: &str) -> Vec<SinkInfo> {
+    let mut sinks: Vec<SinkInfo> = Vec::new();
+    let mut in_ports = false;
+    for raw in text.lines() {
+        let l = raw.trim();
+        if l.starts_with("Sink #") {
+            sinks.push(SinkInfo::default());
+            in_ports = false;
+            continue;
+        }
+        let Some(sink) = sinks.last_mut() else {
+            continue;
+        };
+        if let Some(v) = l.strip_prefix("Name: ") {
+            sink.name = v.trim().to_owned();
+        } else if let Some(v) = l.strip_prefix("Description: ") {
+            sink.description = v.trim().to_owned();
+        } else if l == "Ports:" {
+            in_ports = true;
+        } else if let Some(v) = l.strip_prefix("Active Port: ") {
+            sink.active_port = Some(v.trim().to_owned());
+            in_ports = false;
+        } else if in_ports {
+            if let Some((name, rest)) = l.split_once(": ") {
+                let description = rest.split(" (type:").next().unwrap_or(rest).trim();
+                sink.ports.push(SinkPort {
+                    name: name.trim().to_owned(),
+                    description: description.to_owned(),
+                    available: !rest.contains("not available"),
+                });
+            } else {
+                in_ports = false;
+            }
+        }
+    }
+    sinks.retain(|s| !s.name.is_empty());
+    sinks
+}
+
+fn looks_like_headphones(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    [
+        "headphone",
+        "headset",
+        "earphone",
+        "earbud",
+        "bluez",
+        "a2dp",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+}
+
+/// Outputs to offer. With two or more usable ports on the default sink the
+/// ports are the choices (Speakers / Headphones); otherwise the sinks are.
+fn build_outputs(sinks: &[SinkInfo], default_sink: &str) -> Vec<Output> {
+    if let Some(sink) = sinks.iter().find(|s| s.name == default_sink) {
+        let usable: Vec<&SinkPort> = sink
+            .ports
+            .iter()
+            .filter(|p| p.available || sink.active_port.as_deref() == Some(p.name.as_str()))
+            .collect();
+        if usable.len() >= 2 {
+            return usable
+                .into_iter()
+                .map(|p| Output {
+                    id: format!("port:{}\t{}", sink.name, p.name),
+                    label: p.description.clone(),
+                    headphones: looks_like_headphones(&format!("{} {}", p.name, p.description)),
+                    active: sink.active_port.as_deref() == Some(p.name.as_str()),
+                })
+                .collect();
+        }
+    }
+    sinks
+        .iter()
+        .map(|s| Output {
+            id: format!("sink:{}", s.name),
+            label: if s.description.is_empty() {
+                s.name.clone()
+            } else {
+                s.description.clone()
+            },
+            headphones: looks_like_headphones(&format!("{} {}", s.name, s.description)),
+            active: s.name == default_sink,
+        })
+        .collect()
+}
+
+fn read_outputs() -> Vec<Output> {
+    let Some(text) = pactl(&["list", "sinks"]) else {
+        return Vec::new();
+    };
+    let default_sink = pactl(&["get-default-sink"]).unwrap_or_default();
+    build_outputs(&parse_sinks(&text), default_sink.trim())
+}
+
+fn push_outputs(lines: &mut Vec<Line>, outputs: &[Output]) {
+    if outputs.is_empty() {
+        return;
+    }
+    let headphones_active = outputs.iter().any(|o| o.active && o.headphones);
+    lines.push(line_detail(
+        Kind::OutputHeader,
+        if headphones_active {
+            ICON_HEADPHONES
+        } else {
+            ICON_SPEAKER
+        },
+        "Output",
+        if headphones_active { "Headphones" } else { "" },
+    ));
+    for o in outputs {
+        let (kind, icon) = (
+            if o.active {
+                Kind::OutputActive
+            } else {
+                Kind::Output
+            },
+            if o.headphones {
+                ICON_HEADPHONES
+            } else {
+                ICON_SPEAKER
+            },
+        );
+        let mut l = line(kind, icon, o.label.clone());
+        l.id = o.id.clone();
+        lines.push(l);
+    }
+}
+
+/// Switch audio output. Ports change the active port of the default sink;
+/// sinks become the default and existing streams follow them.
+fn run_set_output(id: &str) -> Result<()> {
+    if let Some(rest) = id.strip_prefix("port:") {
+        let (sink, port) = rest
+            .split_once('\t')
+            .ok_or_else(|| anyhow!("malformed output id"))?;
+        return checked_command("pactl", &["set-sink-port", sink, port]);
+    }
+    let sink = id
+        .strip_prefix("sink:")
+        .ok_or_else(|| anyhow!("malformed output id"))?;
+    checked_command("pactl", &["set-default-sink", sink])?;
+    if let Some(list) = pactl(&["list", "short", "sink-inputs"]) {
+        for input in list.lines().filter_map(|l| l.split_whitespace().next()) {
+            // A stream that cannot move (e.g. it just ended) is not an error.
+            let _ = checked_command("pactl", &["move-sink-input", input, sink]);
+        }
+    }
+    Ok(())
+}
+
 fn push_brightness(lines: &mut Vec<Line>, panel: Panel) {
     if let Some(p) = panel.bright {
         lines.push(line_detail(
@@ -1207,6 +1396,7 @@ fn build_popup(
     devices: Option<&[Device]>,
     aps: &[AccessPoint],
     panel: Panel,
+    outputs: &[Output],
 ) -> Vec<Line> {
     let mut lines = Vec::new();
     match mode {
@@ -1214,6 +1404,7 @@ fn build_popup(
         PopupMode::Volume => {
             push_volume(&mut lines, panel);
             push_microphone(&mut lines, panel);
+            push_outputs(&mut lines, outputs);
             if lines.is_empty() {
                 lines.push(line(Kind::Dim, "", "Volume control unavailable (pactl)"));
             }
@@ -1312,6 +1503,7 @@ fn is_section_start(kind: Kind) -> bool {
             | Kind::MicrophoneHeader
             | Kind::BatteryHeader
             | Kind::BrightnessHeader
+            | Kind::OutputHeader
             | Kind::PowerHeader
     )
 }
@@ -1610,7 +1802,7 @@ fn draw(
     let bg = colors.norm_bg & 0x00ff_ffff;
     let dim = mix(bg, colors.norm_fg, 0.55);
     let accent = colors.sel_bg & 0x00ff_ffff;
-    let border = accent;
+    let border = mix(colors.norm_border, accent, 0.6);
     let rule = mix(bg, colors.norm_fg, 0.18);
     let action_bg = mix(bg, colors.norm_fg, 0.09);
     let empty = mix(bg, colors.norm_fg, 0.22);
@@ -1618,7 +1810,10 @@ fn draw(
     let (w, h) = (m.width, m.height);
 
     let mut pixels = vec![bg; w as usize * h as usize];
-    draw_frame(&mut pixels, w, h, border, POPUP_BORDER);
+    FontSet::fill_rect(&mut pixels, w, h, 0, 0, w, 1, border);
+    FontSet::fill_rect(&mut pixels, w, h, 0, h as i32 - 1, w, 1, border);
+    FontSet::fill_rect(&mut pixels, w, h, 0, 0, 1, h, border);
+    FontSet::fill_rect(&mut pixels, w, h, w as i32 - 1, 0, 1, h, border);
 
     let text_x = (PAD + ICON_COL) as i32;
     let right_edge = (w - PAD) as i32;
@@ -1638,6 +1833,8 @@ fn draw(
             | Kind::MicrophoneHeader
             | Kind::BatteryHeader
             | Kind::BrightnessHeader
+            | Kind::OutputHeader
+            | Kind::OutputActive
             | Kind::Active => colors.sel_fg,
             Kind::Dim => dim,
             Kind::Action => colors.sel_fg,
@@ -1676,9 +1873,9 @@ fn draw(
                 });
                 // Charging: green. Low and discharging: red.
                 let fill = if b.charging {
-                    0x009e_ce6a
+                    0x0050_b070
                 } else if b.percent <= 15 {
-                    0x00f7_768e
+                    0x00d0_5050
                 } else {
                     bright_fill
                 };
@@ -1752,13 +1949,13 @@ fn draw(
             continue;
         }
 
-        if l.kind == Kind::Active {
+        if l.kind == Kind::Active || l.kind == Kind::OutputActive {
             let row_w = w - 2 * (PAD / 2);
             let rh = row_h.saturating_sub(2);
             let rx = (PAD / 2) as i32;
             FontSet::fill_rect(&mut pixels, w, h, rx, top, row_w, rh, accent);
             round_corners(&mut pixels, w, h, rx, top, row_w, rh, bg);
-        } else if l.kind == Kind::Action || l.kind == Kind::WifiAccessPoint {
+        } else if matches!(l.kind, Kind::Action | Kind::WifiAccessPoint | Kind::Output) {
             // Soft rounded backgrounds make the editor and Wi-Fi rows read as
             // controls rather than decorative status text.
             let row_w = w - 2 * (PAD / 2);
@@ -1795,7 +1992,7 @@ fn draw(
         );
         if !detail.is_empty() {
             let dw = font.text_width(&detail);
-            let detail_fg = if l.kind == Kind::Active {
+            let detail_fg = if matches!(l.kind, Kind::Active | Kind::OutputActive) {
                 mix(accent, colors.sel_fg, 0.75)
             } else {
                 dim
@@ -1923,6 +2120,11 @@ fn popup_loop(
                                 return Ok(Some(action));
                             }
                         }
+                        Some(Kind::Output) => {
+                            if let Some(line) = row_index.and_then(|row| lines.get(row)) {
+                                return Ok(Some(PopupAction::SetOutput(line.id.clone())));
+                            }
+                        }
                         Some(Kind::PowerButtons) => {
                             if let Some(action) =
                                 row_index.and_then(|row| power_action_at(m, row, x, y, font.height))
@@ -2018,66 +2220,76 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     let want_volume = mode == PopupMode::Volume;
     let want_brightness = mode == PopupMode::Brightness;
     let want_battery = mode == PopupMode::System;
-    let (devices, wifi_enabled, mut aps, vol, mic, bright, battery) = thread::scope(|scope| {
-        let devices_task = scope.spawn(move || {
-            if !want_network {
-                return None;
-            }
-            nmcli(&[
-                "-t",
-                "-f",
-                "DEVICE,TYPE,STATE,CONNECTION",
-                "device",
-                "status",
-            ])
-            .map(|text| parse_devices(&text))
-        });
-        let wifi_task = scope.spawn(move || {
-            if want_network {
-                read_wifi_enabled()
-            } else {
-                None
-            }
-        });
-        let aps_task = scope.spawn(move || {
-            if !want_network {
-                return Vec::new();
-            }
-            nmcli(&[
-                "-t",
-                "-f",
-                "IN-USE,SSID,SIGNAL,SECURITY",
-                "device",
-                "wifi",
-                "list",
-                "--rescan",
-                "no",
-            ])
-            .map(|text| parse_access_points(&text))
-            .unwrap_or_default()
-        });
-        let volume_task = scope.spawn(move || if want_volume { read_volume() } else { None });
-        let microphone_task =
-            scope.spawn(move || if want_volume { read_microphone() } else { None });
-        let brightness_task = scope.spawn(move || {
-            if want_brightness {
-                read_brightness()
-            } else {
-                None
-            }
-        });
-        let battery_task = scope.spawn(move || if want_battery { read_battery() } else { None });
+    let (devices, wifi_enabled, mut aps, vol, mic, bright, battery, outputs) =
+        thread::scope(|scope| {
+            let devices_task = scope.spawn(move || {
+                if !want_network {
+                    return None;
+                }
+                nmcli(&[
+                    "-t",
+                    "-f",
+                    "DEVICE,TYPE,STATE,CONNECTION",
+                    "device",
+                    "status",
+                ])
+                .map(|text| parse_devices(&text))
+            });
+            let wifi_task = scope.spawn(move || {
+                if want_network {
+                    read_wifi_enabled()
+                } else {
+                    None
+                }
+            });
+            let aps_task = scope.spawn(move || {
+                if !want_network {
+                    return Vec::new();
+                }
+                nmcli(&[
+                    "-t",
+                    "-f",
+                    "IN-USE,SSID,SIGNAL,SECURITY",
+                    "device",
+                    "wifi",
+                    "list",
+                    "--rescan",
+                    "no",
+                ])
+                .map(|text| parse_access_points(&text))
+                .unwrap_or_default()
+            });
+            let volume_task = scope.spawn(move || if want_volume { read_volume() } else { None });
+            let microphone_task =
+                scope.spawn(move || if want_volume { read_microphone() } else { None });
+            let brightness_task = scope.spawn(move || {
+                if want_brightness {
+                    read_brightness()
+                } else {
+                    None
+                }
+            });
+            let battery_task =
+                scope.spawn(move || if want_battery { read_battery() } else { None });
+            let outputs_task = scope.spawn(move || {
+                if want_volume {
+                    read_outputs()
+                } else {
+                    Vec::new()
+                }
+            });
 
-        (
-            devices_task.join().ok().flatten(),
-            wifi_task.join().ok().flatten(),
-            aps_task.join().unwrap_or_default(),
-            volume_task.join().ok().flatten(),
-            microphone_task.join().ok().flatten(),
-            brightness_task.join().ok().flatten(),
-            battery_task.join().ok().flatten(),
-        )
-    });
+            (
+                devices_task.join().ok().flatten(),
+                wifi_task.join().ok().flatten(),
+                aps_task.join().unwrap_or_default(),
+                volume_task.join().ok().flatten(),
+                microphone_task.join().ok().flatten(),
+                brightness_task.join().ok().flatten(),
+                battery_task.join().ok().flatten(),
+                outputs_task.join().unwrap_or_default(),
+            )
+        });
     if wifi_enabled == Some(false) {
         aps.clear();
     }
@@ -2104,7 +2316,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         .unwrap_or_else(|| Rect::new(0, 0, screen_w, screen_h));
 
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX))?;
-    let lines = build_popup(mode, devices.as_deref(), &aps, panel);
+    let lines = build_popup(mode, devices.as_deref(), &aps, panel, &outputs);
     let available_width = area.w.saturating_sub(EDGE_GAP.saturating_mul(2));
     let m = Metrics::new(&font, &lines, available_width);
     let (x, y) = popup_origin(
@@ -2224,6 +2436,11 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         Some(PopupAction::Power(action)) => {
             if let Err(err) = run_power(action) {
                 report_action_error(action.label(), err);
+            }
+        }
+        Some(PopupAction::SetOutput(id)) => {
+            if let Err(err) = run_set_output(&id) {
+                report_action_error("Audio output", err);
             }
         }
         None => {}
@@ -3115,7 +3332,13 @@ mod tests {
         };
         let devices = [dev("wlan0", "wifi", "connected", "Home")];
 
-        let net = kinds(&build_popup(PopupMode::Network, Some(&devices), &[], panel));
+        let net = kinds(&build_popup(
+            PopupMode::Network,
+            Some(&devices),
+            &[],
+            panel,
+            &[],
+        ));
         assert!(net.contains(&Kind::WifiHeader) && net.contains(&Kind::Action));
         assert!(!net.iter().any(|k| matches!(
             k,
@@ -3126,7 +3349,7 @@ mod tests {
                 | Kind::PowerButtons
         )));
 
-        let vol = build_popup(PopupMode::Volume, Some(&devices), &[], panel);
+        let vol = build_popup(PopupMode::Volume, Some(&devices), &[], panel, &[]);
         assert_eq!(
             kinds(&vol),
             vec![
@@ -3139,14 +3362,20 @@ mod tests {
         assert_eq!(vol[0].detail, "40%");
         assert_eq!(vol[2].detail, "55%");
 
-        let bright = build_popup(PopupMode::Brightness, Some(&devices), &[], panel);
+        let bright = build_popup(PopupMode::Brightness, Some(&devices), &[], panel, &[]);
         assert_eq!(
             kinds(&bright),
             vec![Kind::BrightnessHeader, Kind::BrightnessSlider]
         );
         assert_eq!(bright[0].detail, "60%");
 
-        let sys = kinds(&build_popup(PopupMode::System, Some(&devices), &[], panel));
+        let sys = kinds(&build_popup(
+            PopupMode::System,
+            Some(&devices),
+            &[],
+            panel,
+            &[],
+        ));
         assert_eq!(
             sys,
             vec![
@@ -3161,13 +3390,13 @@ mod tests {
     #[test]
     fn popups_explain_a_missing_data_source() {
         let none = Panel::default();
-        let vol = build_popup(PopupMode::Volume, None, &[], none);
+        let vol = build_popup(PopupMode::Volume, None, &[], none, &[]);
         assert_eq!(kinds(&vol), vec![Kind::Dim]);
         assert!(vol[0].text.contains("pactl"));
-        let bright = build_popup(PopupMode::Brightness, None, &[], none);
+        let bright = build_popup(PopupMode::Brightness, None, &[], none, &[]);
         assert_eq!(kinds(&bright), vec![Kind::Dim]);
         assert!(bright[0].text.contains("brightnessctl"));
-        let sys = build_popup(PopupMode::System, None, &[], none);
+        let sys = build_popup(PopupMode::System, None, &[], none, &[]);
         assert_eq!(sys[0].text, "No battery found");
         assert!(sys.iter().any(|l| l.kind == Kind::PowerButtons));
     }
@@ -3215,5 +3444,65 @@ mod tests {
         for level in BATTERY_LEVELS.iter().chain(BATTERY_CHARGING.iter()) {
             assert_eq!(status_icon_kind(c(level)), Some(StatusIcon::Battery));
         }
+    }
+
+    const SINKS: &str = "Sink #1
+\tState: RUNNING
+\tName: alsa_output.pci.analog-stereo
+\tDescription: Built-in Audio Analog Stereo
+\tProperties:
+\t\tdevice.description = \"Built-in Audio\"
+\tPorts:
+\t\tanalog-output-speaker: Speakers (type: Speaker, priority: 10000, availability group: Legacy 1, not available)
+\t\tanalog-output-headphones: Headphones (type: Headphones, priority: 9900, availability group: Legacy 1, available)
+\tActive Port: analog-output-headphones
+Sink #2
+\tName: bluez_output.AA.1
+\tDescription: WH-1000XM4
+\tPorts:
+\t\theadset-output: Headset (type: Headset, priority: 0, availability unknown)
+\tActive Port: headset-output
+";
+
+    #[test]
+    fn sink_parser_reads_ports_and_availability() {
+        let sinks = parse_sinks(SINKS);
+        assert_eq!(sinks.len(), 2);
+        assert_eq!(sinks[0].name, "alsa_output.pci.analog-stereo");
+        assert_eq!(sinks[0].ports.len(), 2);
+        assert!(!sinks[0].ports[0].available);
+        assert!(sinks[0].ports[1].available);
+        assert_eq!(sinks[0].ports[1].description, "Headphones");
+        assert_eq!(sinks[1].active_port.as_deref(), Some("headset-output"));
+    }
+
+    #[test]
+    fn outputs_use_ports_when_two_are_usable() {
+        let mut sinks = parse_sinks(SINKS);
+        sinks[0].ports[0].available = true;
+        let out = build_outputs(&sinks, "alsa_output.pci.analog-stereo");
+        assert_eq!(out.len(), 2);
+        assert!(out[1].active && out[1].headphones && !out[0].headphones);
+        assert!(out[0].id.starts_with("port:"));
+    }
+
+    #[test]
+    fn outputs_fall_back_to_sinks() {
+        let sinks = parse_sinks(SINKS);
+        let out = build_outputs(&sinks, "bluez_output.AA.1");
+        assert_eq!(out.len(), 2);
+        assert!(out[1].active && out[1].headphones);
+        assert_eq!(out[1].id, "sink:bluez_output.AA.1");
+    }
+
+    #[test]
+    fn volume_popup_lists_outputs() {
+        let out = build_outputs(&parse_sinks(SINKS), "bluez_output.AA.1");
+        let mut lines = Vec::new();
+        push_outputs(&mut lines, &out);
+        assert_eq!(lines[0].kind, Kind::OutputHeader);
+        assert_eq!(lines[0].icon, ICON_HEADPHONES);
+        assert_eq!(lines[1].kind, Kind::Output);
+        assert_eq!(lines[2].kind, Kind::OutputActive);
     }
 }

@@ -798,21 +798,6 @@ pub(crate) fn mix(base: u32, over: u32, t: f32) -> u32 {
     (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
-/// Thickness of every popup's accent border, like Omarchy's 2px window border.
-pub(crate) const POPUP_BORDER: u32 = 2;
-
-/// Draw a `thickness`-pixel frame around the whole buffer.
-pub(crate) fn draw_frame(pixels: &mut [u32], w: u32, h: u32, color: u32, thickness: u32) {
-    let t = thickness.min(w / 2).min(h / 2);
-    if t == 0 {
-        return;
-    }
-    FontSet::fill_rect(pixels, w, h, 0, 0, w, t, color);
-    FontSet::fill_rect(pixels, w, h, 0, (h - t) as i32, w, t, color);
-    FontSet::fill_rect(pixels, w, h, 0, 0, t, h, color);
-    FontSet::fill_rect(pixels, w, h, (w - t) as i32, 0, t, h, color);
-}
-
 fn field_height(font: &FontSet) -> u32 {
     font.height + FIELD_PAD_Y * 2
 }
@@ -866,11 +851,33 @@ fn draw(
     let dim = mix(bg, colors.norm_fg, 0.55);
     let field_bg = mix(bg, colors.norm_fg, 0.09);
     let accent = colors.sel_bg & 0x00ff_ffff;
-    let border = accent;
+    let border = mix(colors.norm_border, accent, 0.6);
 
     pixels.clear();
     pixels.resize(width as usize * height as usize, bg);
-    draw_frame(pixels, width, height, border, POPUP_BORDER);
+
+    FontSet::fill_rect(pixels, width, height, 0, 0, width, 1, border);
+    FontSet::fill_rect(
+        pixels,
+        width,
+        height,
+        0,
+        height as i32 - 1,
+        width,
+        1,
+        border,
+    );
+    FontSet::fill_rect(pixels, width, height, 0, 0, 1, height, border);
+    FontSet::fill_rect(
+        pixels,
+        width,
+        height,
+        width as i32 - 1,
+        0,
+        1,
+        height,
+        border,
+    );
 
     let pad = OUTER_PAD as i32;
     let field_w = width.saturating_sub(OUTER_PAD * 2);
@@ -960,7 +967,7 @@ fn draw(
         let y = input_h as i32 + row as i32 * row_h as i32;
         let selected = state.scroll + row == state.selected;
         let fg = if selected {
-            colors.accent_fg
+            colors.sel_fg
         } else {
             colors.norm_fg
         };
@@ -1614,20 +1621,6 @@ Terminal=false
         assert_eq!(mix(0x00_0000, 0xff_ffff, 1.0), 0xff_ffff);
         assert_eq!(mix(0x10_2030, 0x10_2030, 0.5), 0x10_2030);
         assert_eq!(mix(0x00_0000, 0x64_c8_fa, 0.5), 0x32_64_7d);
-    }
-
-    #[test]
-    fn frame_covers_the_edges_only() {
-        let mut px = vec![0u32; 6 * 5];
-        draw_frame(&mut px, 6, 5, 7, 2);
-        let at = |x: usize, y: usize| px[y * 6 + x];
-        assert_eq!([at(0, 0), at(5, 0), at(0, 4), at(5, 4)], [7; 4]);
-        assert_eq!([at(1, 2), at(4, 2), at(2, 1), at(2, 3)], [7; 4]);
-        assert_eq!(at(2, 2), 0);
-        // A frame thicker than the buffer cannot index out of range.
-        let mut tiny = vec![0u32; 3 * 3];
-        draw_frame(&mut tiny, 3, 3, 1, 9);
-        draw_frame(&mut tiny, 0, 0, 1, 2);
     }
 
     #[test]

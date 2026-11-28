@@ -1719,6 +1719,14 @@ impl Wm {
         let systray_width = self.systray_width_for(mon_idx);
         let status_width = self.status_width(mon_idx);
         let is_selected = mon_idx == self.focused_monitor;
+        let focused_tags = if is_selected {
+            self.focused_client()
+                .and_then(|k| self.clients.get(k))
+                .filter(|c| c.monitor == mon_idx && c.is_visible_on(mon.selected_tags))
+                .map_or(0, |c| c.tags)
+        } else {
+            0
+        };
         let network_span = self.network_span(mon_idx);
         let conn = &self.conn;
         let atoms = &self.atoms;
@@ -1732,6 +1740,7 @@ impl Wm {
             config,
             occupied,
             urgent,
+            focused_tags,
             systray_width,
             status_width,
             is_selected,
