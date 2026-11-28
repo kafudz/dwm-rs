@@ -3219,6 +3219,7 @@ fn run_bluetooth(invocation: &CalendarInvocation) -> Result<()> {
     let map = keymap(&conn)?;
 
     let pending = bluetooth::Pending::default();
+    let mut popup: Option<(Window, PopupSession<'_>)> = None;
     let mut scan: Option<Child> = None;
     let mut state = bluetooth::read_state();
     if state.as_ref().is_some_and(|s| s.powered) {
@@ -3237,39 +3238,53 @@ fn run_bluetooth(invocation: &CalendarInvocation) -> Result<()> {
             screen_w,
             screen_h,
         );
-        let window = open_popup_window(&conn, &screen, x, y, m.width, m.height)?;
+        // One window and one set of grabs live for the whole popup. A rebuild
+        // only resizes and redraws it, so refreshing never blinks.
+        let window = match popup {
+            Some((window, _)) => {
+                conn.configure_window(
+                    window,
+                    &ConfigureWindowAux::new()
+                        .x(i32::from(x))
+                        .y(i32::from(y))
+                        .width(m.width.min(u32::from(u16::MAX)))
+                        .height(m.height.min(u32::from(u16::MAX))),
+                )?;
+                window
+            }
+            None => {
+                let window = open_popup_window(&conn, &screen, x, y, m.width, m.height)?;
+                let session = PopupSession::acquire(
+                    &conn,
+                    window,
+                    EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON1_MOTION,
+                )?;
+                popup = Some((window, session));
+                window
+            }
+        };
         let watch = WorkspaceWatch::new(&conn, screen.root);
         let mut panel = Panel::default();
         let changed = || {
             (bluetooth::read_state(), bluetooth::pending_op(&pending))
                 != (state.clone(), shown_pending.clone())
         };
-        let action = {
-            let _session = PopupSession::acquire(
-                &conn,
-                window,
-                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON1_MOTION,
-            )?;
-            popup_loop(
-                &conn,
-                gc,
-                window,
-                &font,
-                &map,
-                &m,
-                PopupMode::Bluetooth,
-                &lines,
-                &[],
-                None,
-                &mut panel,
-                screen.root_depth,
-                watch,
-                Some(&changed),
-            )
-        };
-        let _ = conn.destroy_window(window);
-        let _ = conn.flush();
-
+        let action = popup_loop(
+            &conn,
+            gc,
+            window,
+            &font,
+            &map,
+            &m,
+            PopupMode::Bluetooth,
+            &lines,
+            &[],
+            None,
+            &mut panel,
+            screen.root_depth,
+            watch,
+            Some(&changed),
+        );
         match action? {
             None => break,
             Some(PopupAction::BluetoothToggle(on)) => {
@@ -3330,6 +3345,11 @@ fn run_bluetooth(invocation: &CalendarInvocation) -> Result<()> {
         state = bluetooth::read_state();
     }
     stop_scan(&mut scan);
+    if let Some((window, session)) = popup {
+        drop(session);
+        let _ = conn.destroy_window(window);
+        let _ = conn.flush();
+    }
     Ok(())
 }
 
