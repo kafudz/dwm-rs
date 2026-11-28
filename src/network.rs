@@ -57,6 +57,8 @@ const SECTION_GAP: u32 = 14;
 /// Extra height for rows that draw a slider or the battery track, so the bar
 /// is not cramped against the row above and below.
 const TRACK_ROW_EXTRA: u32 = 6;
+/// Inset of a slider track from the popup's horizontal padding.
+const TRACK_INSET: u32 = 7;
 /// Raise interactive volume and brightness tracks (and their handles) by one
 /// pixel for optical alignment. The battery indicator remains row-centered.
 const SLIDER_VERTICAL_OFFSET: i32 = 1;
@@ -546,10 +548,26 @@ pub struct Battery {
     pub charging: bool,
     /// Human-readable sysfs state, e.g. "Discharging".
     pub state: &'static str,
+    /// Kernel estimate in seconds until the battery is empty.
+    pub time_to_empty: Option<u32>,
+    /// Kernel estimate in seconds until the battery is full.
+    pub time_to_full: Option<u32>,
 }
 
 /// Parse a sysfs `capacity` value and `status` string.
 pub fn parse_battery(capacity: &str, status: &str) -> Option<Battery> {
+    parse_battery_with_estimates(capacity, status, None, None)
+}
+
+/// Battery parser including the optional runtime estimates. Sysfs reports
+/// either `time_to_*_now` directly or the charge/energy counters used by
+/// [`battery_estimates_from_counters`].
+pub fn parse_battery_with_estimates(
+    capacity: &str,
+    status: &str,
+    time_to_empty: Option<u32>,
+    time_to_full: Option<u32>,
+) -> Option<Battery> {
     let percent: u32 = capacity.trim().parse().ok()?;
     let status = status.trim();
     let state = match status {
@@ -563,7 +581,34 @@ pub fn parse_battery(capacity: &str, status: &str) -> Option<Battery> {
         percent: percent.min(100),
         charging: status == "Charging" || status == "Full",
         state,
+        time_to_empty,
+        time_to_full,
     })
+}
+
+/// Turn `charge_now`/`current_now` or `energy_now`/`power_now` into the same
+/// seconds-to-empty / seconds-to-full estimates the kernel exposes directly.
+/// A negative current is a valid discharging direction, so only its magnitude
+/// matters here. `None` means the driver did not expose usable counters.
+fn battery_estimates_from_counters(
+    now: Option<u64>,
+    full: Option<u64>,
+    rate: Option<i64>,
+    charging: bool,
+) -> (Option<u32>, Option<u32>) {
+    let (Some(now), Some(full), Some(rate)) = (now, full, rate) else {
+        return (None, None);
+    };
+    let rate = rate.unsigned_abs();
+    if rate == 0 || full == 0 {
+        return (None, None);
+    }
+    let seconds = |units: u64| u32::try_from(units.saturating_mul(3600) / rate).ok();
+    if charging {
+        (None, seconds(full.saturating_sub(now.min(full))))
+    } else {
+        (seconds(now.min(full)), None)
+    }
 }
 
 /// Bar / popup icon for a battery level.
@@ -582,6 +627,66 @@ fn battery_detail(b: Battery) -> String {
     format!("{}% \u{b7} {}", b.percent, b.state)
 }
 
+/// Compact duration used under the battery slider. Round up to whole minutes
+/// so a nearly-empty estimate never reads `0m`.
+fn format_battery_duration(secs: u32) -> String {
+    let minutes = secs.div_ceil(60);
+    let (hours, minutes) = (minutes / 60, minutes % 60);
+    if hours == 0 {
+        format!("~{minutes}m")
+    } else {
+        format!("~{hours}h {minutes}m")
+    }
+}
+
+/// Caption below the battery slider, kept live from the panel while the popup
+/// is open. Charging shows time-to-full; discharging shows time-to-empty.
+pub fn battery_estimate(b: Battery) -> String {
+    if b.state == "Full" || (!b.charging && b.percent == 100) {
+        return "Fully charged".to_owned();
+    }
+    let (estimate, suffix) = if b.charging {
+        (b.time_to_full, "until full")
+    } else {
+        (b.time_to_empty, "until empty")
+    };
+    match estimate {
+        Some(secs) if secs > 0 => format!("{} {suffix}", format_battery_duration(secs)),
+        _ => "Estimate unavailable".to_owned(),
+    }
+}
+
+/// Width reserved for the estimate caption so the popup does not resize as
+/// the number counts down.
+const BATTERY_ESTIMATE_RESERVED: &str = "~99h 59m until empty";
+
+/// Read an unsigned sysfs number, or `None` when the attribute is absent or
+/// malformed.
+fn read_sysfs_u64(dir: &std::path::Path, name: &str) -> Option<u64> {
+    fs::read_to_string(dir.join(name))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+/// Read a signed sysfs number. Some drivers report a negative `current_now`
+/// while discharging; the magnitude is what matters for an estimate.
+fn read_sysfs_i64(dir: &std::path::Path, name: &str) -> Option<i64> {
+    fs::read_to_string(dir.join(name))
+        .ok()?
+        .trim()
+        .parse::<i64>()
+        .ok()
+}
+
+/// Sysfs time attributes are seconds; values <= 0 mean "unknown" on drivers
+/// that expose them.
+fn read_sysfs_seconds(dir: &std::path::Path, name: &str) -> Option<u32> {
+    let secs = read_sysfs_i64(dir, name)?;
+    u32::try_from(secs).ok().filter(|&secs| secs > 0)
+}
+
 /// First battery found (`BAT0`, `BAT1`, ...), or `None` on machines without one.
 pub fn read_battery() -> Option<Battery> {
     let mut dirs: Vec<_> = fs::read_dir("/sys/class/power_supply")
@@ -594,7 +699,34 @@ pub fn read_battery() -> Option<Battery> {
     let dir = dirs.into_iter().next()?;
     let capacity = fs::read_to_string(dir.join("capacity")).ok()?;
     let status = fs::read_to_string(dir.join("status")).unwrap_or_default();
-    parse_battery(&capacity, &status)
+    let charging = status.trim() == "Charging" || status.trim() == "Full";
+
+    let mut empty = read_sysfs_seconds(&dir, "time_to_empty_now")
+        .or_else(|| read_sysfs_seconds(&dir, "time_to_empty"));
+    let mut full = read_sysfs_seconds(&dir, "time_to_full_now")
+        .or_else(|| read_sysfs_seconds(&dir, "time_to_full"));
+    if empty.is_none() || full.is_none() {
+        let energy = battery_estimates_from_counters(
+            read_sysfs_u64(&dir, "energy_now"),
+            read_sysfs_u64(&dir, "energy_full"),
+            read_sysfs_i64(&dir, "power_now"),
+            charging,
+        );
+        empty = empty.or(energy.0);
+        full = full.or(energy.1);
+    }
+    if empty.is_none() || full.is_none() {
+        let charge = battery_estimates_from_counters(
+            read_sysfs_u64(&dir, "charge_now"),
+            read_sysfs_u64(&dir, "charge_full"),
+            read_sysfs_i64(&dir, "current_now"),
+            charging,
+        );
+        empty = empty.or(charge.0);
+        full = full.or(charge.1);
+    }
+
+    parse_battery_with_estimates(&capacity, &status, empty, full)
 }
 
 // -------------------------------------------------------------- brightness
@@ -698,6 +830,8 @@ enum Kind {
     BrightnessSlider,
     /// Read-only battery level bar.
     BatteryBar,
+    /// Live time-to-empty / time-to-full caption under the battery bar.
+    BatteryEstimate,
     /// Header of the audio output (speakers / headphones) section.
     OutputHeader,
     /// Selectable audio output: clicking it switches the output.
@@ -1067,6 +1201,18 @@ fn live_detail<'a>(l: &'a Line, panel: &Panel) -> Cow<'a, str> {
     }
 }
 
+/// Row text that changes while the popup is open. The battery caption follows
+/// the same live panel state as the header percentages.
+fn live_text<'a>(l: &'a Line, panel: &Panel) -> Cow<'a, str> {
+    match l.kind {
+        Kind::BatteryEstimate => panel
+            .battery
+            .map(battery_estimate)
+            .map_or_else(|| Cow::Borrowed(l.text.as_str()), Cow::Owned),
+        _ => Cow::Borrowed(l.text.as_str()),
+    }
+}
+
 /// Reserve enough width for the longest detail a header can show.
 fn reserved_detail(l: &Line) -> &str {
     match l.kind {
@@ -1074,6 +1220,14 @@ fn reserved_detail(l: &Line) -> &str {
         Kind::BatteryHeader => "100% \u{b7} Not charging",
         Kind::BrightnessHeader => "100%",
         _ => &l.detail,
+    }
+}
+
+/// Reserve enough width for text that changes while the popup is open.
+fn reserved_text(l: &Line) -> &str {
+    match l.kind {
+        Kind::BatteryEstimate => BATTERY_ESTIMATE_RESERVED,
+        _ => &l.text,
     }
 }
 
@@ -1373,6 +1527,7 @@ fn push_battery(lines: &mut Vec<Line>, panel: Panel) {
             battery_detail(b),
         ));
         lines.push(line(Kind::BatteryBar, "", ""));
+        lines.push(line(Kind::BatteryEstimate, "", battery_estimate(b)));
     }
 }
 
@@ -1663,7 +1818,9 @@ impl Metrics {
     /// than leaving a fixed-width blank gutter on short system configurations.
     fn content_width(font: &FontSet, lines: &[Line]) -> u32 {
         let row_width = lines.iter().fold(0u32, |widest, l| {
-            let text_x = if l.icon.is_empty() {
+            let text_x = if l.kind == Kind::BatteryEstimate {
+                PAD.saturating_add(TRACK_INSET)
+            } else if l.icon.is_empty() {
                 PAD
             } else {
                 PAD.saturating_add(ICON_COL)
@@ -1675,7 +1832,7 @@ impl Metrics {
                 font.text_width(detail).saturating_add(DETAIL_GAP)
             };
             let required = text_x
-                .saturating_add(font.text_width(&l.text))
+                .saturating_add(font.text_width(reserved_text(l)))
                 .saturating_add(detail_width)
                 .saturating_add(PAD);
             widest.max(required)
@@ -1717,7 +1874,10 @@ impl Metrics {
 
 /// Left and right x of a slider track (the knob stays inside the popup).
 fn track_bounds(m: &Metrics) -> (i32, i32) {
-    ((PAD + 7) as i32, (m.width - PAD - 7) as i32)
+    (
+        (PAD + TRACK_INSET) as i32,
+        (m.width - PAD - TRACK_INSET) as i32,
+    )
 }
 
 fn current_percent(panel: &Panel, target: Target) -> Option<u32> {
@@ -1938,7 +2098,7 @@ fn draw(
             | Kind::OutputHeader
             | Kind::OutputActive
             | Kind::Active => colors.sel_fg,
-            Kind::Dim => dim,
+            Kind::Dim | Kind::BatteryEstimate => dim,
             Kind::Action => colors.sel_fg,
             _ => colors.norm_fg,
         };
@@ -1972,6 +2132,8 @@ fn draw(
                     percent: 0,
                     charging: false,
                     state: "",
+                    time_to_empty: None,
+                    time_to_full: None,
                 });
                 // Charging: green. Low and discharging: red.
                 let fill = if b.charging {
@@ -2083,8 +2245,16 @@ fn draw(
                 fg,
             );
         }
-        // Icon-less rows (text under a header) start at the left edge.
-        let x = if icon.is_empty() { PAD as i32 } else { text_x };
+        // The battery caption lines up with the slider; other icon-less rows
+        // (text under a header) start at the outer left padding.
+        let x = if l.kind == Kind::BatteryEstimate {
+            bounds.0
+        } else if icon.is_empty() {
+            PAD as i32
+        } else {
+            text_x
+        };
+        let text = live_text(l, &panel);
         let detail = live_detail(l, &panel);
         let detail_w = if detail.is_empty() {
             0
@@ -2100,7 +2270,7 @@ fn draw(
             y,
             text_w.saturating_sub(detail_w),
             0,
-            &l.text,
+            &text,
             fg,
         );
         if !detail.is_empty() {
@@ -3237,7 +3407,9 @@ mod tests {
             Some(Battery {
                 percent: 87,
                 charging: false,
-                state: "Discharging"
+                state: "Discharging",
+                time_to_empty: None,
+                time_to_full: None,
             })
         );
         assert_eq!(
@@ -3253,11 +3425,82 @@ mod tests {
     }
 
     #[test]
+    fn battery_estimates_are_parsed_and_formatted_for_each_state() {
+        let with_times = |charging, state, empty, full| Battery {
+            percent: 50,
+            charging,
+            state,
+            time_to_empty: empty,
+            time_to_full: full,
+        };
+        assert_eq!(
+            battery_estimate(with_times(false, "Discharging", Some(5039), Some(1000))),
+            "~1h 24m until empty"
+        );
+        assert_eq!(
+            battery_estimate(with_times(true, "Charging", Some(1000), Some(42))),
+            "~1m until full"
+        );
+        assert_eq!(
+            battery_estimate(with_times(false, "Not charging", None, None)),
+            "Estimate unavailable"
+        );
+        assert_eq!(
+            battery_estimate(with_times(true, "Full", None, Some(30))),
+            "Fully charged"
+        );
+        assert_eq!(
+            parse_battery_with_estimates("40", "Discharging", Some(600), None),
+            Some(Battery {
+                percent: 40,
+                charging: false,
+                state: "Discharging",
+                time_to_empty: Some(600),
+                time_to_full: None,
+            })
+        );
+    }
+
+    #[test]
+    fn battery_estimates_are_derived_from_charge_or_energy_counters() {
+        // 5 Wh at 10 W lasts 30 minutes; charging the missing 5 Wh also takes
+        // 30 minutes. Negative current is a valid discharge direction.
+        assert_eq!(
+            battery_estimates_from_counters(
+                Some(5_000_000),
+                Some(10_000_000),
+                Some(-10_000_000),
+                false
+            ),
+            (Some(1800), None)
+        );
+        assert_eq!(
+            battery_estimates_from_counters(
+                Some(5_000_000),
+                Some(10_000_000),
+                Some(10_000_000),
+                true
+            ),
+            (None, Some(1800))
+        );
+        assert_eq!(
+            battery_estimates_from_counters(Some(5), Some(10), Some(0), false),
+            (None, None)
+        );
+        assert_eq!(
+            battery_estimates_from_counters(None, Some(10), Some(5), false),
+            (None, None)
+        );
+    }
+
+    #[test]
     fn battery_icon_follows_level_and_charging() {
         let b = |percent, charging| Battery {
             percent,
             charging,
             state: "",
+            time_to_empty: None,
+            time_to_full: None,
         };
         assert_eq!(battery_icon(b(5, false)), BATTERY_LEVELS[0]);
         assert_eq!(battery_icon(b(55, false)), BATTERY_LEVELS[5]);
@@ -3273,6 +3516,8 @@ mod tests {
             percent: 50,
             charging: false,
             state: "Discharging",
+            time_to_empty: None,
+            time_to_full: None,
         });
         let with = build_lines(
             None,
@@ -3283,6 +3528,9 @@ mod tests {
             },
         );
         assert!(with.iter().any(|l| l.kind == Kind::BatteryBar));
+        assert!(with
+            .iter()
+            .any(|l| { l.kind == Kind::BatteryEstimate && l.text == "Estimate unavailable" }));
         assert!(with
             .iter()
             .any(|l| l.text == "Battery" && l.detail == "50% \u{b7} Discharging"));
@@ -3350,6 +3598,8 @@ mod tests {
                 percent: 78,
                 charging: false,
                 state: "Discharging",
+                time_to_empty: None,
+                time_to_full: None,
             }),
             ..Panel::default()
         };
@@ -3379,10 +3629,26 @@ mod tests {
                 percent: 100,
                 charging: true,
                 state: "Full",
+                time_to_empty: None,
+                time_to_full: None,
             }),
         );
         assert_eq!(live_detail(&battery_line, &panel), "78% \u{b7} Discharging");
         assert_eq!(live_icon(&battery_line, &panel), BATTERY_LEVELS[7]);
+
+        let estimate_line = line(Kind::BatteryEstimate, "", "Estimate unavailable");
+        let live_panel = Panel {
+            battery: Some(Battery {
+                percent: 78,
+                charging: false,
+                state: "Discharging",
+                time_to_empty: Some(1800),
+                time_to_full: None,
+            }),
+            ..panel
+        };
+        assert_eq!(live_text(&estimate_line, &live_panel), "~30m until empty");
+        assert_eq!(reserved_text(&estimate_line), BATTERY_ESTIMATE_RESERVED);
 
         let brightness_line = line_detail(
             Kind::BrightnessHeader,
@@ -3561,6 +3827,7 @@ mod tests {
         );
         assert_eq!(slider_target(Kind::Header), None);
         assert_eq!(slider_target(Kind::BatteryBar), None);
+        assert_eq!(slider_target(Kind::BatteryEstimate), None);
     }
 
     #[test]
@@ -3922,6 +4189,8 @@ mod tests {
                 percent: 80,
                 charging: false,
                 state: "Discharging",
+                time_to_empty: None,
+                time_to_full: None,
             }),
             wifi_enabled: Some(true),
         };
@@ -3941,6 +4210,7 @@ mod tests {
                 | Kind::MicrophoneSlider
                 | Kind::BrightnessSlider
                 | Kind::BatteryBar
+                | Kind::BatteryEstimate
                 | Kind::PowerButtons
         )));
 
@@ -3976,6 +4246,7 @@ mod tests {
             vec![
                 Kind::BatteryHeader,
                 Kind::BatteryBar,
+                Kind::BatteryEstimate,
                 Kind::PowerHeader,
                 Kind::PowerButtons
             ]
