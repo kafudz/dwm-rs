@@ -3618,7 +3618,15 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
                 report_action_error("Audio output", err);
             }
         }
-        None => {}
+        // Bluetooth actions are handled by `run_bluetooth`, never by this popup.
+        Some(
+            PopupAction::BluetoothToggle(_)
+            | PopupAction::BluetoothScan
+            | PopupAction::BluetoothDevice(_)
+            | PopupAction::BluetoothForget(_)
+            | PopupAction::BluetoothRefresh,
+        )
+        | None => {}
     }
     Ok(())
 }
