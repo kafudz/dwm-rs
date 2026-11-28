@@ -18,7 +18,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
-use crate::bar::Bar;
+use crate::bar::{Bar, PopupAnchor};
 use crate::client::{Client, SizeHints};
 use crate::config::Config;
 use crate::event;
@@ -86,6 +86,8 @@ pub struct Wm {
     children: Vec<Child>,
     /// Only one built-in popup may own the keyboard/pointer grabs at a time.
     popup_child: Option<(PopupKind, Child)>,
+    /// Bar icon that opened the active popup, and the monitor it sits on.
+    active_popup: Option<(usize, PopupAnchor)>,
     /// Reaping calls `try_wait` for every tracked child, so it is throttled
     /// instead of running on every X event.
     last_reap: Instant,
@@ -264,6 +266,7 @@ impl Wm {
             randr,
             children: Vec::new(),
             popup_child: None,
+            active_popup: None,
             last_reap: Instant::now(),
             deferred_events: VecDeque::new(),
             popup_grab: false,
@@ -467,10 +470,37 @@ impl Wm {
                 None => self.conn.wait_for_event()?,
             };
             event::dispatch(self, evt);
+            self.poll_popup_child();
             self.reap_children();
             let _ = self.conn.flush();
         }
         Ok(())
+    }
+
+    /// The popup is short-lived, so checking it once per event is cheap and
+    /// lets the bar overline disappear as soon as the popup closes. Long-lived
+    /// children are still reaped on the slower schedule below.
+    fn poll_popup_child(&mut self) {
+        let Some((_, child)) = self.popup_child.as_mut() else {
+            return;
+        };
+        let finished = match child.try_wait() {
+            Ok(None) => false,
+            Ok(Some(_)) => true,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                true
+            }
+        };
+        if finished {
+            let popup_monitor = self.active_popup.map(|(mon_idx, _)| mon_idx);
+            self.popup_child = None;
+            self.active_popup = None;
+            if let Some(mon_idx) = popup_monitor {
+                self.draw_bar(mon_idx);
+            }
+        }
     }
 
     fn reap_children(&mut self) {
@@ -490,36 +520,23 @@ impl Wm {
                 false
             }
         });
-        let mut finished = false;
-        if let Some((_, child)) = self.popup_child.as_mut() {
-            match child.try_wait() {
-                Ok(None) => {}
-                Ok(Some(_)) => finished = true,
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    finished = true;
-                }
-            }
-        }
-        if finished {
-            self.popup_child = None;
-        }
     }
 
     /// Terminate the active built-in popup and wait for it to release its X11
     /// connection. This prevents overlapping popup children from fighting for
     /// the global keyboard/pointer grabs and also makes restart/quit reliable.
     fn stop_popup_child(&mut self) {
-        let Some((_, mut child)) = self.popup_child.take() else {
-            return;
-        };
-        match child.try_wait() {
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+        if let Some((_, mut child)) = self.popup_child.take() {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
             }
+        }
+        if let Some((mon_idx, _)) = self.active_popup.take() {
+            self.draw_bar(mon_idx);
         }
     }
 
@@ -1728,6 +1745,10 @@ impl Wm {
             0
         };
         let network_span = self.network_span(mon_idx);
+        let active_popup = self
+            .active_popup
+            .filter(|(idx, _)| *idx == mon_idx)
+            .map(|(_, anchor)| anchor);
         let conn = &self.conn;
         let atoms = &self.atoms;
         let bar = &self.bar;
@@ -1747,6 +1768,7 @@ impl Wm {
             &self.clock_text,
             &self.network_text,
             network_span,
+            active_popup,
         );
         // Do not raise the bar here: restacking it on every redraw generates
         // events that trigger another redraw. The bar is stacked once when it
@@ -2155,7 +2177,7 @@ impl Wm {
     /// Open the month-calendar popup as a short-lived child process, anchored
     /// to the bar edge of the focused monitor (it is centred, like the clock).
     pub fn spawn_calendar(&mut self) {
-        self.spawn_popup(PopupKind::Calendar, "--calendar", None);
+        self.spawn_popup(PopupKind::Calendar, "--calendar", None, PopupAnchor::Clock);
     }
 
     /// Open a status popup hanging exactly below its own bar icon: the popup is
@@ -2165,7 +2187,7 @@ impl Wm {
             self.status_icon_span(self.focused_monitor, icon)
                 .map(|(x, w)| mon.full_geometry.x + x + (w / 2) as i32)
         });
-        self.spawn_popup(kind, flag, anchor);
+        self.spawn_popup(kind, flag, anchor, PopupAnchor::Status(icon));
     }
 
     /// Network status, Wi-Fi networks and the connection editor.
@@ -2198,7 +2220,13 @@ impl Wm {
     }
 
     /// Start `dwm-rs <flag> --geometry <work area> [--bottom]` as a child.
-    fn spawn_popup(&mut self, kind: PopupKind, flag: &str, anchor_center: Option<i32>) {
+    fn spawn_popup(
+        &mut self,
+        kind: PopupKind,
+        flag: &str,
+        anchor_center: Option<i32>,
+        anchor: PopupAnchor,
+    ) {
         let mut finished = false;
         let mut active_kind = None;
         if let Some((active, child)) = self.popup_child.as_mut() {
@@ -2249,8 +2277,17 @@ impl Wm {
             .stderr(Stdio::inherit())
             .spawn()
         {
-            Ok(child) => self.popup_child = Some((kind, child)),
-            Err(e) => tracing::error!("failed to open {flag} popup: {e}"),
+            Ok(child) => {
+                self.popup_child = Some((kind, child));
+                self.active_popup = Some((self.focused_monitor, anchor));
+                self.draw_bar(self.focused_monitor);
+            }
+            Err(e) => {
+                if let Some(mon_idx) = self.active_popup.take().map(|(idx, _)| idx) {
+                    self.draw_bar(mon_idx);
+                }
+                tracing::error!("failed to open {flag} popup: {e}");
+            }
         }
     }
 

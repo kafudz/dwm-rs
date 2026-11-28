@@ -30,6 +30,7 @@ use crate::clock::{CLOCK_ICON, CLOCK_ICON_SIZE};
 use crate::config::Config;
 use crate::font::FontSet;
 use crate::monitor::Monitor;
+use crate::network::{status_icon_kind, StatusIcon};
 
 /// `WM_CLASS` advertised by every bar window, identical to upstream's so
 /// scripts and rules that match the bar keep working.
@@ -46,6 +47,15 @@ const STATUS_ICON_GAP: u32 = 25;
 const STATUS_ICON_LEFT_PAD: u32 = 2;
 /// Right inset after the power button, the last icon in the cluster.
 const STATUS_ICON_RIGHT_PAD: u32 = 10;
+/// Accent line drawn above a bar icon while its popup is open.
+const POPUP_OVERLINE_HEIGHT: u32 = 2;
+
+/// Which bar icon opened the active popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupAnchor {
+    Clock,
+    Status(StatusIcon),
+}
 
 /// Tint of the power/session button, the last icon in the status cluster.
 const POWER_FG: u32 = 0x00d0_5050;
@@ -81,6 +91,13 @@ fn status_icons_width_for(text: &str, box_w: u32, gap: u32) -> u32 {
     count
         .saturating_mul(box_w)
         .saturating_add(count.saturating_sub(1).saturating_mul(gap))
+}
+
+/// Index of the first status icon of `icon` in the cluster text.
+fn status_icon_index_for(text: &str, icon: StatusIcon) -> Option<usize> {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .position(|c| status_icon_kind(c) == Some(icon))
 }
 
 /// Box `(x, width)` of the last icon in a right-aligned cluster span. Used for
@@ -493,6 +510,7 @@ impl Bar {
         clock_text: &str,
         network_text: &str,
         network_span: Option<(i32, u32)>,
+        active_popup: Option<PopupAnchor>,
     ) -> Result<()> {
         if !monitor.showbar {
             return Ok(());
@@ -653,6 +671,7 @@ impl Bar {
         // tray and just left of the status area. Each glyph is scaled into the same square cell, so the icons
         // all have the same size regardless of their natural ink bounds.
         let mut right_limit = status_x;
+        let mut overline: Option<(i32, i32, u32)> = None;
         let network_left = network_span.filter(|&(nx, _)| nx >= x).map(|(nx, nw)| {
             FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
             self.draw_status_icons(
@@ -664,6 +683,16 @@ impl Bar {
                 c.norm_fg,
                 POWER_FG,
             );
+            if let Some(PopupAnchor::Status(icon)) = active_popup {
+                if let Some(index) = status_icon_index_for(network_text, icon) {
+                    let y = bar_icon_y(height, self.status_icon_box())
+                        .saturating_sub(POPUP_OVERLINE_HEIGHT as i32)
+                        .max(0);
+                    overline = self
+                        .status_icon_span((nx, nw), network_text, index)
+                        .map(|(x, w)| (x, y, w));
+                }
+            }
             right_limit = right_limit.min(nx);
             nx
         });
@@ -709,6 +738,10 @@ impl Bar {
                             c.sel_fg,
                         );
                     }
+                    if active_popup == Some(PopupAnchor::Clock) {
+                        let y = icon_y.saturating_sub(POPUP_OVERLINE_HEIGHT as i32).max(0);
+                        overline = Some((icon_x, y, CLOCK_ICON_SIZE));
+                    }
                     let text_x = icon_x.saturating_add(CLOCK_ICON_SIZE as i32);
                     let text_width = cw.saturating_sub(left_pad.saturating_add(CLOCK_ICON_SIZE));
                     wfont.draw_text(
@@ -736,6 +769,19 @@ impl Bar {
                     );
                 }
             }
+        }
+
+        if let Some((ox, oy, ow)) = overline {
+            FontSet::fill_rect(
+                &mut pixels,
+                width,
+                height,
+                ox,
+                oy,
+                ow,
+                POPUP_OVERLINE_HEIGHT,
+                c.sel_bg,
+            );
         }
 
         let mut image = self.image.borrow_mut();
@@ -924,6 +970,16 @@ mod tests {
             span.0 + (span.1 - STATUS_ICON_RIGHT_PAD) as i32
         );
         assert!(power_span_for((100, 0), "   ", 16, 16, 2).is_none());
+    }
+
+    #[test]
+    fn popup_overline_finds_the_clicked_status_icon() {
+        use crate::network::{ICON_VOL_MID, ICON_WIFI};
+
+        let text = format!("{ICON_WIFI} {ICON_VOL_MID}");
+        assert_eq!(status_icon_index_for(&text, StatusIcon::Network), Some(0));
+        assert_eq!(status_icon_index_for(&text, StatusIcon::Volume), Some(1));
+        assert_eq!(status_icon_index_for(&text, StatusIcon::Brightness), None);
     }
 
     #[test]
