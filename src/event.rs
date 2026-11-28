@@ -164,6 +164,7 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
         }
         Event::KeyPress(e) => {
             let state = u16::from(e.state);
+            wm.update_caps_lock_from_event(state);
             let mods = state & CLEANMASK;
             let base = wm.keysym_for(e.detail, state);
             // A shift-modified binding is written with the unshifted keysym in
@@ -192,6 +193,7 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
                 wm.execute(action);
             }
         }
+        Event::KeyRelease(e) => wm.update_caps_lock_from_event(u16::from(e.state)),
         Event::ButtonPress(e) => {
             if wm.popup_grab_active() && e.event == wm.root {
                 // The popup click grab froze this press. Replay it so the

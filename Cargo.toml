@@ -17,7 +17,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # `resource_manager` is not referenced anywhere in this crate; it can be
 # dropped to trim compile time once you confirm no downstream relies on it.
-x11rb = { version = "0.13", features = ["image", "randr", "resource_manager"] }
+x11rb = { version = "0.13", features = ["image", "randr", "resource_manager", "xkb"] }
 
 [features]
 default = [

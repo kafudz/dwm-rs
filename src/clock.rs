@@ -21,21 +21,44 @@ const CLOCK_FORMAT: &str = "+%H:%M";
 pub const CLOCK_ICON: &str = "\u{f017}";
 /// Fixed pixel size of the clock glyph in the bar.
 pub const CLOCK_ICON_SIZE: u32 = 14;
+/// Nerd Font padlock (nf-fa-lock) shown after the time while Caps Lock is on.
+pub const CAPS_ICON: &str = "\u{f023}";
+/// Fixed pixel size of the Caps Lock glyph in the bar.
+pub const CAPS_ICON_SIZE: u32 = 14;
+/// Gap between the time text and the Caps Lock glyph.
+pub const CAPS_ICON_GAP: u32 = 4;
 
-/// Current local time as bar text, e.g. ` 16:51`. Empty when `date` is
-/// unavailable, in which case the bar simply shows no clock.
-pub fn clock_text() -> String {
-    with_clock_icon(&date_output(CLOCK_FORMAT))
+/// Current local time as bar text, e.g. ` 16:51`. An active Caps Lock appends
+/// a lock glyph on the right. Empty when `date` is unavailable, in which case
+/// the bar simply shows no clock.
+pub fn clock_text(caps_lock: bool) -> String {
+    with_clock_icon(&date_output(CLOCK_FORMAT), caps_lock)
 }
 
 /// Keep a single text-space between the 14 px clock glyph and the time.
 /// The bar renderer measures and draws this same string, so the clock's
 /// visual spacing and click target remain in sync.
-fn with_clock_icon(time: &str) -> String {
+fn with_clock_icon(time: &str, caps_lock: bool) -> String {
     if time.is_empty() {
-        String::new()
+        return String::new();
+    }
+    let mut text = format!("{CLOCK_ICON} {time}");
+    if caps_lock {
+        text.push(' ');
+        text.push_str(CAPS_ICON);
+    }
+    text
+}
+
+/// Split the bar clock text into its time tail and Caps Lock suffix. The bar
+/// renderer uses the tail for ordinary text and draws the suffix as a fitted
+/// icon, so both stay measured by [`super::bar::Bar::clock_span`].
+pub fn clock_text_parts(text: &str) -> Option<(&str, bool)> {
+    let tail = text.strip_prefix(CLOCK_ICON)?.trim_start();
+    if let Some(time) = tail.strip_suffix(CAPS_ICON) {
+        Some((time.trim_end(), true))
     } else {
-        format!("{CLOCK_ICON} {time}")
+        Some((tail, false))
     }
 }
 
@@ -168,13 +191,29 @@ mod tests {
     fn clock_icon_is_a_single_glyph_rendered_at_fourteen_pixels() {
         assert_eq!(CLOCK_ICON.chars().count(), 1);
         assert_eq!(CLOCK_ICON_SIZE, 14);
+        assert_eq!(CAPS_ICON.chars().count(), 1);
+        assert_eq!(CAPS_ICON_SIZE, 14);
         assert_eq!(CLOCK_FORMAT, "+%H:%M");
     }
 
     #[test]
     fn clock_icon_uses_one_space_before_time() {
-        assert_eq!(with_clock_icon("21:45"), format!("{CLOCK_ICON} 21:45"));
-        assert!(with_clock_icon("").is_empty());
+        assert_eq!(
+            with_clock_icon("21:45", false),
+            format!("{CLOCK_ICON} 21:45")
+        );
+        assert!(with_clock_icon("", false).is_empty());
+        assert!(with_clock_icon("", true).is_empty());
+    }
+
+    #[test]
+    fn caps_lock_icon_is_appended_after_the_time() {
+        let plain = with_clock_icon("21:45", false);
+        let caps = with_clock_icon("21:45", true);
+        assert_eq!(caps, format!("{plain} {CAPS_ICON}"));
+        assert_eq!(clock_text_parts(&plain), Some(("21:45", false)));
+        assert_eq!(clock_text_parts(&caps), Some(("21:45", true)));
+        assert_eq!(clock_text_parts(""), None);
     }
 
     #[test]

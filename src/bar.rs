@@ -26,7 +26,9 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
-use crate::clock::{CLOCK_ICON, CLOCK_ICON_SIZE};
+use crate::clock::{
+    clock_text_parts, CAPS_ICON, CAPS_ICON_GAP, CAPS_ICON_SIZE, CLOCK_ICON, CLOCK_ICON_SIZE,
+};
 use crate::config::Config;
 use crate::font::FontSet;
 use crate::monitor::Monitor;
@@ -434,10 +436,19 @@ impl Bar {
         }
         // The clock glyph is rendered in its own fixed 14 px cell; the time
         // and its existing separator still use the 16 px workspace font size.
-        let content_width = text.strip_prefix(CLOCK_ICON).map_or_else(
-            || self.workspace_text_width(text),
-            |tail| CLOCK_ICON_SIZE.saturating_add(self.workspace_text_width(tail)),
-        );
+        // An active Caps Lock adds a second 14 px cell after the time.
+        let content_width = match clock_text_parts(text) {
+            Some((tail, caps)) => {
+                let mut width = CLOCK_ICON_SIZE.saturating_add(self.workspace_text_width(tail));
+                if caps {
+                    width = width
+                        .saturating_add(CAPS_ICON_GAP)
+                        .saturating_add(CAPS_ICON_SIZE);
+                }
+                width
+            }
+            None => self.workspace_text_width(text),
+        };
         let w = content_width.saturating_add(self.workspace_lrpad());
         let x = (full_width.saturating_sub(w) / 2) as i32;
         Some((x, w))
@@ -716,7 +727,7 @@ impl Bar {
                 && cx.saturating_add(cw as i32) <= width as i32;
             if fits {
                 let left_pad = wlrpad / 2;
-                if let Some(tail) = clock_text.strip_prefix(CLOCK_ICON) {
+                if let Some((tail, caps_lock)) = clock_text_parts(clock_text) {
                     // Keep the clock glyph visually 14x14 even when the
                     // workspace font is configured smaller. Centre its cell
                     // in the full bar height; draw_icon_fitted() centres the
@@ -726,7 +737,7 @@ impl Bar {
                     let icon_x = cx.saturating_add(left_pad as i32);
                     let icon_y = clock_icon_y(height);
                     if let Some(icon) = CLOCK_ICON.chars().next() {
-                        self.workspace_font().draw_icon_fitted(
+                        wfont.draw_icon_fitted(
                             &mut pixels,
                             width,
                             height,
@@ -743,18 +754,36 @@ impl Bar {
                         overline = Some((icon_x, y, CLOCK_ICON_SIZE));
                     }
                     let text_x = icon_x.saturating_add(CLOCK_ICON_SIZE as i32);
-                    let text_width = cw.saturating_sub(left_pad.saturating_add(CLOCK_ICON_SIZE));
+                    let tail_width = self.workspace_text_width(tail);
                     wfont.draw_text(
                         &mut pixels,
                         width,
                         height,
                         text_x,
                         0,
-                        text_width,
+                        tail_width.saturating_add(2),
                         0,
                         tail,
                         c.sel_fg,
                     );
+                    if caps_lock {
+                        let caps_x = text_x
+                            .saturating_add(tail_width as i32)
+                            .saturating_add(CAPS_ICON_GAP as i32);
+                        if let Some(glyph) = CAPS_ICON.chars().next() {
+                            wfont.draw_icon_fitted(
+                                &mut pixels,
+                                width,
+                                height,
+                                caps_x,
+                                icon_y,
+                                CAPS_ICON_SIZE,
+                                CAPS_ICON_SIZE,
+                                glyph,
+                                c.sel_bg,
+                            );
+                        }
+                    }
                 } else {
                     wfont.draw_text(
                         &mut pixels,
@@ -931,6 +960,10 @@ mod tests {
         assert_eq!(centered_icon_y(32, STATUS_ICON_BOX), 9);
         assert_eq!(bar_icon_y(32, STATUS_ICON_BOX), 7);
         assert_eq!(clock_icon_y(32), 7);
+        // The configured 35 px bar centres 14 px icons at y=10, lifted to 8.
+        assert_eq!(centered_icon_y(35, STATUS_ICON_BOX), 10);
+        assert_eq!(bar_icon_y(35, STATUS_ICON_BOX), 8);
+        assert_eq!(clock_icon_y(35), 8);
         assert_eq!(bar_icon_y(33, STATUS_ICON_BOX), 7);
         assert_eq!(bar_icon_y(31, STATUS_ICON_BOX), 6);
         assert_eq!(bar_icon_y(8, 8), 0);

@@ -305,7 +305,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     snap: 32,
     show_bar: true,
     top_bar: true,
-    bar_height: 32,
+    bar_height: 35,
     status_gap: 6,
     font: "Iosevka Nerd Font:size=16",
     workspace_font: "Iosevka Nerd Font:size=16",
@@ -467,6 +467,7 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.layouts.len(), 3);
         assert_eq!(DEFAULT_CONFIG.tags.len(), NUM_TAGS);
         assert_eq!(DEFAULT_CONFIG.border_px, 1);
+        assert_eq!(DEFAULT_CONFIG.bar_height, 35);
         assert_eq!(DEFAULT_CONFIG.master_factor, 0.50);
         assert_eq!(DEFAULT_CONFIG.refresh_rate, 60);
         assert_eq!(DEFAULT_CONFIG.font, "Iosevka Nerd Font:size=16");

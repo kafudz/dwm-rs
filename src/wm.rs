@@ -47,6 +47,18 @@ fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
         .unwrap_or(path)
 }
 
+/// Read Caps Lock from the XKB extension. The core modifier bit on a key
+/// event is ambiguous for the Caps key itself, so ask the server for the
+/// current locked modifiers instead of tracking presses by hand.
+fn caps_lock_active(conn: &RustConnection) -> Option<bool> {
+    use x11rb::protocol::xkb;
+
+    xkb::get_state(conn, u16::from(xkb::ID::USE_CORE_KBD))
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|state| u16::from(state.locked_mods) & LOCK != 0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PopupKind {
     Calendar,
@@ -104,6 +116,8 @@ pub struct Wm {
     /// Formatted local time drawn in the centre of every bar; refreshed once
     /// a minute by [`Wm::update_clock`].
     pub clock_text: String,
+    /// Mirrors the server's XKB Caps Lock state for the bar indicator.
+    caps_lock: bool,
     /// Network/status icon cluster drawn at the right of the bar, immediately
     /// right of the systray and left of the status area; published by the ticker
     /// thread, empty until the first poll.
@@ -229,6 +243,7 @@ impl Wm {
             keymap.keysyms_per_keycode,
             keymap.keysyms.clone(),
         );
+        let caps_lock = caps_lock_active(&conn).unwrap_or(false);
 
         // Probe once at startup. RandR is optional: a missing or broken
         // extension must never keep the WM from starting.
@@ -271,7 +286,8 @@ impl Wm {
             deferred_events: VecDeque::new(),
             popup_grab: false,
             restoring: false,
-            clock_text: crate::clock::clock_text(),
+            caps_lock,
+            clock_text: crate::clock::clock_text(caps_lock),
             network_text: initial_network_text,
         };
         crate::clock::spawn_ticker(
@@ -2116,11 +2132,24 @@ impl Wm {
 
     /// Minute tick: re-read the local time and redraw only when it changed.
     pub fn update_clock(&mut self) {
-        let text = crate::clock::clock_text();
+        let text = crate::clock::clock_text(self.caps_lock);
         if text == self.clock_text {
             return;
         }
         self.clock_text = text;
+        self.refresh_systray().ok();
+        self.draw_all_bars();
+    }
+
+    /// Keyboard activity: refresh the clock label only when Caps Lock flips.
+    /// Without XKB, fall back to the core modifier bit carried by the event.
+    pub fn update_caps_lock_from_event(&mut self, event_state: u16) {
+        let caps = caps_lock_active(&self.conn).unwrap_or(event_state & LOCK != 0);
+        if caps == self.caps_lock {
+            return;
+        }
+        self.caps_lock = caps;
+        self.clock_text = crate::clock::clock_text(caps);
         self.refresh_systray().ok();
         self.draw_all_bars();
     }
