@@ -45,7 +45,7 @@ const STATUS_ICON_GAP: u32 = 25;
 /// Small leading inset before the status/system icon cluster.
 const STATUS_ICON_LEFT_PAD: u32 = 2;
 /// Right inset after the power button, the last icon in the cluster.
-const STATUS_ICON_RIGHT_PAD: u32 = 5;
+const STATUS_ICON_RIGHT_PAD: u32 = 10;
 
 /// Tint of the power/session button, the last icon in the status cluster.
 const POWER_FG: u32 = 0x00d0_5050;
@@ -310,7 +310,7 @@ impl Bar {
             0
         } else {
             // draw_status_icons() starts at the same leading inset; the fixed
-            // right inset leaves 5 px after the power button.
+            // right inset leaves 10 px after the power button.
             content
                 .saturating_add(self.status_icon_left_pad())
                 .saturating_add(STATUS_ICON_RIGHT_PAD)
@@ -897,7 +897,7 @@ mod tests {
         assert_eq!(STATUS_ICON_BOX, 14);
         assert_eq!(STATUS_ICON_GAP, 25);
         assert_eq!(STATUS_ICON_LEFT_PAD, 2);
-        assert_eq!(STATUS_ICON_RIGHT_PAD, 5);
+        assert_eq!(STATUS_ICON_RIGHT_PAD, 10);
     }
 
     #[test]
@@ -914,7 +914,7 @@ mod tests {
     #[test]
     fn power_button_is_the_last_cell() {
         // Four icons in 16 px cells with 16 px gaps, a 2 px leading inset and
-        // a 5 px trailing inset after the power button.
+        // a 10 px trailing inset after the power button.
         let content = status_icons_width_for("A B C D", 16, 16);
         let span = (100, content + 2 + STATUS_ICON_RIGHT_PAD);
         let (x, w) = power_span_for(span, "A B C D", 16, 16, 2).expect("power span");
