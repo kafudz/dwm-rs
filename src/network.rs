@@ -2362,7 +2362,10 @@ fn draw(
             text_x
         };
         let text = live_text(l, &panel);
-        let is_switch = l.kind == Kind::BluetoothHeader;
+        // Bluetooth and Wi-Fi headings carry an on/off switch; Wi-Fi falls
+        // back to its text when NetworkManager cannot report the radio state.
+        let is_switch = l.kind == Kind::BluetoothHeader
+            || (l.kind == Kind::WifiHeader && panel.wifi_enabled.is_some());
         let detail = if is_switch {
             Cow::Borrowed("")
         } else {
@@ -2374,7 +2377,11 @@ fn draw(
             font.text_width(&detail) + DETAIL_GAP
         };
         if is_switch {
-            let on = l.detail == "On";
+            let on = if l.kind == Kind::WifiHeader {
+                panel.wifi_enabled == Some(true)
+            } else {
+                l.detail == "On"
+            };
             let (sx, sy) = (
                 right_edge - SWITCH_W as i32,
                 top + (row_h.saturating_sub(SWITCH_H) / 2) as i32,
