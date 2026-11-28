@@ -13,6 +13,7 @@
 
 pub mod atom;
 pub mod bar;
+pub mod bluetooth;
 pub mod calendar;
 pub mod client;
 pub mod clock;

@@ -28,6 +28,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use crate::bar::write_pixels;
+use crate::bluetooth::{self, BtDevice, BtState, PendingOp};
 use crate::calendar::{parse_args, CalendarInvocation};
 use crate::config::DEFAULT_CONFIG;
 use crate::font::{FontSet, POPUP_ICON_SIZE};
@@ -76,6 +77,10 @@ const POWER_BUTTON_ROWS: u32 = 2;
 const DANGER: u32 = 0x00d0_5050;
 /// Width of the symbol column at the left of every popup row. It is wider than
 /// the glyphs on purpose: the slack is the gap between symbol and text.
+/// Size of the Bluetooth on/off switch drawn at the right of its heading.
+const SWITCH_W: u32 = 38;
+const SWITCH_H: u32 = 20;
+const BT_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const ICON_COL: u32 = 34;
 /// Space kept between the left-hand text and the right-aligned detail.
 const DETAIL_GAP: u32 = 12;
@@ -102,11 +107,14 @@ const MAX_COMMAND_OUTPUT_BYTES: usize = 256 * 1024;
 /// by a helper process after the command itself has exited.
 const COMMAND_OUTPUT_CLOSE_GRACE: Duration = Duration::from_millis(250);
 /// Explicit user-requested changes get a little longer, but still must finish.
-const ACTION_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const ACTION_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Capture a small command's output without allowing a stalled desktop service
 /// (NetworkManager, PulseAudio, etc.) to block a popup indefinitely.
-fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<ProcessOutput> {
+pub(crate) fn output_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+) -> io::Result<ProcessOutput> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -129,8 +137,7 @@ fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<P
             let mut stdout = stdout.take((MAX_COMMAND_OUTPUT_BYTES + 1) as u64);
             let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
             let _ = output_tx.send(result);
-        })
-    {
+        }) {
         Ok(reader) => reader,
         Err(error) => {
             let _ = stop_child(&mut child);
@@ -179,7 +186,9 @@ fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<P
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             drop(reader);
-            return Err(io::Error::other("command stdout reader stopped unexpectedly"));
+            return Err(io::Error::other(
+                "command stdout reader stopped unexpectedly",
+            ));
         }
     };
     drop(reader);
@@ -287,6 +296,7 @@ const ICON_COG: &str = "\u{f013}";
 /// Microphone input (nf-fa-microphone), shown in the volume popup.
 const ICON_HEADPHONES: &str = "\u{f025}";
 const ICON_SPEAKER: &str = "\u{f028}";
+const ICON_SEARCH: &str = "\u{f002}";
 const ICON_MIC: &str = "\u{f130}";
 /// Muted microphone input (nf-fa-microphone_slash).
 const ICON_MIC_OFF: &str = "\u{f131}";
@@ -827,7 +837,13 @@ pub fn status_text() -> String {
         Some(text) => summarize(&parse_devices(&text)),
         None => sysfs_summary(),
     };
-    let mut text = icon.to_owned();
+    // Bluetooth sits to the left of the network icon; no adapter, no icon.
+    let mut text = String::new();
+    if let Some(bt) = bluetooth::status_icon() {
+        text.push_str(bt);
+        text.push_str("  ");
+    }
+    text.push_str(icon);
     if let Some(volume) = read_volume() {
         text.push_str("  ");
         text.push_str(volume_icon(volume));
@@ -887,6 +903,13 @@ enum Kind {
     Output,
     /// Audio output currently in use: highlighted row.
     OutputActive,
+    /// Bluetooth heading with an on/off switch at its right edge; clicking it
+    /// toggles the adapter. The detail text is `On` or `Off`.
+    BluetoothHeader,
+    /// Paired or nearby Bluetooth device: click connects, disconnects or pairs.
+    BtDevice,
+    /// Connected Bluetooth device: highlighted row.
+    BtDeviceActive,
 }
 
 /// Session actions shown at the bottom of the system popup.
@@ -988,6 +1011,16 @@ enum PopupAction {
     Power(Power),
     /// Switch audio output; the string is an `Output::id`.
     SetOutput(String),
+    /// Turn the Bluetooth adapter on or off.
+    BluetoothToggle(bool),
+    /// Scan for nearby Bluetooth devices.
+    BluetoothScan,
+    /// Connect, disconnect or pair the device with this address.
+    BluetoothDevice(String),
+    /// Forget (unpair) the device with this address.
+    BluetoothForget(String),
+    /// The Bluetooth state changed while the popup was open: rebuild it.
+    BluetoothRefresh,
 }
 
 fn wifi_action_for_row(
@@ -1107,7 +1140,7 @@ fn connect_with_password(ssid: &str, password: &str) -> Result<()> {
     Err(anyhow!("could not connect to {ssid}; check the password"))
 }
 
-fn report_action_error(action: &str, error: anyhow::Error) {
+pub(crate) fn report_action_error(action: &str, error: anyhow::Error) {
     let message = error.to_string();
     if Command::new("notify-send")
         .args(["-a", "dwm-rs", action, message.as_str()])
@@ -1298,6 +1331,8 @@ pub enum PopupMode {
     Brightness,
     /// Battery level and the power/session buttons.
     System,
+    /// Bluetooth adapter switch, paired and nearby devices.
+    Bluetooth,
 }
 
 fn push_volume(lines: &mut Vec<Line>, panel: Panel) {
@@ -1709,6 +1744,10 @@ fn build_popup(
                 lines.push(line(Kind::Dim, "", "No backlight found (brightnessctl)"));
             }
         }
+        // Built from live adapter state by `run_bluetooth`.
+        PopupMode::Bluetooth => {
+            lines.push(line(Kind::Dim, "", "Bluetooth unavailable"));
+        }
         PopupMode::System => {
             push_battery(&mut lines, panel);
             if lines.is_empty() {
@@ -1737,6 +1776,7 @@ fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) ->
 /// The bar's status icons, told apart by their glyph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusIcon {
+    Bluetooth,
     Network,
     Volume,
     Brightness,
@@ -1747,7 +1787,16 @@ pub enum StatusIcon {
 /// Which status icon a bar glyph is. `None` for any other character.
 pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
     let is = |icon: &str| icon.starts_with(c);
-    if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE]
+    if [
+        bluetooth::ICON_BT,
+        bluetooth::ICON_BT_CONNECTED,
+        bluetooth::ICON_BT_OFF,
+    ]
+    .iter()
+    .any(|i| is(i))
+    {
+        Some(StatusIcon::Bluetooth)
+    } else if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE]
         .iter()
         .any(|i| is(i))
     {
@@ -1798,6 +1847,7 @@ fn is_section_start(kind: Kind) -> bool {
             | Kind::BatteryHeader
             | Kind::BrightnessHeader
             | Kind::OutputHeader
+            | Kind::BluetoothHeader
             | Kind::PowerHeader
     )
 }
@@ -2146,6 +2196,8 @@ fn draw(
             | Kind::BrightnessHeader
             | Kind::OutputHeader
             | Kind::OutputActive
+            | Kind::BluetoothHeader
+            | Kind::BtDeviceActive
             | Kind::Active => colors.sel_fg,
             Kind::Dim | Kind::BatteryEstimate => dim,
             Kind::Action => colors.sel_fg,
@@ -2262,13 +2314,19 @@ fn draw(
             continue;
         }
 
-        if l.kind == Kind::Active || l.kind == Kind::OutputActive {
+        if matches!(
+            l.kind,
+            Kind::Active | Kind::OutputActive | Kind::BtDeviceActive
+        ) {
             let row_w = w - 2 * (PAD / 2);
             let rh = row_h.saturating_sub(2);
             let rx = (PAD / 2) as i32;
             FontSet::fill_rect(&mut pixels, w, h, rx, top, row_w, rh, accent);
             round_corners(&mut pixels, w, h, rx, top, row_w, rh, bg);
-        } else if matches!(l.kind, Kind::Action | Kind::WifiAccessPoint | Kind::Output) {
+        } else if matches!(
+            l.kind,
+            Kind::Action | Kind::WifiAccessPoint | Kind::Output | Kind::BtDevice
+        ) {
             // Soft rounded backgrounds make the editor and Wi-Fi rows read as
             // controls rather than decorative status text.
             let row_w = w - 2 * (PAD / 2);
@@ -2304,13 +2362,40 @@ fn draw(
             text_x
         };
         let text = live_text(l, &panel);
-        let detail = live_detail(l, &panel);
+        let is_switch = l.kind == Kind::BluetoothHeader;
+        let detail = if is_switch {
+            Cow::Borrowed("")
+        } else {
+            live_detail(l, &panel)
+        };
         let detail_w = if detail.is_empty() {
             0
         } else {
             font.text_width(&detail) + DETAIL_GAP
         };
-        let text_w = (right_edge - x).max(0) as u32;
+        if is_switch {
+            let on = l.detail == "On";
+            let (sx, sy) = (
+                right_edge - SWITCH_W as i32,
+                top + (row_h.saturating_sub(SWITCH_H) / 2) as i32,
+            );
+            let track = if on {
+                accent
+            } else {
+                mix(bg, colors.norm_fg, 0.3)
+            };
+            FontSet::fill_rect(&mut pixels, w, h, sx, sy, SWITCH_W, SWITCH_H, track);
+            round_corners(&mut pixels, w, h, sx, sy, SWITCH_W, SWITCH_H, bg);
+            let knob = SWITCH_H - 6;
+            let kx = if on {
+                sx + (SWITCH_W - knob - 3) as i32
+            } else {
+                sx + 3
+            };
+            FontSet::fill_rect(&mut pixels, w, h, kx, sy + 3, knob, knob, colors.sel_fg);
+        }
+        let reserved = if is_switch { SWITCH_W + DETAIL_GAP } else { 0 };
+        let text_w = (right_edge - x - reserved as i32).max(0) as u32;
         font.draw_text_at(
             &mut pixels,
             w,
@@ -2324,7 +2409,10 @@ fn draw(
         );
         if !detail.is_empty() {
             let dw = font.text_width(&detail);
-            let detail_fg = if matches!(l.kind, Kind::Active | Kind::OutputActive) {
+            let detail_fg = if matches!(
+                l.kind,
+                Kind::Active | Kind::OutputActive | Kind::BtDeviceActive
+            ) {
                 mix(accent, colors.sel_fg, 0.75)
             } else {
                 dim
@@ -2365,12 +2453,14 @@ fn popup_loop(
     panel: &mut Panel,
     root_depth: u8,
     mut watch: Option<WorkspaceWatch>,
+    bluetooth_changed: Option<&dyn Fn() -> bool>,
 ) -> Result<Option<PopupAction>> {
     let (tx0, tx1) = track_bounds(m);
     let icon_edge = (PAD + ICON_COL) as i32;
     let mut dragging: Option<Target> = None;
     let mut pending_power: Option<Power> = None;
     let mut last_battery_poll = Instant::now();
+    let mut last_bt_poll = Instant::now();
     loop {
         draw(
             conn,
@@ -2387,7 +2477,22 @@ fn popup_loop(
         // The system popup has no controls that change the battery, so a
         // blocking wait would freeze its percentage while the charger is
         // plugged or unplugged. Poll sysfs between X events instead.
-        let event = if mode == PopupMode::System {
+        let event = if mode == PopupMode::Bluetooth {
+            // Devices appear and connections finish while the popup is open;
+            // poll between X events and rebuild when something changed.
+            loop {
+                if let Some(event) = conn.poll_for_event()? {
+                    break Some(event);
+                }
+                if last_bt_poll.elapsed() >= BT_POLL_INTERVAL {
+                    last_bt_poll = Instant::now();
+                    if bluetooth_changed.is_some_and(|changed| changed()) {
+                        return Ok(Some(PopupAction::BluetoothRefresh));
+                    }
+                }
+                thread::sleep(BATTERY_POLL_TICK);
+            }
+        } else if mode == PopupMode::System {
             loop {
                 if let Some(event) = conn.poll_for_event()? {
                     break Some(event);
@@ -2438,6 +2543,9 @@ fn popup_loop(
                 let kind = row_index.and_then(|row| lines.get(row)).map(|l| l.kind);
                 match e.detail {
                     1 => match kind {
+                        Some(Kind::Action) if mode == PopupMode::Bluetooth => {
+                            return Ok(Some(PopupAction::BluetoothScan))
+                        }
                         Some(Kind::Action) => return Ok(Some(PopupAction::EditConnections)),
                         Some(Kind::WifiHeader) => {
                             if let Some(enabled) = panel.wifi_enabled {
@@ -2450,6 +2558,17 @@ fn popup_loop(
                                 .and_then(|line| wifi_action_for_row(line, access_points, devices))
                             {
                                 return Ok(Some(action));
+                            }
+                        }
+                        Some(Kind::BluetoothHeader) => {
+                            let on = row_index
+                                .and_then(|row| lines.get(row))
+                                .is_some_and(|line| line.detail == "On");
+                            return Ok(Some(PopupAction::BluetoothToggle(!on)));
+                        }
+                        Some(Kind::BtDevice | Kind::BtDeviceActive) => {
+                            if let Some(line) = row_index.and_then(|row| lines.get(row)) {
+                                return Ok(Some(PopupAction::BluetoothDevice(line.id.clone())));
                             }
                         }
                         Some(Kind::Output) => {
@@ -2505,6 +2624,14 @@ fn popup_loop(
                         }
                         _ => pending_power = None,
                     },
+                    3 => {
+                        pending_power = None;
+                        if matches!(kind, Some(Kind::BtDevice | Kind::BtDeviceActive)) {
+                            if let Some(line) = row_index.and_then(|row| lines.get(row)) {
+                                return Ok(Some(PopupAction::BluetoothForget(line.id.clone())));
+                            }
+                        }
+                    }
                     4 | 5 => {
                         pending_power = None;
                         if let Some(target) = kind.and_then(slider_target) {
@@ -2962,6 +3089,250 @@ fn open_popup_window(
     Ok(window)
 }
 
+/// Row icon for a Bluetooth device, from BlueZ's icon name.
+fn bt_device_icon(d: &BtDevice) -> &'static str {
+    let i = d.icon.as_str();
+    if i.contains("headset") || i.contains("headphone") {
+        ICON_HEADPHONES
+    } else if i.contains("speaker") || i == "audio-card" {
+        ICON_SPEAKER
+    } else if i.contains("keyboard") {
+        "\u{f030c}"
+    } else if i.contains("mouse") {
+        "\u{f037d}"
+    } else if i.contains("phone") {
+        "\u{f10b}"
+    } else if i.contains("computer") || i.contains("laptop") {
+        "\u{f108}"
+    } else {
+        bluetooth::ICON_BT
+    }
+}
+
+fn push_bt_device(lines: &mut Vec<Line>, d: &BtDevice, pending: Option<&PendingOp>) {
+    let detail = if let Some(op) = pending.filter(|op| op.addr == d.addr) {
+        op.label.to_owned()
+    } else if d.connected {
+        match d.battery {
+            Some(b) => format!("Disconnect \u{b7} {b}%"),
+            None => "Disconnect".to_owned(),
+        }
+    } else if d.paired {
+        "Connect".to_owned()
+    } else {
+        "Pair".to_owned()
+    };
+    let kind = if d.connected {
+        Kind::BtDeviceActive
+    } else {
+        Kind::BtDevice
+    };
+    let mut row = line_detail(kind, bt_device_icon(d), d.name.clone(), detail);
+    row.id = d.addr.clone();
+    lines.push(row);
+}
+
+/// Rows of the Bluetooth popup: the adapter switch, paired devices, nearby
+/// devices and the scan control. `None` means there is no adapter.
+fn build_bluetooth_lines(state: Option<&BtState>, pending: Option<&PendingOp>) -> Vec<Line> {
+    let Some(state) = state else {
+        return vec![line(
+            Kind::Dim,
+            bluetooth::ICON_BT_OFF,
+            "No Bluetooth adapter found (bluetoothctl)",
+        )];
+    };
+    let mut lines = Vec::new();
+    let icon = if !state.powered {
+        bluetooth::ICON_BT_OFF
+    } else if state.devices.iter().any(|d| d.connected) {
+        bluetooth::ICON_BT_CONNECTED
+    } else {
+        bluetooth::ICON_BT
+    };
+    lines.push(line_detail(
+        Kind::BluetoothHeader,
+        icon,
+        "Bluetooth",
+        if state.powered { "On" } else { "Off" },
+    ));
+    if !state.powered {
+        lines.push(line(Kind::Dim, "", "Bluetooth is off"));
+        return lines;
+    }
+    let paired: Vec<&BtDevice> = state.devices.iter().filter(|d| d.paired).collect();
+    let nearby: Vec<&BtDevice> = state.devices.iter().filter(|d| !d.paired).collect();
+    if !paired.is_empty() {
+        lines.push(line(Kind::Header, bluetooth::ICON_BT, "Paired devices"));
+        for d in &paired {
+            push_bt_device(&mut lines, d, pending);
+        }
+    }
+    if !nearby.is_empty() {
+        lines.push(line(Kind::Header, ICON_SEARCH, "Nearby devices"));
+        for d in &nearby {
+            push_bt_device(&mut lines, d, pending);
+        }
+    }
+    if paired.is_empty() && nearby.is_empty() {
+        lines.push(line(Kind::Dim, "", "No devices found"));
+    }
+    if state.discovering {
+        lines.push(line(Kind::Dim, ICON_SEARCH, "Scanning for devices..."));
+    } else {
+        lines.push(line(Kind::Action, "", "Scan for devices"));
+    }
+    if !paired.is_empty() {
+        lines.push(line(Kind::Dim, "", "Right-click a device to forget it"));
+    }
+    lines
+}
+
+fn stop_scan(scan: &mut Option<Child>) {
+    if let Some(mut child) = scan.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// The Bluetooth popup. Unlike the other popups it stays open while devices
+/// connect and pair, and rebuilds itself whenever the adapter state changes.
+fn run_bluetooth(invocation: &CalendarInvocation) -> Result<()> {
+    let (conn, screen_num) = RustConnection::connect(None)?;
+    let screen = conn
+        .setup()
+        .roots
+        .get(screen_num)
+        .cloned()
+        .ok_or_else(|| anyhow!("X screen {screen_num} missing from connection setup"))?;
+    let (screen_w, screen_h) = (
+        u32::from(screen.width_in_pixels),
+        u32::from(screen.height_in_pixels),
+    );
+    let area = invocation
+        .geometry
+        .unwrap_or_else(|| Rect::new(0, 0, screen_w, screen_h));
+    let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX))?;
+    let available_width = area.w.saturating_sub(EDGE_GAP.saturating_mul(2));
+    let gc = conn.generate_id()?;
+    conn.create_gc(gc, screen.root, &CreateGCAux::new())?;
+    let map = keymap(&conn)?;
+
+    let pending = bluetooth::Pending::default();
+    let mut scan: Option<Child> = None;
+    let mut state = bluetooth::read_state();
+    if state.as_ref().is_some_and(|s| s.powered) {
+        // Look for devices as soon as the popup opens; the scan ends by itself.
+        scan = bluetooth::start_scan().ok();
+    }
+    loop {
+        let shown_pending = bluetooth::pending_op(&pending);
+        let lines = build_bluetooth_lines(state.as_ref(), shown_pending.as_ref());
+        let m = Metrics::new(&font, &lines, available_width);
+        let (x, y) = popup_origin(
+            area,
+            invocation.bottom,
+            invocation.anchor_center,
+            &m,
+            screen_w,
+            screen_h,
+        );
+        let window = open_popup_window(&conn, &screen, x, y, m.width, m.height)?;
+        let watch = WorkspaceWatch::new(&conn, screen.root);
+        let mut panel = Panel::default();
+        let changed = || {
+            (bluetooth::read_state(), bluetooth::pending_op(&pending))
+                != (state.clone(), shown_pending.clone())
+        };
+        let action = {
+            let _session = PopupSession::acquire(
+                &conn,
+                window,
+                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON1_MOTION,
+            )?;
+            popup_loop(
+                &conn,
+                gc,
+                window,
+                &font,
+                &map,
+                &m,
+                PopupMode::Bluetooth,
+                &lines,
+                &[],
+                None,
+                &mut panel,
+                screen.root_depth,
+                watch,
+                Some(&changed),
+            )
+        };
+        let _ = conn.destroy_window(window);
+        let _ = conn.flush();
+
+        match action? {
+            None => break,
+            Some(PopupAction::BluetoothToggle(on)) => {
+                stop_scan(&mut scan);
+                match bluetooth::set_power(on) {
+                    Ok(()) if on => scan = bluetooth::start_scan().ok(),
+                    Ok(()) => {}
+                    Err(err) => report_action_error("Bluetooth", err),
+                }
+            }
+            Some(PopupAction::BluetoothScan) => {
+                stop_scan(&mut scan);
+                scan = bluetooth::start_scan().ok();
+            }
+            Some(PopupAction::BluetoothForget(addr)) => {
+                if let Err(err) = bluetooth::forget(&addr) {
+                    report_action_error("Forget device", err);
+                }
+            }
+            Some(PopupAction::BluetoothDevice(addr)) => {
+                let device = state
+                    .as_ref()
+                    .and_then(|s| s.devices.iter().find(|d| d.addr == addr))
+                    .cloned();
+                if let Some(device) = device {
+                    // Connecting while a scan runs is unreliable on many
+                    // adapters, so the scan stops first.
+                    stop_scan(&mut scan);
+                    if device.connected {
+                        bluetooth::spawn_op(
+                            &pending,
+                            addr,
+                            "Disconnecting...",
+                            "Bluetooth disconnect",
+                            bluetooth::disconnect,
+                        );
+                    } else if device.paired {
+                        bluetooth::spawn_op(
+                            &pending,
+                            addr,
+                            "Connecting...",
+                            "Bluetooth connect",
+                            bluetooth::connect,
+                        );
+                    } else {
+                        bluetooth::spawn_op(
+                            &pending,
+                            addr,
+                            "Pairing...",
+                            "Bluetooth pairing",
+                            bluetooth::pair_and_connect,
+                        );
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+        state = bluetooth::read_state();
+    }
+    stop_scan(&mut scan);
+    Ok(())
+}
+
 /// Parse `--network | --volume | --brightness | --system` followed by the
 /// usual `[--geometry x,y,w,h] [--bottom] [--anchor-center N]`. `None` means the
 /// arguments are not a status-popup invocation.
@@ -2971,6 +3342,7 @@ pub fn parse_cli(args: &[String]) -> Option<Result<(PopupMode, CalendarInvocatio
         "--volume" => PopupMode::Volume,
         "--brightness" => PopupMode::Brightness,
         "--system" => PopupMode::System,
+        "--bluetooth" => PopupMode::Bluetooth,
         _ => return None,
     };
     Some(parse_args(&args[1..]).map(|invocation| (mode, invocation)))
@@ -2978,6 +3350,9 @@ pub fn parse_cli(args: &[String]) -> Option<Result<(PopupMode, CalendarInvocatio
 
 pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     exit_when_orphaned();
+    if mode == PopupMode::Bluetooth {
+        return run_bluetooth(&invocation);
+    }
     // Query only what this popup shows, concurrently. Every process has a
     // hard timeout, so a wedged NetworkManager or audio daemon cannot make the
     // popup appear frozen before its X window is even created.
@@ -3166,6 +3541,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             &mut panel,
             screen.root_depth,
             watch,
+            None,
         )
     };
 
@@ -4357,6 +4733,13 @@ mod tests {
             status_icon_kind(c(ICON_BRIGHT)),
             Some(StatusIcon::Brightness)
         );
+        for icon in [
+            bluetooth::ICON_BT,
+            bluetooth::ICON_BT_CONNECTED,
+            bluetooth::ICON_BT_OFF,
+        ] {
+            assert_eq!(status_icon_kind(c(icon)), Some(StatusIcon::Bluetooth));
+        }
         assert_eq!(status_icon_kind(c(BATTERY_FULL)), Some(StatusIcon::Battery));
         assert_eq!(
             status_icon_kind(c(BATTERY_CHARGING[3])),
@@ -4509,5 +4892,76 @@ Sink #2
         assert!(!masked("secret", 10).contains('s'));
         // Multi-byte characters count once each.
         assert_eq!(masked("p\u{e4}ss", 10).chars().count(), 4);
+    }
+
+    #[test]
+    fn bluetooth_popup_has_switch_devices_and_scan() {
+        let dev = |addr: &str, name: &str, paired, connected| BtDevice {
+            addr: addr.into(),
+            name: name.into(),
+            paired,
+            connected,
+            icon: "audio-headset".into(),
+            battery: Some(80),
+        };
+        let state = BtState {
+            powered: true,
+            discovering: false,
+            devices: vec![
+                dev("AA:BB:CC:DD:EE:01", "Headphones", true, true),
+                dev("AA:BB:CC:DD:EE:02", "Speaker", true, false),
+                dev("AA:BB:CC:DD:EE:03", "New mouse", false, false),
+            ],
+        };
+        let lines = build_bluetooth_lines(Some(&state), None);
+        assert_eq!(lines[0].kind, Kind::BluetoothHeader);
+        assert_eq!(lines[0].detail, "On");
+        assert_eq!(lines[0].icon, bluetooth::ICON_BT_CONNECTED);
+        let connected = lines.iter().find(|l| l.text == "Headphones").unwrap();
+        assert_eq!(connected.kind, Kind::BtDeviceActive);
+        assert_eq!(connected.detail, "Disconnect \u{b7} 80%");
+        assert_eq!(connected.id, "AA:BB:CC:DD:EE:01");
+        let paired = lines.iter().find(|l| l.text == "Speaker").unwrap();
+        assert_eq!(
+            (paired.kind, paired.detail.as_str()),
+            (Kind::BtDevice, "Connect")
+        );
+        let nearby = lines.iter().find(|l| l.text == "New mouse").unwrap();
+        assert_eq!(nearby.detail, "Pair");
+        assert!(lines.iter().any(|l| l.kind == Kind::Action));
+    }
+
+    #[test]
+    fn bluetooth_popup_shows_progress_scanning_and_off_states() {
+        let state = BtState {
+            powered: true,
+            discovering: true,
+            devices: vec![BtDevice {
+                addr: "AA:BB:CC:DD:EE:03".into(),
+                name: "New mouse".into(),
+                paired: false,
+                connected: false,
+                icon: "input-mouse".into(),
+                battery: None,
+            }],
+        };
+        let op = PendingOp {
+            addr: "AA:BB:CC:DD:EE:03".into(),
+            label: "Pairing...",
+        };
+        let lines = build_bluetooth_lines(Some(&state), Some(&op));
+        let row = lines.iter().find(|l| l.text == "New mouse").unwrap();
+        assert_eq!(row.detail, "Pairing...");
+        assert!(!lines.iter().any(|l| l.kind == Kind::Action));
+
+        let off = BtState::default();
+        let lines = build_bluetooth_lines(Some(&off), None);
+        assert_eq!(lines[0].detail, "Off");
+        assert_eq!(lines[0].icon, bluetooth::ICON_BT_OFF);
+        assert_eq!(lines.len(), 2);
+
+        let none = build_bluetooth_lines(None, None);
+        assert_eq!(none.len(), 1);
+        assert_eq!(none[0].kind, Kind::Dim);
     }
 }

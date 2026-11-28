@@ -362,6 +362,7 @@ fn handle_button(
                     // Every icon of the cluster has its own popup; a click in
                     // the gap goes to the nearest icon.
                     region = match wm.status_icon_at(idx, x) {
+                        Some(StatusIcon::Bluetooth) => Click::Bluetooth,
                         Some(StatusIcon::Volume) => Click::Volume,
                         Some(StatusIcon::Brightness) => Click::Brightness,
                         Some(StatusIcon::Battery) => Click::Battery,

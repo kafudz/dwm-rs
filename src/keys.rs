@@ -116,6 +116,8 @@ pub enum Action {
     Menu(MenuMode),
     /// Open the built-in month-calendar popup.
     Calendar,
+    /// Open the Bluetooth popup (adapter switch, pairing, devices).
+    Bluetooth,
     /// Open the network popup (status, Wi-Fi, connection editor).
     Network,
     /// Open the volume slider popup.
@@ -164,6 +166,8 @@ pub enum Click {
     StatusText,
     /// The clock drawn in the centre of the bar.
     Clock,
+    /// The Bluetooth icon, left of the network icon.
+    Bluetooth,
     /// The network status icon at the right of the bar.
     Network,
     /// The volume icon in the status cluster.

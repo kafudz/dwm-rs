@@ -379,6 +379,12 @@ pub const DEFAULT_CONFIG: Config = Config {
             action: Action::Calendar,
         },
         ButtonBinding {
+            click: Click::Bluetooth,
+            mods: 0,
+            button: 1,
+            action: Action::Bluetooth,
+        },
+        ButtonBinding {
             click: Click::Network,
             mods: 0,
             button: 1,
@@ -506,6 +512,7 @@ mod tests {
     #[test]
     fn each_status_icon_opens_its_own_popup() {
         for (click, action) in [
+            (Click::Bluetooth, Action::Bluetooth),
             (Click::Volume, Action::Volume),
             (Click::Brightness, Action::Brightness),
             (Click::Battery, Action::Battery),

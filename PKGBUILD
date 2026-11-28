@@ -18,6 +18,7 @@ checkdepends=('ttf-dejavu' 'fontconfig')
 optdepends=(
   'st: default terminal bound to Mod+Return'
   'xorg-xinit: for starting the X server and WM via startx'
+  'bluez-utils: Bluetooth status icon and popup (bluetoothctl)'
 )
 provides=("$_pkgname")
 conflicts=("$_pkgname")

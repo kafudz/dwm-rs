@@ -32,7 +32,7 @@ Start your session with `startx` or via your display manager.
 * **Multi-monitor:** RandR hotplug and per-monitor tags.
 * **Systray:** Native XEmbed system tray.
 * **Menu:** Built-in application/command launcher (no `dmenu` required).
-* **Status bar:** Built-in clock, calendar and network/power popups; the root window name (`xsetroot -name`) is still drawn at the right edge.
+* **Status bar:** Built-in clock, calendar and network/volume/brightness/battery/power popups, plus a Bluetooth icon left of the network icon whose popup switches the adapter on and off, scans, pairs, connects and forgets devices (needs `bluetoothctl` from BlueZ); the root window name (`xsetroot -name`) is still drawn at the right edge.
 * **Input load control:** Interactive move/resize coalesces pointer events and caps X11 geometry updates at `Config::refresh_rate` (default 60 Hz, maximum 240 Hz).
 
 ## Default Keybindings
