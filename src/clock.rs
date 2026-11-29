@@ -5,8 +5,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ChangePropertyAux, ConnectionExt, EventMask, PropMode, Window};
+use x11rb::protocol::xproto::{ConnectionExt as ProtoConnectionExt, PropMode, Window};
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::font::dpi_scale;
 use crate::network::{output_with_timeout, status_text};
@@ -148,17 +149,13 @@ pub fn spawn_ticker(
             let Ok((conn, _)) = RustConnection::connect(None) else {
                 return;
             };
+            let mut tick_counter: u32 = 0;
             loop {
                 thread::sleep(TICK_INTERVAL);
+                tick_counter = tick_counter.wrapping_add(1);
                 let net = status_text();
-                let _ = conn.change_property32(
-                    PropMode::REPLACE,
-                    root,
-                    network_status,
-                    utf8_string,
-                    &[],
-                );
-                let _ = conn.change_property(
+                let _ = ProtoConnectionExt::change_property(
+                    &conn,
                     PropMode::REPLACE,
                     root,
                     network_status,
@@ -167,16 +164,13 @@ pub fn spawn_ticker(
                     net.len() as u32,
                     net.as_bytes(),
                 );
-                let _ = conn.send_event(
-                    false,
+                let _ = WrapperConnectionExt::change_property32(
+                    &conn,
+                    PropMode::REPLACE,
                     root,
-                    EventMask::PROPERTY_CHANGE,
-                    ChangePropertyAux {
-                        window: root,
-                        atom: clock_tick,
-                        time: 0,
-                        mode: PropMode::REPLACE,
-                    },
+                    clock_tick,
+                    utf8_string,
+                    &[tick_counter],
                 );
                 let _ = conn.flush();
             }
