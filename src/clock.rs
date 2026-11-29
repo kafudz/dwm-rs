@@ -1,10 +1,15 @@
 //! Clock formatting, status icons, background ticker, and DPI scaling helpers.
 
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{ChangePropertyAux, ConnectionExt, EventMask, PropMode, Window};
+use x11rb::rust_connection::RustConnection;
+
 use crate::font::dpi_scale;
-use crate::network::status_text;
+use crate::network::{output_with_timeout, status_text};
 
 pub const CLOCK_ICON: &str = "\u{f0150}";
 pub const CAPS_ICON: &str = "\u{f141e}";
@@ -16,6 +21,7 @@ pub const CAPS_ICON_SIZE: u32 = 14;
 pub const CAPS_ICON_GAP: u32 = 6;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
+const DATE_CMD_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// Scale a 96-DPI integer pixel measurement to `dpi`, keeping at least `1` px
 /// whenever `base > 0`.
@@ -86,9 +92,16 @@ fn format_clock_and_date() -> (String, String) {
     (time_str, date_str)
 }
 
-/// Returns `(time_part, date_part)` for bar rendering.
-pub fn clock_text_parts(_caps_lock: bool) -> (String, String) {
-    format_clock_and_date()
+/// Splits combined clock/status text into `(tail_without_caps, caps_lock_active)`.
+pub fn clock_text_parts(text: &str) -> Option<(&str, bool)> {
+    const CAPS_SUFFIX: &str = "  [CAPS]";
+    if let Some(stripped) = text.strip_suffix(CAPS_SUFFIX) {
+        Some((stripped, true))
+    } else if text.contains("  |  ") || text.contains(':') {
+        Some((text, false))
+    } else {
+        None
+    }
 }
 
 /// Returns formatted status/clock text for the bar.
@@ -103,22 +116,70 @@ pub fn clock_text(caps_lock: bool) -> String {
     }
 }
 
-/// Returns formatted current date output for calendar/status callers.
-pub fn date_output() -> String {
+/// Formats date/time using `date` if given a strftime format (e.g. `"+%Y-%m-%d"`).
+pub fn date_output(fmt: &str) -> String {
+    if !fmt.is_empty() {
+        if let Ok(out) = output_with_timeout(Command::new("date").arg(fmt), DATE_CMD_TIMEOUT) {
+            if out.status.success() {
+                if let Ok(s) = String::from_utf8(out.stdout) {
+                    let trimmed = s.trim_end_matches(&['\r', '\n'][..]).to_owned();
+                    if !trimmed.is_empty() {
+                        return trimmed;
+                    }
+                }
+            }
+        }
+    }
     let (_, date_str) = format_clock_and_date();
     date_str
 }
 
-/// Spawns a background ticker thread that periodically wakes or updates status.
-pub fn spawn_ticker<F>(mut on_tick: F) -> thread::JoinHandle<()>
-where
-    F: FnMut() + Send + 'static,
-{
+/// Spawns a background ticker thread that periodically updates root properties
+/// for clock and network status on X11.
+pub fn spawn_ticker(
+    root: Window,
+    clock_tick: u32,
+    network_status: u32,
+    utf8_string: u32,
+) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("dwm-rs-clock-ticker".into())
-        .spawn(move || loop {
-            thread::sleep(TICK_INTERVAL);
-            on_tick();
+        .spawn(move || {
+            let Ok((conn, _)) = RustConnection::connect(None) else {
+                return;
+            };
+            loop {
+                thread::sleep(TICK_INTERVAL);
+                let net = status_text();
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    root,
+                    network_status,
+                    utf8_string,
+                    &[],
+                );
+                let _ = conn.change_property(
+                    PropMode::REPLACE,
+                    root,
+                    network_status,
+                    utf8_string,
+                    8,
+                    net.len() as u32,
+                    net.as_bytes(),
+                );
+                let _ = conn.send_event(
+                    false,
+                    root,
+                    EventMask::PROPERTY_CHANGE,
+                    ChangePropertyAux {
+                        window: root,
+                        atom: clock_tick,
+                        time: 0,
+                        mode: PropMode::REPLACE,
+                    },
+                );
+                let _ = conn.flush();
+            }
         })
         .expect("failed to spawn clock ticker thread")
 }
@@ -145,9 +206,10 @@ mod tests {
 
     #[test]
     fn clock_parts_and_date_are_non_empty() {
-        let (t, d) = clock_text_parts(false);
-        assert!(!t.is_empty());
-        assert!(!d.is_empty());
-        assert_eq!(date_output(), d);
+        let sample = clock_text(true);
+        let (tail, caps) = clock_text_parts(&sample).expect("expected clock text parts");
+        assert!(caps);
+        assert!(!tail.is_empty());
+        assert!(!date_output("+%Y-%m-%d").is_empty());
     }
 }
