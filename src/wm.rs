@@ -3174,8 +3174,6 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-use rustix::event::{poll, PollFd, PollFlags, Timespec};
-
     #[test]
     fn mouse_update_rate_is_bounded_and_never_zero() {
         assert_eq!(
