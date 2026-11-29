@@ -870,7 +870,7 @@ fn run_power(action: Power) -> Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map(|_| ())
+            .map(reap_in_background)
             .map_err(|err| anyhow!("could not start i3lock: {err}"));
     }
 
@@ -959,14 +959,27 @@ fn checked_command(program: &str, args: &[&str]) -> Result<()> {
     }
 }
 
+/// Wait for a fire-and-forget child on its own thread. A `Child` that is
+/// dropped without `wait` stays a zombie until this process exits, and popups
+/// stay open for a long time.
+pub(crate) fn reap_in_background(mut child: Child) {
+    let _ = thread::Builder::new()
+        .name("dwm-rs-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
 fn start_wifi_rescan() {
-    let _ = Command::new("nmcli")
+    if let Ok(child) = Command::new("nmcli")
         .args(["device", "wifi", "rescan"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|mut child| thread::spawn(move || child.wait()));
+    {
+        reap_in_background(child);
+    }
 }
 
 fn run_wifi_toggle(enabled: bool) -> Result<()> {
@@ -1049,15 +1062,15 @@ fn connect_with_password(ssid: &str, password: &str) -> Result<()> {
 
 pub(crate) fn report_action_error(action: &str, error: anyhow::Error) {
     let message = error.to_string();
-    if Command::new("notify-send")
+    match Command::new("notify-send")
         .args(["-a", "dwm-rs", action, message.as_str()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .is_err()
     {
-        eprintln!("dwm-rs: {action}: {message}");
+        Ok(child) => reap_in_background(child),
+        Err(_) => eprintln!("dwm-rs: {action}: {message}"),
     }
 }
 

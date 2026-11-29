@@ -539,13 +539,32 @@ impl Wm {
         while self.running {
             let evt = match self.deferred_events.pop_front() {
                 Some(evt) => evt,
-                None => self.conn.wait_for_event()?,
+                None => self.next_event()?,
             };
             event::dispatch(self, evt);
             self.poll_popup_child();
             let _ = self.conn.flush();
         }
         Ok(())
+    }
+
+    /// Block for the next X event. While a popup child is running the wait is
+    /// a short poll instead, so the popup is reaped (no zombie) and its bar
+    /// overline is cleared right after it closes, not at the next stray event.
+    fn next_event(&mut self) -> Result<Event> {
+        loop {
+            if self.popup_child.is_none() {
+                return Ok(self.conn.wait_for_event()?);
+            }
+            if let Some(event) = self.conn.poll_for_event()? {
+                return Ok(event);
+            }
+            self.poll_popup_child();
+            let _ = self.conn.flush();
+            if self.popup_child.is_some() {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
     }
 
     /// The popup is short-lived, so checking it once per event is cheap and
