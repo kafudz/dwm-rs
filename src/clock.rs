@@ -105,16 +105,12 @@ pub fn clock_text_parts(text: &str) -> Option<(&str, bool)> {
     }
 }
 
-/// Returns formatted status/clock text for the bar.
+/// Returns formatted clock text for the bar without Bluetooth, network,
+/// volume, brightness, battery, or power icons.
 pub fn clock_text(caps_lock: bool) -> String {
     let (time_str, date_str) = format_clock_and_date();
-    let status = status_text();
     let caps = if caps_lock { "  [CAPS]" } else { "" };
-    if status.is_empty() {
-        format!("{date_str}  {time_str}{caps}")
-    } else {
-        format!("{status}  |  {date_str}  {time_str}{caps}")
-    }
+    format!("{date_str}  {time_str}{caps}")
 }
 
 /// Formats date/time using `date` if given a strftime format (e.g. `"+%Y-%m-%d"`).
