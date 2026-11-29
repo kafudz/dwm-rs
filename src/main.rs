@@ -3,7 +3,7 @@
 use std::env;
 
 use anyhow::Result;
-use dwm_rs::{calendar, config::DEFAULT_CONFIG, menu, network, wm::Wm};
+use dwm_rs::{calendar, children, config::DEFAULT_CONFIG, menu, network, wm::Wm};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<()> {
@@ -32,6 +32,12 @@ fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("dwm_rs=warn")),
         )
         .init();
+
+    // After an in-place restart (Alt+Shift+R) the programs launched before it
+    // are still our children, but nothing tracks them any more; reap them when
+    // they exit instead of leaving `<defunct>` zombies. Must run before this
+    // process launches anything itself.
+    children::adopt_inherited_children();
 
     let mut wm = Wm::new(&DEFAULT_CONFIG)?;
     wm.run()

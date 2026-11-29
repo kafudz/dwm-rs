@@ -15,6 +15,7 @@ pub mod atom;
 pub mod bar;
 pub mod bluetooth;
 pub mod calendar;
+pub mod children;
 pub mod client;
 pub mod clock;
 pub mod config;
