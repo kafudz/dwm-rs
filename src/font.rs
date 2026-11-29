@@ -7,7 +7,7 @@
 //! text extents, a font height, and aligned text drawing.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use anyhow::{anyhow, Result};
@@ -77,7 +77,14 @@ pub const POPUP_ICON_SIZE: u32 = 12;
 
 /// A small font set: the requested face plus fallbacks for missing glyphs.
 pub struct FontSet {
-    fonts: Vec<Font>,
+    /// The primary face, followed by fallback faces loaded on demand.
+    fonts: RefCell<Vec<Font>>,
+    /// Faces that have not been parsed yet. Fallbacks are only loaded when a
+    /// glyph is missing from every font already in memory, so popups do not
+    /// pay the (large) cost of parsing every candidate face at startup.
+    fallbacks: RefCell<VecDeque<fontdb::ID>>,
+    /// Keeps the face metadata/data alive for lazy fallback loading.
+    db: Database,
     px: f32,
     /// Equivalent of Xft's `font->height`, used for padding and bar metrics.
     pub height: u32,
@@ -89,6 +96,22 @@ pub struct FontSet {
     /// are redrawn on every bar frame, so rasterising them each time would
     /// waste CPU; this keeps the scaled versions hot.
     icon_cache: RefCell<IconCache>,
+}
+
+/// Parse one face from the font database at `px` pixels.
+fn load_face(db: &Database, id: fontdb::ID, px: f32) -> Option<Font> {
+    db.with_face_data(id, |data, index| {
+        Font::from_bytes(
+            data,
+            FontSettings {
+                collection_index: index,
+                scale: px,
+                load_substitutions: false,
+            },
+        )
+        .ok()
+    })
+    .flatten()
 }
 
 impl FontSet {
@@ -174,26 +197,21 @@ impl FontSet {
         if ids.is_empty() {
             return Err(anyhow!("no usable font found for {pattern:?}"));
         }
-        let fonts: Vec<Font> = ids
-            .into_iter()
-            .filter_map(|id| {
-                db.with_face_data(id, |data, index| {
-                    Font::from_bytes(
-                        data,
-                        FontSettings {
-                            collection_index: index,
-                            scale: px,
-                            load_substitutions: false,
-                        },
-                    )
-                    .ok()
-                })
-                .flatten()
-            })
-            .collect();
-        if fonts.is_empty() {
-            return Err(anyhow!("failed to rasterise font {pattern:?}"));
+        // Parse only the primary face now. Fallbacks are parsed on demand in
+        // `font_index_for`, which keeps popup startup fast on systems with many
+        // large Nerd Font variants installed.
+        let mut remaining = VecDeque::from(ids);
+        let mut primary = None;
+        while let Some(id) = remaining.pop_front() {
+            if let Some(font) = load_face(&db, id, px) {
+                primary = Some(font);
+                break;
+            }
         }
+        let Some(primary) = primary else {
+            return Err(anyhow!("failed to rasterise font {pattern:?}"));
+        };
+        let fonts = vec![primary];
 
         // Derive the same three numbers Xft exposes: ascent, descent and the
         // line height used by `drw->fonts->h` in upstream's bar code.
@@ -217,7 +235,9 @@ impl FontSet {
             .clamp(1, u32::MAX as i64) as u32;
         let ascent_i32 = ascent.max(1).clamp(1, i32::MAX as i64) as i32;
         Ok(Self {
-            fonts,
+            fonts: RefCell::new(fonts),
+            fallbacks: RefCell::new(remaining),
+            db,
             px,
             height: line_h,
             ascent: ascent_i32,
@@ -231,16 +251,40 @@ impl FontSet {
         self.px
     }
 
+    /// Index of the first font that has a glyph for `c`. Fallback faces are
+    /// parsed lazily, one at a time, and only when the glyph is actually used.
+    fn font_index_for(&self, c: char) -> Option<usize> {
+        {
+            let fonts = self.fonts.borrow();
+            if let Some(index) = fonts
+                .iter()
+                .position(|font| font.lookup_glyph_index(c) != 0)
+            {
+                return Some(index);
+            }
+        }
+        loop {
+            let id = self.fallbacks.borrow_mut().pop_front()?;
+            let Some(font) = load_face(&self.db, id, self.px) else {
+                continue;
+            };
+            let has_glyph = font.lookup_glyph_index(c) != 0;
+            let mut fonts = self.fonts.borrow_mut();
+            fonts.push(font);
+            if has_glyph {
+                return Some(fonts.len() - 1);
+            }
+        }
+    }
+
     fn glyph(&self, c: char) -> Option<Rc<Glyph>> {
         if let Some(g) = self.cache.borrow().get(&c) {
             return g.clone();
         }
-        let found = self.fonts.iter().find_map(|font| {
-            if font.lookup_glyph_index(c) == 0 {
-                return None;
-            }
-            let (metrics, pixels) = font.rasterize(c, self.px);
-            Some(Rc::new(Glyph { metrics, pixels }))
+        let found = self.font_index_for(c).map(|index| {
+            let fonts = self.fonts.borrow();
+            let (metrics, pixels) = fonts[index].rasterize(c, self.px);
+            Rc::new(Glyph { metrics, pixels })
         });
         let mut cache = self.cache.borrow_mut();
         if cache.len() >= MAX_CACHED_GLYPHS {
@@ -265,13 +309,9 @@ impl FontSet {
         }
 
         // Cheap path: metrics only, no bitmap allocation.
-        let width = self.fonts.iter().find_map(|font| {
-            if font.lookup_glyph_index(c) == 0 {
-                None
-            } else {
-                Some(font.metrics(c, self.px).advance_width)
-            }
-        });
+        let width = self
+            .font_index_for(c)
+            .map(|index| self.fonts.borrow()[index].metrics(c, self.px).advance_width);
 
         match width {
             Some(w) if w.is_finite() => w.round().max(0.0) as u32,
@@ -421,10 +461,9 @@ impl FontSet {
         let scaled = match cached {
             Some(glyph) => glyph,
             None => {
-                let found = self.fonts.iter().find_map(|font| {
-                    if font.lookup_glyph_index(c) == 0 {
-                        return None;
-                    }
+                let found = self.font_index_for(c).and_then(|index| {
+                    let fonts = self.fonts.borrow();
+                    let font = &fonts[index];
                     // Probe at a large size: fontdue rounds metrics to whole
                     // pixels, so measuring at the small display size makes the
                     // scale estimate coarse and the final icon a pixel or two
@@ -602,7 +641,8 @@ mod tests {
 
     #[test]
     fn dpi_load_preserves_pixel_size_at_96_dpi() {
-        if let Ok(font) = FontSet::load_with_dpi("JetBrainsMono Nerd Font:size=16", None, 96.0, false)
+        if let Ok(font) =
+            FontSet::load_with_dpi("JetBrainsMono Nerd Font:size=16", None, 96.0, false)
         {
             assert!((font.size() - 16.0).abs() < f32::EPSILON);
         }

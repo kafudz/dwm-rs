@@ -417,10 +417,9 @@ pub fn classify_line(line: &str) -> Option<PairEvent> {
         }
     } else if l.contains("Connection successful") {
         Some(PairEvent::Connected)
-    } else if let Some(pos) = l.find("Failed to connect") {
-        Some(PairEvent::ConnectFailed(failure_text(&l[pos..])))
     } else {
-        None
+        l.find("Failed to connect")
+            .map(|pos| PairEvent::ConnectFailed(failure_text(&l[pos..])))
     }
 }
 

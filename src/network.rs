@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitStatus, Output as ProcessOutput, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -100,6 +100,9 @@ const WHEEL_STEP: i32 = 5;
 /// How often the system popup re-reads sysfs so battery percentage stays live.
 const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const BATTERY_POLL_TICK: Duration = Duration::from_millis(100);
+/// Input poll interval for popups that also wait for periodic state refreshes.
+/// Shorter than the battery tick so clicks and keys stay responsive.
+const EVENT_POLL_TICK: Duration = Duration::from_millis(25);
 const EDITOR: &str = "nm-connection-editor";
 /// Hardware/service queries must not keep a just-opened popup waiting forever.
 const READ_COMMAND_TIMEOUT: Duration = Duration::from_millis(1800);
@@ -2246,11 +2249,7 @@ fn draw(
                 colors.sel_fg,
             );
         }
-        let reserved = if is_switch {
-            switch_w + detail_gap
-        } else {
-            0
-        };
+        let reserved = if is_switch { switch_w + detail_gap } else { 0 };
         let text_w = (right_edge - x - reserved as i32).max(0) as u32;
         font.draw_text_at(
             &mut pixels,
@@ -2340,7 +2339,7 @@ fn popup_loop(
                         return Ok(Some(PopupAction::Refresh));
                     }
                 }
-                thread::sleep(BATTERY_POLL_TICK);
+                thread::sleep(EVENT_POLL_TICK);
             }
         } else if mode == PopupMode::System {
             loop {
@@ -3025,6 +3024,13 @@ fn stop_scan(scan: &mut Option<Child>) {
 }
 
 fn run_bluetooth(invocation: &CalendarInvocation) -> Result<()> {
+    // `bluetoothctl` can be slow while the adapter wakes up. Query it while the
+    // X connection and font are prepared, and map a placeholder window before
+    // waiting for the answer.
+    let state_thread = thread::Builder::new()
+        .name("dwm-rs-bluetooth-state".into())
+        .spawn(bluetooth::read_state)
+        .ok();
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn
         .setup()
@@ -3046,12 +3052,57 @@ fn run_bluetooth(invocation: &CalendarInvocation) -> Result<()> {
     let map = keymap(&conn)?;
 
     let pending = bluetooth::Pending::default();
-    let mut popup: Option<(Window, PopupSession<'_>)> = None;
+    let lines = vec![line(Kind::Dim, "", "Loading...")];
+    let m = Metrics::new(&font, &lines, available_width);
+    let (x, y) = popup_origin(
+        area,
+        invocation.bottom,
+        invocation.anchor_center,
+        &m,
+        screen_w,
+        screen_h,
+    );
+    let window = open_popup_window(&conn, &screen, x, y, m.width, m.height)?;
+    conn.flush()?;
+    if state_thread
+        .as_ref()
+        .is_some_and(|handle| !handle.is_finished())
+    {
+        draw(
+            &conn,
+            gc,
+            window,
+            &font,
+            &m,
+            &lines,
+            Panel::default(),
+            None,
+            screen.root_depth,
+        )?;
+        conn.flush()?;
+    }
+
+    let mut state = match state_thread {
+        Some(handle) => handle.join().ok().flatten(),
+        None => bluetooth::read_state(),
+    };
     let mut scan: Option<Child> = None;
-    let mut state = bluetooth::read_state();
     if state.as_ref().is_some_and(|s| s.powered) {
         scan = bluetooth::start_scan().ok();
     }
+    // Input aimed at the placeholder must not hit the real rows/buttons that
+    // are about to replace it.
+    for _ in 0..64 {
+        if conn.poll_for_event()?.is_none() {
+            break;
+        }
+    }
+    let session = PopupSession::acquire(
+        &conn,
+        window,
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON1_MOTION,
+    )?;
+    let mut popup: Option<(Window, PopupSession<'_>)> = Some((window, session));
     loop {
         let shown_pending = bluetooth::pending_op(&pending);
         let lines = build_bluetooth_lines(state.as_ref(), shown_pending.as_ref());
@@ -3187,12 +3238,15 @@ pub fn parse_cli(args: &[String]) -> Option<Result<(PopupMode, CalendarInvocatio
     Some(parse_args(&args[1..]).map(|invocation| (mode, invocation)))
 }
 
+/// Everything the status popups read from the system in one pass.
+type PopupData = (Option<Vec<Device>>, Vec<AccessPoint>, Panel, Vec<Output>);
+
 pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     exit_when_orphaned();
     if mode == PopupMode::Bluetooth {
         return run_bluetooth(&invocation);
     }
-    let read_data = || {
+    let read_data: Arc<dyn Fn() -> PopupData + Send + Sync> = Arc::new(move || {
         let want_network = mode == PopupMode::Network;
         let want_volume = mode == PopupMode::Volume;
         let want_brightness = mode == PopupMode::Brightness;
@@ -3279,11 +3333,17 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             wifi_enabled,
         };
         (devices, aps, panel, outputs)
+    });
+    // Start the (sometimes slow) helper queries while the X connection and
+    // font are being prepared. The popup window is mapped before joining this
+    // thread, so a slow `nmcli`/`pactl` never hides the popup.
+    let data_thread = {
+        let read_data = Arc::clone(&read_data);
+        thread::Builder::new()
+            .name("dwm-rs-popup-data".into())
+            .spawn(move || read_data())
+            .ok()
     };
-    let (mut devices, mut aps, mut panel, mut outputs) = read_data();
-    if mode == PopupMode::Network && panel.wifi_enabled == Some(true) {
-        start_wifi_rescan();
-    }
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn
         .setup()
@@ -3300,8 +3360,10 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         .unwrap_or_else(|| Rect::new(0, 0, screen_w, screen_h));
 
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(ui_font_px(FONT_PX)))?;
-    let mut lines = build_popup(mode, devices.as_deref(), &aps, panel, &outputs);
     let available_width = area.w.saturating_sub(ui_px(EDGE_GAP).saturating_mul(2));
+    // Show a small placeholder immediately. The real content replaces it as
+    // soon as the background data read finishes.
+    let mut lines = vec![line(Kind::Dim, "", "Loading...")];
     let mut m = Metrics::new(&font, &lines, available_width);
     let (x, y) = popup_origin(
         area,
@@ -3362,6 +3424,72 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         window,
         &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
     )?;
+    conn.flush()?;
+
+    // The window is visible now. If the helper thread is still running, paint
+    // the placeholder so the user gets immediate feedback instead of a blank
+    // box while `nmcli` or `pactl` finishes.
+    if data_thread
+        .as_ref()
+        .is_some_and(|handle| !handle.is_finished())
+    {
+        let placeholder = Panel {
+            vol: None,
+            mic: None,
+            bright: None,
+            battery: None,
+            wifi_enabled: None,
+        };
+        draw(
+            &conn,
+            gc,
+            window,
+            &font,
+            &m,
+            &lines,
+            placeholder,
+            None,
+            screen.root_depth,
+        )?;
+        conn.flush()?;
+    }
+
+    let (mut devices, mut aps, mut panel, mut outputs) = match data_thread {
+        Some(handle) => handle.join().unwrap_or_else(|_| read_data()),
+        None => read_data(),
+    };
+    if mode == PopupMode::Network && panel.wifi_enabled == Some(true) {
+        start_wifi_rescan();
+    }
+    lines = build_popup(mode, devices.as_deref(), &aps, panel, &outputs);
+    m = Metrics::new(&font, &lines, available_width);
+    let (x, y) = popup_origin(
+        area,
+        invocation.bottom,
+        invocation.anchor_center,
+        &m,
+        screen_w,
+        screen_h,
+    );
+    conn.configure_window(
+        window,
+        &ConfigureWindowAux::new()
+            .x(i32::from(x))
+            .y(i32::from(y))
+            .width(m.width.min(u32::from(u16::MAX)))
+            .height(m.height.min(u32::from(u16::MAX)))
+            .stack_mode(StackMode::ABOVE),
+    )?;
+    conn.flush()?;
+
+    // Input that arrived while the placeholder was visible was aimed at a
+    // window without its real content. Drop it instead of applying it to the
+    // buttons/rows that are about to appear under the pointer.
+    for _ in 0..64 {
+        if conn.poll_for_event()?.is_none() {
+            break;
+        }
+    }
 
     let map = keymap(&conn)?;
     let session = PopupSession::acquire(

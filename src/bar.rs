@@ -44,7 +44,7 @@ pub const STATUS_GAP: u32 = 6;
 /// Side length of one compact status icon cell at 96 DPI, in pixels.
 const STATUS_ICON_BOX: u32 = 14;
 /// Spacing between adjacent status/system icon cells at 96 DPI.
-const STATUS_ICON_GAP: u32 = 25;
+const STATUS_ICON_GAP: u32 = 5;
 /// Small leading inset before the status/system icon cluster at 96 DPI.
 const STATUS_ICON_LEFT_PAD: u32 = 2;
 /// Right inset after the power button, the last icon in the cluster, at 96 DPI.
@@ -1110,7 +1110,7 @@ mod tests {
     #[test]
     fn status_icon_geometry_matches_compact_bar_spec() {
         assert_eq!(STATUS_ICON_BOX, 14);
-        assert_eq!(STATUS_ICON_GAP, 25);
+        assert_eq!(STATUS_ICON_GAP, 5);
         assert_eq!(STATUS_ICON_LEFT_PAD, 2);
         assert_eq!(STATUS_ICON_RIGHT_PAD, 10);
     }
