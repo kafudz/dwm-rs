@@ -3382,93 +3382,98 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     if mode == PopupMode::Bluetooth {
         return run_bluetooth(&invocation);
     }
-    // Query only what this popup shows, concurrently. Every process has a
-    // hard timeout, so a wedged NetworkManager or audio daemon cannot make the
-    // popup appear frozen before its X window is even created.
-    let want_network = mode == PopupMode::Network;
-    let want_volume = mode == PopupMode::Volume;
-    let want_brightness = mode == PopupMode::Brightness;
-    let want_battery = mode == PopupMode::System;
-    let (devices, wifi_enabled, mut aps, vol, mic, bright, battery, outputs) =
-        thread::scope(|scope| {
-            let devices_task = scope.spawn(move || {
-                if !want_network {
-                    return None;
-                }
-                nmcli(&[
-                    "-t",
-                    "-f",
-                    "DEVICE,TYPE,STATE,CONNECTION",
-                    "device",
-                    "status",
-                ])
-                .map(|text| parse_devices(&text))
-            });
-            let wifi_task = scope.spawn(move || {
-                if want_network {
-                    read_wifi_enabled()
-                } else {
-                    None
-                }
-            });
-            let aps_task = scope.spawn(move || {
-                if !want_network {
-                    return Vec::new();
-                }
-                nmcli(&[
-                    "-t",
-                    "-f",
-                    "IN-USE,SSID,SIGNAL,SECURITY",
-                    "device",
-                    "wifi",
-                    "list",
-                    "--rescan",
-                    "no",
-                ])
-                .map(|text| parse_access_points(&text))
-                .unwrap_or_default()
-            });
-            let volume_task = scope.spawn(move || if want_volume { read_volume() } else { None });
-            let microphone_task =
-                scope.spawn(move || if want_volume { read_microphone() } else { None });
-            let brightness_task = scope.spawn(move || {
-                if want_brightness {
-                    read_brightness()
-                } else {
-                    None
-                }
-            });
-            let battery_task =
-                scope.spawn(move || if want_battery { read_battery() } else { None });
-            let outputs_task = scope.spawn(move || {
-                if want_volume {
-                    read_outputs()
-                } else {
-                    Vec::new()
-                }
-            });
+    let read_data = || {
+        // Query only what this popup shows, concurrently. Every process has a
+        // hard timeout, so a wedged NetworkManager or audio daemon cannot make the
+        // popup appear frozen before its X window is even created.
+        let want_network = mode == PopupMode::Network;
+        let want_volume = mode == PopupMode::Volume;
+        let want_brightness = mode == PopupMode::Brightness;
+        let want_battery = mode == PopupMode::System;
+        let (devices, wifi_enabled, mut aps, vol, mic, bright, battery, outputs) =
+            thread::scope(|scope| {
+                let devices_task = scope.spawn(move || {
+                    if !want_network {
+                        return None;
+                    }
+                    nmcli(&[
+                        "-t",
+                        "-f",
+                        "DEVICE,TYPE,STATE,CONNECTION",
+                        "device",
+                        "status",
+                    ])
+                    .map(|text| parse_devices(&text))
+                });
+                let wifi_task = scope.spawn(move || {
+                    if want_network {
+                        read_wifi_enabled()
+                    } else {
+                        None
+                    }
+                });
+                let aps_task = scope.spawn(move || {
+                    if !want_network {
+                        return Vec::new();
+                    }
+                    nmcli(&[
+                        "-t",
+                        "-f",
+                        "IN-USE,SSID,SIGNAL,SECURITY",
+                        "device",
+                        "wifi",
+                        "list",
+                        "--rescan",
+                        "no",
+                    ])
+                    .map(|text| parse_access_points(&text))
+                    .unwrap_or_default()
+                });
+                let volume_task =
+                    scope.spawn(move || if want_volume { read_volume() } else { None });
+                let microphone_task =
+                    scope.spawn(move || if want_volume { read_microphone() } else { None });
+                let brightness_task = scope.spawn(move || {
+                    if want_brightness {
+                        read_brightness()
+                    } else {
+                        None
+                    }
+                });
+                let battery_task =
+                    scope.spawn(move || if want_battery { read_battery() } else { None });
+                let outputs_task = scope.spawn(move || {
+                    if want_volume {
+                        read_outputs()
+                    } else {
+                        Vec::new()
+                    }
+                });
 
-            (
-                devices_task.join().ok().flatten(),
-                wifi_task.join().ok().flatten(),
-                aps_task.join().unwrap_or_default(),
-                volume_task.join().ok().flatten(),
-                microphone_task.join().ok().flatten(),
-                brightness_task.join().ok().flatten(),
-                battery_task.join().ok().flatten(),
-                outputs_task.join().unwrap_or_default(),
-            )
-        });
-    if wifi_enabled == Some(false) {
-        aps.clear();
-    }
-    let mut panel = Panel {
-        vol,
-        mic,
-        bright,
-        battery,
-        wifi_enabled,
+                (
+                    devices_task.join().ok().flatten(),
+                    wifi_task.join().ok().flatten(),
+                    aps_task.join().unwrap_or_default(),
+                    volume_task.join().ok().flatten(),
+                    microphone_task.join().ok().flatten(),
+                    brightness_task.join().ok().flatten(),
+                    battery_task.join().ok().flatten(),
+                    outputs_task.join().unwrap_or_default(),
+                )
+            });
+        if wifi_enabled == Some(false) {
+            aps.clear();
+        }
+        let panel = Panel {
+            vol,
+            mic,
+            bright,
+            battery,
+            wifi_enabled,
+        };
+        (devices, aps, panel, outputs)
     };
+    let (mut devices, mut aps, mut panel, mut outputs) = read_data();
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn
         .setup()
@@ -3485,9 +3490,9 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         .unwrap_or_else(|| Rect::new(0, 0, screen_w, screen_h));
 
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX))?;
-    let lines = build_popup(mode, devices.as_deref(), &aps, panel, &outputs);
+    let mut lines = build_popup(mode, devices.as_deref(), &aps, panel, &outputs);
     let available_width = area.w.saturating_sub(EDGE_GAP.saturating_mul(2));
-    let m = Metrics::new(&font, &lines, available_width);
+    let mut m = Metrics::new(&font, &lines, available_width);
     let (x, y) = popup_origin(
         area,
         invocation.bottom,
@@ -3549,14 +3554,14 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     )?;
 
     let map = keymap(&conn)?;
-    let watch = WorkspaceWatch::new(&conn, screen.root);
-    let result = {
-        let _session = PopupSession::acquire(
-            &conn,
-            window,
-            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON1_MOTION,
-        )?;
-        popup_loop(
+    let session = PopupSession::acquire(
+        &conn,
+        window,
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON1_MOTION,
+    )?;
+    let result = loop {
+        let watch = WorkspaceWatch::new(&conn, screen.root);
+        let outcome = popup_loop(
             &conn,
             gc,
             window,
@@ -3571,8 +3576,42 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             screen.root_depth,
             watch,
             None,
-        )
+        );
+        // Flipping the Wi-Fi switch keeps the popup: apply it, re-read the
+        // state, then resize and redraw the same window (no close and reopen).
+        if let Ok(Some(PopupAction::ToggleWifi(enabled))) = &outcome {
+            let enabled = *enabled;
+            if let Err(err) = run_wifi_toggle(enabled) {
+                report_action_error("Wi-Fi", err);
+            }
+            if enabled {
+                thread::sleep(WIFI_TOGGLE_SETTLE);
+            }
+            (devices, aps, panel, outputs) = read_data();
+            lines = build_popup(mode, devices.as_deref(), &aps, panel, &outputs);
+            m = Metrics::new(&font, &lines, available_width);
+            let (x, y) = popup_origin(
+                area,
+                invocation.bottom,
+                invocation.anchor_center,
+                &m,
+                screen_w,
+                screen_h,
+            );
+            conn.configure_window(
+                window,
+                &ConfigureWindowAux::new()
+                    .x(i32::from(x))
+                    .y(i32::from(y))
+                    .width(m.width.min(u32::from(u16::MAX)))
+                    .height(m.height.min(u32::from(u16::MAX))),
+            )?;
+            continue;
+        }
+        break outcome;
     };
+    // Release the grabs before running the chosen action.
+    drop(session);
 
     match result? {
         Some(PopupAction::EditConnections) => {
@@ -3587,20 +3626,6 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
                     anyhow!("could not start {EDITOR}: {err}"),
                 );
             }
-        }
-        Some(PopupAction::ToggleWifi(enabled)) => {
-            if let Err(err) = run_wifi_toggle(enabled) {
-                report_action_error("Wi-Fi", err);
-            }
-            // Flipping the switch must not dismiss the popup: reopen it with
-            // the new radio state. After enabling, give NetworkManager a
-            // moment to list networks.
-            let _ = conn.destroy_window(window);
-            let _ = conn.flush();
-            if enabled {
-                thread::sleep(WIFI_TOGGLE_SETTLE);
-            }
-            return run(mode, invocation);
         }
         Some(PopupAction::ConnectWifi(ssid)) => {
             // Close the network popup first; a password prompt replaces it.
@@ -3662,7 +3687,8 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             | PopupAction::BluetoothScan
             | PopupAction::BluetoothDevice(_)
             | PopupAction::BluetoothForget(_)
-            | PopupAction::BluetoothRefresh,
+            | PopupAction::BluetoothRefresh
+            | PopupAction::ToggleWifi(_),
         )
         | None => {}
     }
