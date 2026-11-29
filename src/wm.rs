@@ -3,7 +3,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
 use anyhow::{anyhow, Result};
 use slab::Slab;
@@ -29,6 +32,13 @@ use crate::network::{status_icon_kind, StatusIcon};
 use crate::rules;
 use crate::systray::Systray;
 use crate::util::{effective_status_width, resolve_status_text, Rect, NUM_TAGS, TAGMASK};
+
+/// Maximum idle time between child-state checks while a popup is alive.
+/// The X11 socket is polled by the kernel, so this timeout does not spin a CPU.
+const CHILD_CLEANUP_INTERVAL: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 250_000_000,
+};
 
 /// X11 borders on 32-bit ARGB clients use the high byte as alpha. Configured
 /// colours are plain RGB with alpha 0, which makes Chromium's border invisible
@@ -548,27 +558,40 @@ impl Wm {
         Ok(())
     }
 
-    /// Block for the next X event. While a popup child is running the wait is
-    /// a short poll instead, so the popup is reaped (no zombie) and its bar
-    /// overline is cleared right after it closes, not at the next stray event.
+    /// Wait for an X event while still checking the popup's lifecycle during
+    /// idle periods. `poll(2)` sleeps in the kernel until X11 is readable or
+    /// the 250 ms cleanup deadline expires; there is no userspace busy loop.
     fn next_event(&mut self) -> Result<Event> {
         loop {
-            if self.popup_child.is_none() {
-                return Ok(self.conn.wait_for_event()?);
-            }
+            // Drain x11rb's userspace queue before sleeping. In particular,
+            // synchronous X11 replies can have buffered events even when the
+            // underlying socket is no longer readable.
             if let Some(event) = self.conn.poll_for_event()? {
                 return Ok(event);
             }
+
+            if self.popup_child.is_none() {
+                return Ok(self.conn.wait_for_event()?);
+            }
+
+            let mut fds = [PollFd::new(self.conn.stream(), PollFlags::IN)];
+            loop {
+                match poll(&mut fds, Some(&CHILD_CLEANUP_INTERVAL)) {
+                    Ok(_) => break,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+
+            // A timeout is a normal wake-up: try_wait() performs waitpid(WNOHANG)
+            // and reaps an exited child without blocking the X11 event loop.
             self.poll_popup_child();
             let _ = self.conn.flush();
-            if self.popup_child.is_some() {
-                std::thread::sleep(Duration::from_millis(40));
-            }
         }
     }
 
-    /// The popup is short-lived, so checking it once per event is cheap and
-    /// lets the bar overline disappear as soon as the popup closes.
+    /// Check the popup at each event-loop wake-up. During idle periods the
+    /// timed X11 descriptor poll bounds detection latency to 250 ms.
     fn poll_popup_child(&mut self) {
         let Some((_, child)) = self.popup_child.as_mut() else {
             return;
@@ -599,15 +622,26 @@ impl Wm {
     /// a finished command) a zombie until the next X event arrived. A thread
     /// parked in `waitpid` reaps each child the moment it exits and costs
     /// nothing while it runs.
-    fn track_child(mut child: Child) {
+    fn track_child(child: Child) {
         let pid = child.id();
+        // Keep ownership recoverable if the OS refuses to create the reaper
+        // thread. Dropping Child alone does not reap it.
+        let shared_child = Arc::new(Mutex::new(child));
+        let worker_child = Arc::clone(&shared_child);
         if let Err(error) = std::thread::Builder::new()
             .name("dwm-rs-reaper".into())
             .spawn(move || {
+                let mut child = worker_child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let _ = child.wait();
             })
         {
-            tracing::warn!("could not start a reaper for child {pid}: {error}");
+            tracing::warn!("could not start a reaper for child {pid}: {error}; waiting here");
+            let mut child = shared_child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = child.wait();
         }
     }
 
@@ -3139,6 +3173,8 @@ mod tests {
     use crate::util::Rect;
     use std::path::PathBuf;
     use std::time::Duration;
+
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
     #[test]
     fn mouse_update_rate_is_bounded_and_never_zero() {
