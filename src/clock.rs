@@ -17,9 +17,9 @@ pub const CAPS_ICON: &str = "\u{f141e}";
 pub const CAPS_UNLOCK_ICON: &str = "\u{f09c}";
 
 pub const CLOCK_ICON_SIZE: u32 = 14;
-pub const CLOCK_ICON_GAP: u32 = 6;
+pub const CLOCK_ICON_GAP: u32 = 10;
 pub const CAPS_ICON_SIZE: u32 = 14;
-pub const CAPS_ICON_GAP: u32 = 6;
+pub const CAPS_ICON_GAP: u32 = 10;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 const DATE_CMD_TIMEOUT: Duration = Duration::from_millis(1000);
