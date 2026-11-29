@@ -622,7 +622,7 @@ impl Wm {
     /// desktop session. The shared worker owns all launched children, waits
     /// while there are none, and checks active children at a low frequency so
     /// they are reaped without tying up the X11 event loop.
-    fn track_child(child: Child) {
+    fn track_child(mut child: Child) {
         static CHILD_REAPER: OnceLock<Option<mpsc::Sender<Child>>> = OnceLock::new();
 
         let sender = CHILD_REAPER.get_or_init(|| {
