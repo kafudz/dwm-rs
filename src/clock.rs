@@ -1,8 +1,9 @@
 //! Clock formatting, status icons, background ticker, and DPI scaling helpers.
 
 use std::process::Command;
+use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt as ProtoConnectionExt, PropMode, Window};
@@ -21,10 +22,10 @@ pub const CLOCK_ICON_GAP: u32 = 10;
 pub const CAPS_ICON_SIZE: u32 = 14;
 pub const CAPS_ICON_GAP: u32 = 10;
 
-/// Application launcher button (nf-md-apps), just right of the clock.
+/// Application launcher button (nf-md-apps), just left of the clock.
 pub const LAUNCHER_ICON: &str = "\u{f003b}";
-pub const LAUNCHER_ICON_SIZE: u32 = 16;
-/// Space between the clock and the launcher button.
+pub const LAUNCHER_ICON_SIZE: u32 = 14;
+/// Space between the launcher button and the clock.
 pub const LAUNCHER_GAP: u32 = 10;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
@@ -74,10 +75,70 @@ fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32, u32) {
     (year, m as u32, d as u32, weekday)
 }
 
+/// Parse the output of `date +%z` (`+0700`, `-0530`, `+07:00`, `+07`) into
+/// seconds east of UTC.
+pub fn parse_utc_offset(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let sign = match text.chars().next()? {
+        '+' => 1,
+        '-' => -1,
+        _ => return None,
+    };
+    let digits: String = text[1..].chars().filter(|&c| c != ':').collect();
+    if !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (hours, minutes): (i64, i64) = match digits.len() {
+        2 => (digits.parse().ok()?, 0),
+        4 => (digits[..2].parse().ok()?, digits[2..].parse().ok()?),
+        _ => return None,
+    };
+    if hours > 14 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3_600 + minutes * 60))
+}
+
+/// How long a looked-up UTC offset is trusted. Daylight-saving changes and
+/// `timedatectl set-timezone` are picked up within this time.
+const OFFSET_REFRESH: Duration = Duration::from_secs(300);
+
+/// The last offset `date` reported and when.
+static OFFSET_CACHE: Mutex<Option<(Instant, i64)>> = Mutex::new(None);
+
+fn read_utc_offset() -> Option<i64> {
+    let out = output_with_timeout(Command::new("date").arg("+%z"), DATE_CMD_TIMEOUT).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_utc_offset(&String::from_utf8(out.stdout).ok()?)
+}
+
+/// Seconds the local time zone is ahead of UTC. `date(1)` knows the system
+/// time zone (`TZ`, `/etc/localtime`), so no time-zone database is needed here.
+/// The answer is cached; when `date` is unavailable the last known offset is
+/// kept, and UTC is used only if there never was one.
+fn local_offset_secs() -> i64 {
+    let cached = *OFFSET_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, offset)) = cached {
+        if at.elapsed() < OFFSET_REFRESH {
+            return offset;
+        }
+    }
+    let offset = read_utc_offset().or(cached.map(|(_, offset)| offset)).unwrap_or(0);
+    *OFFSET_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), offset));
+    offset
+}
+
 fn format_clock_and_date() -> (String, String) {
-    let secs = unix_seconds();
-    let days = (secs / 86_400) as i64;
-    let tod = secs % 86_400;
+    format_local(unix_seconds() as i64 + local_offset_secs())
+}
+
+/// Format a time given as seconds since the epoch *already shifted to local
+/// time*, as `("HH:MM", "Wed, Nov 25, 2026")`.
+fn format_local(local_secs: i64) -> (String, String) {
+    let days = local_secs.div_euclid(86_400);
+    let tod = local_secs.rem_euclid(86_400);
     let hour = (tod / 3_600) % 24;
     let minute = (tod % 3_600) / 60;
     let (year, month, day, weekday) = civil_from_days(days);
@@ -197,6 +258,39 @@ mod tests {
         assert_eq!(scale_font_px(13.0, 96.0), 13.0);
         assert_eq!(scale_font_px(13.0, 192.0), 26.0);
         assert_eq!(scale_font_px(f32::NAN, 96.0), 12.0);
+    }
+
+    #[test]
+    fn parses_utc_offsets_from_date() {
+        assert_eq!(parse_utc_offset("+0700\n"), Some(7 * 3_600));
+        assert_eq!(parse_utc_offset("-0530"), Some(-(5 * 3_600 + 30 * 60)));
+        assert_eq!(parse_utc_offset("+05:45"), Some(5 * 3_600 + 45 * 60));
+        assert_eq!(parse_utc_offset("+00"), Some(0));
+        assert_eq!(parse_utc_offset("+1400"), Some(14 * 3_600));
+        assert_eq!(parse_utc_offset("+1500"), None);
+        assert_eq!(parse_utc_offset("+0775"), None);
+        assert_eq!(parse_utc_offset("0700"), None);
+        assert_eq!(parse_utc_offset("Wed"), None);
+        assert_eq!(parse_utc_offset(""), None);
+    }
+
+    #[test]
+    fn local_time_shifts_the_clock_and_can_change_the_date() {
+        // 2026-11-25 23:30 UTC.
+        let utc: i64 = 1_795_649_400;
+        let (time, date) = format_local(utc);
+        assert_eq!(time, "23:30");
+        assert_eq!(date, "Wed, Nov 25, 2026");
+        // UTC+7 is already past midnight, on the next day.
+        let (time, date) = format_local(utc + 7 * 3_600);
+        assert_eq!(time, "06:30");
+        assert_eq!(date, "Thu, Nov 26, 2026");
+        // UTC-8 is still earlier the same day.
+        let (time, date) = format_local(utc - 8 * 3_600);
+        assert_eq!(time, "15:30");
+        assert_eq!(date, "Wed, Nov 25, 2026");
+        // Before the epoch (negative local seconds) does not panic.
+        assert_eq!(format_local(-60).0, "23:59");
     }
 
     #[test]

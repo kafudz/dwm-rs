@@ -402,7 +402,7 @@ fn handle_button(
                         .bar
                         .launcher_span(wm.monitors[idx].bar_width, &wm.clock_text)
                     {
-                        // The launcher button right of the clock, under the
+                        // The launcher button left of the clock, under the
                         // same free-space rule as the drawing code.
                         if fits(lx, lw) && x >= lx && x < lx + lw as i32 {
                             region = Click::Launcher;

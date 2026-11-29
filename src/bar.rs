@@ -172,11 +172,14 @@ fn icon_index_at(
         .map(|(i, _)| i)
 }
 
-/// Box `(x, width)` of the launcher button: `gap` pixels right of the clock's
-/// box `clock`, `cell` pixels wide.
+/// Box `(x, width)` of the launcher button: `cell` pixels wide, ending `gap`
+/// pixels left of the clock's box `clock`.
 fn launcher_span_for(clock: (i32, u32), gap: u32, cell: u32) -> (i32, u32) {
-    let end = clock.0.saturating_add(clock.1.min(i32::MAX as u32) as i32);
-    (end.saturating_add(gap.min(i32::MAX as u32) as i32), cell)
+    let x = clock
+        .0
+        .saturating_sub(gap.min(i32::MAX as u32) as i32)
+        .saturating_sub(cell.min(i32::MAX as u32) as i32);
+    (x, cell)
 }
 
 /// Width of the Caps Lock cell at the left of the bar: the icon plus the same
@@ -381,7 +384,7 @@ impl Bar {
         self.scaled_px(LAUNCHER_ICON_SIZE).min(self.height.max(1))
     }
 
-    /// Box `(x, width)` of the launcher button, right of the clock. `None`
+    /// Box `(x, width)` of the launcher button, left of the clock. `None`
     /// when there is no clock to sit beside. The drawing code and the click
     /// hit-test in `event.rs` both use this.
     pub fn launcher_span(&self, full_width: u32, text: &str) -> Option<(i32, u32)> {
@@ -890,7 +893,7 @@ impl Bar {
             }
         }
 
-        // Launcher button, just right of the clock. It follows the clock's
+        // Launcher button, just left of the clock. It follows the clock's
         // free-space rule so it never overlaps the tray or the status icons.
         if let Some((lx, lw)) = self.launcher_span(full_width, clock_text) {
             let fits = lx >= x
@@ -1121,15 +1124,18 @@ mod tests {
     }
 
     #[test]
-    fn launcher_sits_a_fixed_gap_right_of_the_clock() {
-        // Clock occupies 900..1020; 10 px gap; a 32 px cell.
-        assert_eq!(launcher_span_for((900, 120), 10, 32), (1030, 32));
-        assert_eq!(launcher_span_for((0, 0), 10, 32), (10, 32));
+    fn launcher_sits_a_fixed_gap_left_of_the_clock() {
+        // Clock starts at 900; 10 px gap; a 30 px cell: 860..890.
+        assert_eq!(launcher_span_for((900, 120), 10, 30), (860, 30));
+        // The cell ends exactly `gap` before the clock.
+        let (x, w) = launcher_span_for((900, 120), 10, 30);
+        assert_eq!(x + w as i32 + 10, 900);
         assert_eq!(LAUNCHER_ICON.chars().count(), 1);
         assert_eq!(LAUNCHER_GAP, 10);
+        assert_eq!(LAUNCHER_ICON_SIZE, 14);
         // Never overflows.
-        let far = launcher_span_for((i32::MAX, u32::MAX), u32::MAX, 32);
-        assert_eq!(far.0, i32::MAX);
+        let far = launcher_span_for((i32::MIN, 0), u32::MAX, 32);
+        assert_eq!(far.0, i32::MIN);
     }
 
     #[test]
