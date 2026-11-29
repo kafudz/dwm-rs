@@ -172,14 +172,20 @@ fn icon_index_at(
         .map(|(i, _)| i)
 }
 
-/// Box `(x, width)` of the launcher button: `cell` pixels wide, ending `gap`
-/// pixels left of the clock's box `clock`.
-fn launcher_span_for(clock: (i32, u32), gap: u32, cell: u32) -> (i32, u32) {
+/// Box `(x, width)` of the launcher button, placed so the *visible* space
+/// between the launcher icon and the clock icon is exactly `gap` pixels.
+///
+/// Both boxes carry `lrpad / 2` of padding on each side of their content (the
+/// icon is drawn `lrpad / 2` into its box), so that padding is not added to
+/// the gap: the launcher icon ends `gap` pixels before the clock's content
+/// starts, and the box is `icon + lrpad` wide like every other bar label.
+fn launcher_span_for(clock: (i32, u32), gap: u32, icon: u32, lrpad: u32) -> (i32, u32) {
+    let clamp = |v: u32| v.min(i32::MAX as u32) as i32;
     let x = clock
         .0
-        .saturating_sub(gap.min(i32::MAX as u32) as i32)
-        .saturating_sub(cell.min(i32::MAX as u32) as i32);
-    (x, cell)
+        .saturating_sub(clamp(gap))
+        .saturating_sub(clamp(icon));
+    (x, icon.saturating_add(lrpad))
 }
 
 /// Width of the Caps Lock cell at the left of the bar: the icon plus the same
@@ -394,10 +400,12 @@ impl Bar {
     /// hit-test in `event.rs` both use this.
     pub fn launcher_span(&self, full_width: u32, text: &str) -> Option<(i32, u32)> {
         let clock = self.clock_span(full_width, text)?;
-        let cell = self
-            .launcher_icon_size()
-            .saturating_add(self.workspace_lrpad());
-        Some(launcher_span_for(clock, self.scaled_px(LAUNCHER_GAP), cell))
+        Some(launcher_span_for(
+            clock,
+            self.scaled_px(LAUNCHER_GAP),
+            self.launcher_icon_size(),
+            self.workspace_lrpad(),
+        ))
     }
 
     fn caps_icon_size(&self) -> u32 {
@@ -1126,16 +1134,24 @@ mod tests {
 
     #[test]
     fn launcher_sits_a_fixed_gap_left_of_the_clock() {
-        // Clock starts at 900; 10 px gap; a 30 px cell: 860..890.
-        assert_eq!(launcher_span_for((900, 120), 10, 30), (860, 30));
-        // The cell ends exactly `gap` before the clock.
-        let (x, w) = launcher_span_for((900, 120), 10, 30);
-        assert_eq!(x + w as i32 + 10, 900);
+        // Clock box starts at 900, 14 px icon, 16 px label padding, 10 px gap.
+        let (x, w) = launcher_span_for((900, 120), 10, 14, 16);
+        assert_eq!((x, w), (876, 30));
+        // The icon is drawn half the padding into its box; the clock's icon
+        // is drawn half the padding into the clock box. The space between
+        // the two icons is exactly the gap, whatever the padding is.
+        for pad in [0u32, 8, 16, 24, 31] {
+            let (x, _) = launcher_span_for((900, 120), 10, 14, pad);
+            let launcher_icon_right = x + (pad / 2) as i32 + 14;
+            let clock_icon_left = 900 + (pad / 2) as i32;
+            assert_eq!(clock_icon_left - launcher_icon_right, 10, "pad {pad}");
+        }
         assert_eq!(LAUNCHER_ICON.chars().count(), 1);
+        assert_eq!(LAUNCHER_ICON, "\u{f0349}");
         assert_eq!(LAUNCHER_GAP, 10);
         assert_eq!(LAUNCHER_ICON_SIZE, 14);
         // Never overflows.
-        let far = launcher_span_for((i32::MIN, 0), u32::MAX, 32);
+        let far = launcher_span_for((i32::MIN, 0), u32::MAX, u32::MAX, u32::MAX);
         assert_eq!(far.0, i32::MIN);
     }
 

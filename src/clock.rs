@@ -22,10 +22,11 @@ pub const CLOCK_ICON_GAP: u32 = 10;
 pub const CAPS_ICON_SIZE: u32 = 14;
 pub const CAPS_ICON_GAP: u32 = 10;
 
-/// Application launcher button (nf-md-apps), just left of the clock.
-pub const LAUNCHER_ICON: &str = "\u{f003b}";
+/// Application launcher button (nf-md-magnify, a search icon), just left of
+/// the clock.
+pub const LAUNCHER_ICON: &str = "\u{f0349}";
 pub const LAUNCHER_ICON_SIZE: u32 = 14;
-/// Space between the launcher button and the clock.
+/// Visible space between the launcher icon and the clock icon.
 pub const LAUNCHER_GAP: u32 = 10;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
