@@ -1621,18 +1621,6 @@ fn build_popup(
     lines
 }
 
-#[cfg(test)]
-fn build_lines(devices: Option<&[Device]>, aps: &[AccessPoint], panel: Panel) -> Vec<Line> {
-    let mut lines = Vec::new();
-    push_volume(&mut lines, panel);
-    push_microphone(&mut lines, panel);
-    push_brightness(&mut lines, panel);
-    push_battery(&mut lines, panel);
-    push_network(&mut lines, devices, aps, panel);
-    push_power(&mut lines);
-    lines
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusIcon {
     Bluetooth,
