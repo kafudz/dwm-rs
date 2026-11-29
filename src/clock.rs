@@ -1,7 +1,7 @@
 //! Clock formatting, status icons, background ticker, and DPI scaling helpers.
 
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,9 @@ pub const LAUNCHER_ICON_SIZE: u32 = 14;
 pub const LAUNCHER_GAP: u32 = 10;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
+/// Network, audio, Bluetooth and battery icons do not need process-spawning
+/// service queries every second. Keep those queries off the clock heartbeat.
+const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const DATE_CMD_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// Scale a 96-DPI integer pixel measurement to `dpi`, keeping at least `1` px
@@ -205,28 +208,63 @@ pub fn spawn_ticker(
     clock_tick: u32,
     network_status: u32,
     utf8_string: u32,
-) -> thread::JoinHandle<()> {
+) -> std::io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("dwm-rs-clock-ticker".into())
         .spawn(move || {
             let Ok((conn, _)) = RustConnection::connect(None) else {
                 return;
             };
+
+            // Keep potentially slow nmcli/bluetoothctl/pactl calls off this
+            // thread. Otherwise one slow service delays the 1 Hz clock
+            // heartbeat and therefore makes the bar clock visibly stutter.
+            let (status_tx, status_rx) = mpsc::channel();
+            let _status_worker = match thread::Builder::new()
+                .name("dwm-rs-status-poller".into())
+                .spawn(move || loop {
+                    if status_tx.send(status_text()).is_err() {
+                        break;
+                    }
+                    thread::sleep(STATUS_REFRESH_INTERVAL);
+                })
+            {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    tracing::warn!("could not start status poller: {error}");
+                    None
+                }
+            };
+
             let mut tick_counter: u32 = 0;
+            let mut last_network_text: Option<String> = None;
             loop {
                 thread::sleep(TICK_INTERVAL);
                 tick_counter = tick_counter.wrapping_add(1);
-                let net = status_text();
-                let _ = ProtoConnectionExt::change_property(
-                    &conn,
-                    PropMode::REPLACE,
-                    root,
-                    network_status,
-                    utf8_string,
-                    8,
-                    net.len() as u32,
-                    net.as_bytes(),
-                );
+
+                // Drain the channel and retain only the newest completed
+                // snapshot. Publish only when its value changes; this avoids
+                // needless X property notifications and bar redraws.
+                let mut latest_network_text = None;
+                while let Ok(text) = status_rx.try_recv() {
+                    latest_network_text = Some(text);
+                }
+                if let Some(net) = latest_network_text {
+                    if last_network_text.as_ref() != Some(&net) {
+                        let _ = ProtoConnectionExt::change_property(
+                            &conn,
+                            PropMode::REPLACE,
+                            root,
+                            network_status,
+                            utf8_string,
+                            8,
+                            net.len() as u32,
+                            net.as_bytes(),
+                        );
+                        last_network_text = Some(net);
+                    }
+                }
+
                 let _ = WrapperConnectionExt::change_property32(
                     &conn,
                     PropMode::REPLACE,
@@ -235,10 +273,11 @@ pub fn spawn_ticker(
                     utf8_string,
                     &[tick_counter],
                 );
-                let _ = conn.flush();
+                if conn.flush().is_err() {
+                    break;
+                }
             }
         })
-        .expect("failed to spawn clock ticker thread")
 }
 
 #[cfg(test)]

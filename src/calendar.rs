@@ -12,8 +12,9 @@
 //! returns to today.
 
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,6 +35,7 @@ use crate::config::DEFAULT_CONFIG;
 use crate::font::{FontSet, POPUP_ICON_SIZE};
 use crate::keys::KeyMap;
 use crate::menu::{exit_when_orphaned, keymap, mix, parse_rect, PopupSession, WorkspaceWatch};
+use crate::network::output_with_timeout;
 use crate::util::Rect;
 
 const CAL_WM_CLASS: &[u8] = b"dwm-rs-calendar\0dwm-rs-calendar\0";
@@ -70,6 +72,8 @@ const WEATHER_URL: &str = "https://wttr.in/?format=%C%7C%t%7C%l";
 const WEATHER_TTL: Duration = Duration::from_secs(15 * 60);
 /// Network timeout for the weather request, in seconds.
 const WEATHER_TIMEOUT: &str = "3";
+/// wttr.in returns one short line; reject unexpectedly large responses/cache files.
+const MAX_WEATHER_BYTES: usize = 4 * 1024;
 
 const MONTHS: [&str; 12] = [
     "January",
@@ -194,28 +198,46 @@ fn weather_cache_path() -> Option<PathBuf> {
     Some(base.join("dwm-rs").join("weather"))
 }
 
+fn read_weather_cache(path: &std::path::Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take((MAX_WEATHER_BYTES + 1) as u64)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() <= MAX_WEATHER_BYTES).then_some(text)
+}
+
 fn fresh_cached_weather() -> Option<Weather> {
     let path = weather_cache_path()?;
     let age = fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok()?;
     if age > WEATHER_TTL {
         return None;
     }
-    parse_weather(&fs::read_to_string(path).ok()?)
+    parse_weather(&read_weather_cache(&path)?)
 }
 
 fn stale_cached_weather() -> Option<Weather> {
     let path = weather_cache_path()?;
-    parse_weather(&fs::read_to_string(path).ok()?)
+    parse_weather(&read_weather_cache(&path)?)
 }
 
 fn fetch_weather() -> Option<String> {
-    let out = Command::new("curl")
-        .args(["-fsS", "--max-time", WEATHER_TIMEOUT, WEATHER_URL])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    // The shared process helper enforces a wall-clock timeout and a finite
+    // stdout ceiling. `--max-filesize` additionally asks curl to reject large
+    // responses before downloading them when the server provides a size.
+    let out = output_with_timeout(
+        Command::new("curl").args([
+            "-fsS",
+            "--max-time",
+            WEATHER_TIMEOUT,
+            "--max-filesize",
+            "4096",
+            WEATHER_URL,
+        ]),
+        Duration::from_secs(4),
+    )
+    .ok()?;
+    if !out.status.success() || out.stdout.len() > MAX_WEATHER_BYTES {
         return None;
     }
     let text = String::from_utf8(out.stdout).ok()?;

@@ -3,7 +3,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
@@ -356,12 +357,12 @@ impl Wm {
             clock_text: crate::clock::clock_text(caps_lock),
             network_text: initial_network_text,
         };
-        crate::clock::spawn_ticker(
+        let _clock_ticker = crate::clock::spawn_ticker(
             root,
             wm.atoms.clock_tick,
             wm.atoms.network_status,
             wm.atoms.utf8_string,
-        );
+        )?;
 
         wm.create_bar_windows()?;
         wm.grab_keys()?;
@@ -615,32 +616,82 @@ impl Wm {
         }
     }
 
-    /// Hand a launched program to a thread that waits for it.
+    /// Hand a launched program to one shared child-reaper worker.
     ///
-    /// The event loop blocks in `wait_for_event` while nothing happens, so
-    /// reaping children from it left every exited program (a closed terminal,
-    /// a finished command) a zombie until the next X event arrived. A thread
-    /// parked in `waitpid` reaps each child the moment it exits and costs
-    /// nothing while it runs.
+    /// Creating one blocked thread per application scales poorly during a long
+    /// desktop session. The shared worker owns all launched children, waits
+    /// while there are none, and checks active children at a low frequency so
+    /// they are reaped without tying up the X11 event loop.
     fn track_child(child: Child) {
-        let pid = child.id();
-        // Keep ownership recoverable if the OS refuses to create the reaper
-        // thread. Dropping Child alone does not reap it.
-        let shared_child = Arc::new(Mutex::new(child));
-        let worker_child = Arc::clone(&shared_child);
-        if let Err(error) = std::thread::Builder::new()
-            .name("dwm-rs-reaper".into())
-            .spawn(move || {
-                let mut child = worker_child
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+        static CHILD_REAPER: OnceLock<Option<mpsc::Sender<Child>>> = OnceLock::new();
+
+        let sender = CHILD_REAPER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Child>();
+            let worker = std::thread::Builder::new()
+                .name("dwm-rs-child-reaper".into())
+                .spawn(move || {
+                    let mut children = Vec::<Child>::new();
+                    loop {
+                        if children.is_empty() {
+                            match rx.recv() {
+                                Ok(child) => children.push(child),
+                                Err(_) => return,
+                            }
+                        }
+
+                        // Drain queued launches before checking the active
+                        // children, so bursts do not leave a long queue behind.
+                        while let Ok(child) = rx.try_recv() {
+                            children.push(child);
+                        }
+
+                        children.retain_mut(|child| match child.try_wait() {
+                            Ok(Some(_)) => false,
+                            Ok(None) => true,
+                            Err(error) => {
+                                let pid = child.id();
+                                tracing::warn!(
+                                    "could not inspect child {pid}: {error}; terminating it"
+                                );
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                false
+                            }
+                        });
+
+                        match rx.recv_timeout(Duration::from_millis(250)) {
+                            Ok(child) => children.push(child),
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => {
+                                for child in &mut children {
+                                    let _ = child.wait();
+                                }
+                                return;
+                            }
+                        }
+                    }
+                });
+
+            match worker {
+                Ok(_worker) => Some(tx),
+                Err(error) => {
+                    tracing::error!("could not start child reaper: {error}");
+                    None
+                }
+            }
+        });
+
+        if let Some(sender) = sender {
+            if let Err(mpsc::SendError(mut child)) = sender.send(child) {
+                let pid = child.id();
+                tracing::warn!(
+                    "child reaper stopped before child {pid} was queued; waiting here"
+                );
                 let _ = child.wait();
-            })
-        {
-            tracing::warn!("could not start a reaper for child {pid}: {error}; waiting here");
-            let mut child = shared_child
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        } else {
+            let pid = child.id();
+            tracing::warn!("child reaper unavailable for child {pid}; waiting here");
             let _ = child.wait();
         }
     }

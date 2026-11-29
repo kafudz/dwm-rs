@@ -9,6 +9,7 @@
 //! keyboards and mice use. A device that insists on a passkey is reported as a
 //! failed pairing instead of being confirmed blindly.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -37,6 +38,9 @@ const AGENT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Devices past this count are ignored: a crowded room must not make the
 /// popup taller than the screen or slow its refresh.
 const MAX_DEVICES: usize = 24;
+/// Limit concurrent D-Bus device lookups so a busy Bluetooth cache cannot
+/// create dozens of helper processes and threads at once.
+const MAX_CONCURRENT_DEVICE_QUERIES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BtDevice {
@@ -216,22 +220,55 @@ pub fn read_state() -> Option<BtState> {
         return Some(state);
     }
     let list = parse_device_list(&bluetoothctl(&["devices"]).unwrap_or_default());
-    let infos: Vec<(String, String, DeviceInfo)> = thread::scope(|scope| {
-        let tasks: Vec<_> = list
-            .into_iter()
-            .take(MAX_DEVICES.saturating_mul(2))
-            .map(|(addr, name)| {
-                scope.spawn(move || {
+    let tasks: VecDeque<_> = list
+        .into_iter()
+        .take(MAX_DEVICES)
+        .enumerate()
+        .map(|(index, (addr, name))| (index, addr, name))
+        .collect();
+    let worker_count = tasks.len().min(MAX_CONCURRENT_DEVICE_QUERIES);
+    let mut infos: Vec<(usize, String, String, DeviceInfo)> = thread::scope(|scope| {
+        let tasks = Arc::new(Mutex::new(tasks));
+        let (tx, rx) = mpsc::channel();
+        let mut workers = Vec::with_capacity(worker_count);
+        for worker_index in 0..worker_count {
+            let tasks = Arc::clone(&tasks);
+            let tx = tx.clone();
+            let worker = thread::Builder::new()
+                .name(format!("dwm-rs-bt-info-{worker_index}"))
+                .spawn_scoped(scope, move || loop {
+                    let task = tasks
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .pop_front();
+                    let Some((index, addr, name)) = task else {
+                        break;
+                    };
                     let info = bluetoothctl(&["info", &addr])
                         .map(|text| parse_info(&text))
                         .unwrap_or_default();
-                    (addr, name, info)
-                })
-            })
-            .collect();
-        tasks.into_iter().filter_map(|t| t.join().ok()).collect()
+                    if tx.send((index, addr, name, info)).is_err() {
+                        break;
+                    }
+                });
+            match worker {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    tracing::warn!("could not start Bluetooth info worker: {error}");
+                }
+            }
+        }
+        drop(tx);
+        let infos = rx.into_iter().collect();
+        for worker in workers {
+            let _ = worker.join();
+        }
+        infos
     });
-    for (addr, list_name, info) in infos {
+    // Worker completion order varies with D-Bus response time. Restore the
+    // original discovery order before the stable user-facing sort below.
+    infos.sort_unstable_by_key(|(index, _, _, _)| *index);
+    for (_, addr, list_name, info) in infos {
         let name = if info.name.is_empty() {
             list_name
         } else {

@@ -13,9 +13,12 @@ use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitStatus, Output as ProcessOutput, Stdio};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
 use anyhow::{anyhow, Result};
 use x11rb::connection::Connection;
@@ -112,6 +115,12 @@ const MAX_COMMAND_OUTPUT_BYTES: usize = 256 * 1024;
 /// Do not wait indefinitely for stdout EOF if a child leaves a pipe inherited
 /// by a helper process after the command itself has exited.
 const COMMAND_OUTPUT_CLOSE_GRACE: Duration = Duration::from_millis(250);
+/// Poll child stdout frequently enough to keep command timeouts responsive,
+/// without a worker thread blocked in `read`.
+const COMMAND_POLL_INTERVAL: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 10_000_000,
+};
 /// Explicit user-requested changes get a little longer, but still must finish.
 pub(crate) const ACTION_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -147,81 +156,105 @@ pub(crate) fn output_with_timeout(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = command.spawn()?;
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = stop_child(&mut child);
         return Err(io::Error::other("command stdout pipe was not created"));
     };
-    let (output_tx, output_rx) = mpsc::sync_channel(1);
-    let reader = match thread::Builder::new()
-        .name("dwm-rs-command-stdout".into())
-        .spawn(move || {
-            let mut bytes = Vec::with_capacity(4096);
-            let mut stdout = stdout.take((MAX_COMMAND_OUTPUT_BYTES + 1) as u64);
-            let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
-            let _ = output_tx.send(result);
-        }) {
-        Ok(reader) => reader,
-        Err(error) => {
-            let _ = stop_child(&mut child);
-            return Err(error);
-        }
-    };
 
+    // Read the pipe on this thread. `poll` guarantees that a read is ready
+    // before we call it, so a command that closes stdout early or leaves the
+    // pipe inherited by a helper cannot strand a detached blocking reader.
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Ok(None) => {
-                let _ = stop_child(&mut child);
-                drop(output_rx);
-                drop(reader);
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("command exceeded {} ms", timeout.as_millis()),
-                ));
-            }
-            Err(error) => {
-                let _ = stop_child(&mut child);
-                drop(output_rx);
-                drop(reader);
-                return Err(error);
+    let mut output = Vec::with_capacity(4096);
+    let mut child_status = None;
+    let mut stdout_closed = false;
+    let mut stdout_close_deadline = None;
+    let mut buffer = [0_u8; 8192];
+
+    loop {
+        if child_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    child_status = Some(status);
+                    stdout_close_deadline = Some(Instant::now() + COMMAND_OUTPUT_CLOSE_GRACE);
+                }
+                Ok(None) if Instant::now() < deadline => {}
+                Ok(None) => {
+                    let _ = stop_child(&mut child);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("command exceeded {} ms", timeout.as_millis()),
+                    ));
+                }
+                Err(error) => {
+                    let _ = stop_child(&mut child);
+                    return Err(error);
+                }
             }
         }
-    };
-    let stdout = match output_rx.recv_timeout(COMMAND_OUTPUT_CLOSE_GRACE) {
-        Ok(Ok(stdout)) => stdout,
-        Ok(Err(error)) => {
-            drop(reader);
-            return Err(error);
+
+        if stdout_closed {
+            if child_status.is_some() {
+                break;
+            }
+            // A command may close stdout and continue working. Avoid a tight
+            // loop while still checking its exit status promptly.
+            thread::sleep(Duration::from_millis(10));
+            continue;
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            drop(reader);
+
+        if stdout_close_deadline.is_some_and(|close_deadline| {
+            Instant::now() >= close_deadline
+        }) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "command stdout pipe stayed open after the command exited",
             ));
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            drop(reader);
-            return Err(io::Error::other(
-                "command stdout reader stopped unexpectedly",
-            ));
+
+        let ready = {
+            let mut fds = [PollFd::new(&stdout, PollFlags::IN)];
+            match poll(&mut fds, Some(&COMMAND_POLL_INTERVAL)) {
+                Ok(0) => false,
+                Ok(_) => true,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => {
+                    let _ = stop_child(&mut child);
+                    return Err(error.into());
+                }
+            }
+        };
+        if !ready {
+            continue;
         }
-    };
-    drop(reader);
-    if stdout.len() > MAX_COMMAND_OUTPUT_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("command output exceeded {MAX_COMMAND_OUTPUT_BYTES} bytes"),
-        ));
+
+        match stdout.read(&mut buffer) {
+            Ok(0) => stdout_closed = true,
+            Ok(read) => {
+                if output.len().saturating_add(read) > MAX_COMMAND_OUTPUT_BYTES {
+                    let _ = stop_child(&mut child);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("command output exceeded {MAX_COMMAND_OUTPUT_BYTES} bytes"),
+                    ));
+                }
+                output.extend_from_slice(&buffer[..read]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => {
+                let _ = stop_child(&mut child);
+                return Err(error);
+            }
+        }
     }
+
+    let status = child_status.ok_or_else(|| {
+        io::Error::other("command stdout closed before the child exit status was observed")
+    })?;
     Ok(ProcessOutput {
         status,
-        stdout,
+        stdout: output,
         stderr: Vec::new(),
     })
 }
@@ -3027,6 +3060,14 @@ fn stop_scan(scan: &mut Option<Child>) {
     }
 }
 
+struct BluetoothPollerStop(Arc<AtomicBool>);
+
+impl Drop for BluetoothPollerStop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 fn run_bluetooth(invocation: &CalendarInvocation) -> Result<()> {
     // `bluetoothctl` can be slow while the adapter wakes up. Query it while the
     // X connection and font are prepared, and map a placeholder window before
@@ -3090,6 +3131,36 @@ fn run_bluetooth(invocation: &CalendarInvocation) -> Result<()> {
         Some(handle) => handle.join().ok().flatten(),
         None => bluetooth::read_state(),
     };
+
+    // Device enumeration can require many bluetoothctl/D-Bus round trips.
+    // Keep refreshes off the X11 event loop and retain at most one pending
+    // snapshot so a slow adapter cannot build an unbounded result queue.
+    let (state_tx, state_rx) = mpsc::sync_channel(1);
+    let poller_cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_for_worker = Arc::clone(&poller_cancelled);
+    let state_poller = match thread::Builder::new()
+        .name("dwm-rs-bluetooth-poller".into())
+        .spawn(move || loop {
+            thread::sleep(BT_POLL_INTERVAL);
+            if cancel_for_worker.load(Ordering::Acquire) {
+                break;
+            }
+            if state_tx.send(bluetooth::read_state()).is_err() {
+                break;
+            }
+        })
+    {
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            tracing::warn!("could not start Bluetooth state poller: {error}");
+            None
+        }
+    };
+    let state_poller_running = state_poller.is_some();
+    let _state_poller = state_poller;
+    let _poller_stop = BluetoothPollerStop(poller_cancelled);
+    let pending_state: Arc<Mutex<Option<Option<BtState>>>> = Arc::new(Mutex::new(None));
+
     let mut scan: Option<Child> = None;
     if state.as_ref().is_some_and(|s| s.powered) {
         scan = bluetooth::start_scan().ok();
@@ -3144,9 +3215,28 @@ fn run_bluetooth(invocation: &CalendarInvocation) -> Result<()> {
         };
         let watch = WorkspaceWatch::new(&conn, screen.root);
         let mut panel = Panel::default();
+        let displayed_state = state.clone();
+        let pending_state_for_check = Arc::clone(&pending_state);
         let changed = || {
-            (bluetooth::read_state(), bluetooth::pending_op(&pending))
-                != (state.clone(), shown_pending.clone())
+            // Consume only the newest snapshot. The synchronous popup loop
+            // never waits for bluetoothctl or spawns processes itself.
+            let mut latest_state = None;
+            while let Ok(next_state) = state_rx.try_recv() {
+                latest_state = Some(next_state);
+            }
+            if let Some(next_state) = latest_state {
+                *pending_state_for_check
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next_state);
+            }
+
+            let state_changed = pending_state_for_check
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|next_state| next_state != &displayed_state);
+            let pending_changed = bluetooth::pending_op(&pending) != shown_pending;
+            state_changed || pending_changed
         };
         let action = popup_loop(
             &conn,
@@ -3164,7 +3254,9 @@ fn run_bluetooth(invocation: &CalendarInvocation) -> Result<()> {
             watch,
             Some(&changed),
         );
-        match action? {
+        let action = action?;
+        let is_refresh = matches!(&action, Some(PopupAction::Refresh));
+        match action {
             None => break,
             Some(PopupAction::BluetoothToggle(on)) => {
                 stop_scan(&mut scan);
@@ -3217,9 +3309,20 @@ fn run_bluetooth(invocation: &CalendarInvocation) -> Result<()> {
                     }
                 }
             }
+            Some(PopupAction::Refresh) => {
+                if let Some(next_state) = pending_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    state = next_state;
+                }
+            }
             Some(_) => {}
         }
-        state = bluetooth::read_state();
+        if !state_poller_running && !is_refresh {
+            state = bluetooth::read_state();
+        }
     }
     stop_scan(&mut scan);
     if let Some((window, session)) = popup {
@@ -3640,4 +3743,48 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         | None => {}
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod process_tests {
+    use super::output_with_timeout;
+    use std::io::ErrorKind;
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[test]
+    fn command_output_is_captured_without_a_reader_thread() {
+        let output = output_with_timeout(
+            Command::new("sh").args(["-c", "printf 'dwm-rs'"]),
+            Duration::from_secs(2),
+        )
+        .expect("short command should complete");
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout.as_slice(), b"dwm-rs");
+        assert!(output.stderr.is_empty());
+    }
+
+    #[test]
+    fn command_timeout_kills_and_reaps_the_child() {
+        let error = output_with_timeout(
+            Command::new("sh").args(["-c", "exec sleep 5"]),
+            Duration::from_millis(30),
+        )
+        .expect_err("long-running command should time out");
+
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn command_output_is_rejected_after_the_configured_limit() {
+        let error = output_with_timeout(
+            Command::new("sh").args(["-c", "exec yes x"]),
+            Duration::from_secs(2),
+        )
+        .expect_err("unbounded command output should be rejected");
+
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
 }

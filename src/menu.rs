@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -73,6 +74,9 @@ const FIELD_PAD_Y: u32 = 10;
 const TEXT_INSET: u32 = 14;
 /// Requested menu width in pixels. Narrow screens still clamp it down.
 const MENU_WIDTH: u32 = 400;
+/// Desktop entry files are normally small. Bound reads so a malformed or
+/// unexpectedly large file cannot cause excessive allocation during launch.
+const MAX_DESKTOP_ENTRY_BYTES: usize = 1024 * 1024;
 
 /// Parsed command line for the menu child process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -535,9 +539,18 @@ pub fn load_desktop_apps() -> Vec<DesktopApp> {
             if !seen_ids.insert(entry.file_name()) {
                 continue;
             }
-            let Ok(content) = fs::read_to_string(&path) else {
+            let Ok(file) = fs::File::open(&path) else {
                 continue;
             };
+            let mut content = String::new();
+            if file
+                .take((MAX_DESKTOP_ENTRY_BYTES + 1) as u64)
+                .read_to_string(&mut content)
+                .is_err()
+                || content.len() > MAX_DESKTOP_ENTRY_BYTES
+            {
+                continue;
+            }
             let Some(app) = parse_desktop_entry(&content) else {
                 continue;
             };
