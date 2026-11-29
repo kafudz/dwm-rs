@@ -31,7 +31,7 @@ use crate::clock::{
     CLOCK_ICON_GAP, CLOCK_ICON_SIZE,
 };
 use crate::config::Config;
-use crate::font::FontSet;
+use crate::font::{dpi_scale, FontSet};
 use crate::monitor::Monitor;
 use crate::network::{status_icon_kind, StatusIcon};
 
@@ -41,14 +41,13 @@ pub const BAR_WM_CLASS: &[u8] = b"dwm\0dwm\0";
 /// Upstream `STATUSGAP` from `dwm.c`.
 pub const STATUS_GAP: u32 = 6;
 
-/// Side length of one compact status icon cell, in pixels. Fixed so every
-/// status glyph is rendered at exactly the same size.
+/// Side length of one compact status icon cell at 96 DPI, in pixels.
 const STATUS_ICON_BOX: u32 = 14;
-/// Spacing between adjacent status/system icon cells.
+/// Spacing between adjacent status/system icon cells at 96 DPI.
 const STATUS_ICON_GAP: u32 = 25;
-/// Small leading inset before the status/system icon cluster.
+/// Small leading inset before the status/system icon cluster at 96 DPI.
 const STATUS_ICON_LEFT_PAD: u32 = 2;
-/// Right inset after the power button, the last icon in the cluster.
+/// Right inset after the power button, the last icon in the cluster, at 96 DPI.
 const STATUS_ICON_RIGHT_PAD: u32 = 10;
 /// Accent line drawn at the top of the bar above the active popup icon.
 const POPUP_OVERLINE_HEIGHT: u32 = 2;
@@ -65,7 +64,7 @@ pub enum PopupAnchor {
 /// Tint of the power/session button, the last icon in the status cluster.
 const POWER_FG: u32 = 0x00d0_5050;
 
-/// Top edge of a square clock-icon cell centred vertically in the bar.
+/// Top edge of a square icon cell centred vertically in the bar.
 /// If the bar is shorter than the icon, clamp to its top edge rather than
 /// underflowing the coordinate calculation.
 fn centered_icon_y(bar_height: u32, icon_size: u32) -> i32 {
@@ -82,8 +81,8 @@ fn bar_icon_y(bar_height: u32, icon_size: u32) -> i32 {
 }
 
 /// Clock glyph uses the same vertical alignment as the other bar icons.
-fn clock_icon_y(bar_height: u32) -> i32 {
-    bar_icon_y(bar_height, CLOCK_ICON_SIZE)
+fn clock_icon_y(bar_height: u32, clock_icon_size: u32) -> i32 {
+    bar_icon_y(bar_height, clock_icon_size)
 }
 
 /// Width of `text` rendered as uniform icon cells. Whitespace only separates
@@ -173,20 +172,24 @@ fn icon_index_at(
         .map(|(i, _)| i)
 }
 
-/// Width of the clock's rendered content: 14 px icon, a 10 px gap, the time,
-/// then another 10 px gap and a 14 px lock / unlocked-padlock icon. The state
-/// glyph is always present, so the clock does not shift when Caps Lock flips.
-fn clock_content_width(text_width: u32) -> u32 {
-    clock_overline_width(text_width)
-        .saturating_add(CAPS_ICON_GAP)
-        .saturating_add(CAPS_ICON_SIZE)
+/// Width of the clock's rendered content at scaled icon/gap sizes.
+fn clock_content_width_scaled(
+    text_width: u32,
+    clock_icon_size: u32,
+    clock_icon_gap: u32,
+    caps_icon_gap: u32,
+    caps_icon_size: u32,
+) -> u32 {
+    clock_overline_width_scaled(text_width, clock_icon_size, clock_icon_gap)
+        .saturating_add(caps_icon_gap)
+        .saturating_add(caps_icon_size)
 }
 
 /// Width of the popup overline: the clock icon, its gap, and the time. The
 /// Caps Lock suffix is deliberately outside the accent.
-fn clock_overline_width(text_width: u32) -> u32 {
-    CLOCK_ICON_SIZE
-        .saturating_add(CLOCK_ICON_GAP)
+fn clock_overline_width_scaled(text_width: u32, clock_icon_size: u32, clock_icon_gap: u32) -> u32 {
+    clock_icon_size
+        .saturating_add(clock_icon_gap)
         .saturating_add(text_width)
 }
 
@@ -199,6 +202,9 @@ pub struct Bar {
     workspace_font: Option<FontSet>,
     /// Optional separate font for the layout icons. `None` inherits `font`.
     layout_font: Option<FontSet>,
+    /// Effective display DPI (96.0 = 1.0x).
+    pub dpi: f32,
+    scale: f32,
     pub height: u32,
     /// Advance width of `M`, kept for callers that need a single-cell width.
     pub char_width: u32,
@@ -212,7 +218,14 @@ pub struct Bar {
 
 impl Bar {
     pub fn create(conn: &RustConnection, screen_num: usize, config: &Config) -> Result<Self> {
-        let font = FontSet::load(config.font)?;
+        let dpi = if config.dpi.is_finite() && config.dpi > 0.0 {
+            config.dpi
+        } else {
+            crate::config::DEFAULT_DPI
+        };
+        let scale = dpi_scale(dpi);
+
+        let font = FontSet::load_with_dpi(config.font, None, dpi, false)?;
 
         // Workspace numbers can use a different face and/or size. An empty
         // pattern inherits the main face, which is the upstream behaviour.
@@ -225,21 +238,23 @@ impl Bar {
             if workspace_pattern == config.font && config.workspace_font_size.is_none() {
                 None
             } else {
-                Some(FontSet::load_sized(
+                Some(FontSet::load_with_dpi(
                     workspace_pattern,
                     config.workspace_font_size,
+                    dpi,
+                    false,
                 )?)
             };
         let layout_font = if config.layout_font.is_empty() || config.layout_font == config.font {
             None
         } else {
-            Some(FontSet::load(config.layout_font)?)
+            Some(FontSet::load_with_dpi(config.layout_font, None, dpi, false)?)
         };
 
-        // Upstream uses the configured height verbatim; zero requests the
-        // font-derived height (`lrpad + 2`).
+        // Upstream uses the configured height verbatim (scaled by DPI); zero
+        // requests the font-derived height (`lrpad + 2`).
         let height = if config.bar_height > 0 {
-            config.bar_height
+            ((config.bar_height as f32) * scale).round().max(1.0) as u32
         } else {
             font.height + 2
         };
@@ -264,12 +279,22 @@ impl Bar {
             font,
             workspace_font,
             layout_font,
+            dpi,
+            scale,
             height,
             char_width,
             depth,
             pixel_buf: RefCell::new(Vec::new()),
             image: RefCell::new(None),
         })
+    }
+
+    /// Scale a 96-DPI pixel dimension to the active DPI, rounded to integer pixels.
+    fn scaled_px(&self, base_px: u32) -> u32 {
+        if base_px == 0 {
+            return 0;
+        }
+        ((base_px as f32) * self.scale).round().max(1.0) as u32
     }
 
     /// Font used for the workspace/tag numbers.
@@ -321,21 +346,42 @@ impl Bar {
     }
 
     /// Side length of one uniform cell in the compact status icon cluster.
-    /// Fixed at [`STATUS_ICON_BOX`], capped by the bar height so a very short
+    /// Scaled from [`STATUS_ICON_BOX`], capped by the bar height so a very short
     /// bar cannot clip the icons.
     fn status_icon_box(&self) -> u32 {
-        STATUS_ICON_BOX.min(self.height.max(1))
+        self.scaled_px(STATUS_ICON_BOX).min(self.height.max(1))
     }
 
     /// Compact gap between adjacent status/system icon cells.
     fn status_icon_gap(&self) -> u32 {
-        STATUS_ICON_GAP
+        self.scaled_px(STATUS_ICON_GAP)
     }
 
-    /// Small leading inset before the compact status icon cluster. The
-    /// trailing inset is [`STATUS_ICON_RIGHT_PAD`].
+    /// Small leading inset before the compact status icon cluster.
     fn status_icon_left_pad(&self) -> u32 {
-        STATUS_ICON_LEFT_PAD.min(self.status_icon_box())
+        self.scaled_px(STATUS_ICON_LEFT_PAD)
+            .min(self.status_icon_box())
+    }
+
+    /// Trailing inset after the power button, the last icon in the cluster.
+    fn status_icon_right_pad(&self) -> u32 {
+        self.scaled_px(STATUS_ICON_RIGHT_PAD)
+    }
+
+    fn clock_icon_size(&self) -> u32 {
+        self.scaled_px(CLOCK_ICON_SIZE).min(self.height.max(1))
+    }
+
+    fn clock_icon_gap(&self) -> u32 {
+        self.scaled_px(CLOCK_ICON_GAP)
+    }
+
+    fn caps_icon_size(&self) -> u32 {
+        self.scaled_px(CAPS_ICON_SIZE).min(self.height.max(1))
+    }
+
+    fn caps_icon_gap(&self) -> u32 {
+        self.scaled_px(CAPS_ICON_GAP)
     }
 
     /// Width of the compact status icon cluster. Whitespace in `text` only
@@ -348,11 +394,9 @@ impl Bar {
         if content == 0 {
             0
         } else {
-            // draw_status_icons() starts at the same leading inset; the fixed
-            // right inset leaves 10 px after the power button.
             content
                 .saturating_add(self.status_icon_left_pad())
-                .saturating_add(STATUS_ICON_RIGHT_PAD)
+                .saturating_add(self.status_icon_right_pad())
         }
     }
 
@@ -454,10 +498,14 @@ impl Bar {
         if text.is_empty() || !cfg!(feature = "text") {
             return None;
         }
-        // The clock glyph and the Caps Lock state glyph are fixed 14 px cells
-        // with exact 10 px gaps; the time itself uses the workspace font size.
         let content_width = match clock_text_parts(text) {
-            Some((tail, _)) => clock_content_width(self.workspace_text_width(tail)),
+            Some((tail, _)) => clock_content_width_scaled(
+                self.workspace_text_width(tail),
+                self.clock_icon_size(),
+                self.clock_icon_gap(),
+                self.caps_icon_gap(),
+                self.caps_icon_size(),
+            ),
             None => self.workspace_text_width(text),
         };
         let w = content_width.saturating_add(self.workspace_lrpad());
@@ -656,7 +704,7 @@ impl Bar {
             0
         };
         let gap = if status_reserved > 0 {
-            config.status_gap.min(width) as i32
+            self.scaled_px(config.status_gap).min(width) as i32
         } else {
             0
         };
@@ -690,8 +738,9 @@ impl Bar {
         }
 
         // Compact status icons: right-aligned immediately to the right of the
-        // tray and just left of the status area. Each glyph is scaled into the same square cell, so the icons
-        // all have the same size regardless of their natural ink bounds.
+        // tray and just left of the status area. Each glyph is scaled into the
+        // same square cell, so the icons all have the same size regardless of
+        // their natural ink bounds.
         let mut right_limit = status_x;
         let mut overline: Option<(i32, u32)> = None;
         let network_left = network_span.filter(|&(nx, _)| nx >= x).map(|(nx, nw)| {
@@ -720,7 +769,10 @@ impl Bar {
             let anchor = network_left.unwrap_or(status_x);
             let tray_left = anchor
                 .saturating_sub(tray.min(i32::MAX as u32) as i32)
-                .saturating_sub(config.systray_network_gap.min(i32::MAX as u32) as i32);
+                .saturating_sub(
+                    self.scaled_px(config.systray_network_gap)
+                        .min(i32::MAX as u32) as i32,
+                );
             right_limit = right_limit.min(tray_left.max(0));
         }
 
@@ -733,15 +785,13 @@ impl Bar {
                 && cx.saturating_add(cw as i32) <= width as i32;
             if fits {
                 let left_pad = wlrpad / 2;
+                let clock_sz = self.clock_icon_size();
+                let clock_gap = self.clock_icon_gap();
+                let caps_sz = self.caps_icon_size();
+                let caps_gap = self.caps_icon_gap();
                 if let Some((tail, caps_lock)) = clock_text_parts(clock_text) {
-                    // Keep both glyphs visually 14x14 even when the workspace
-                    // font is configured smaller. Centre each cell in the full
-                    // bar height; draw_icon_fitted() centres the glyph ink
-                    // inside that cell. Both gaps are exact pixels, and
-                    // clock_span() measures this same layout so the click
-                    // target stays in sync.
                     let icon_x = cx.saturating_add(left_pad as i32);
-                    let icon_y = clock_icon_y(height);
+                    let icon_y = clock_icon_y(height, clock_sz);
                     if let Some(icon) = CLOCK_ICON.chars().next() {
                         wfont.draw_icon_fitted(
                             &mut pixels,
@@ -749,18 +799,21 @@ impl Bar {
                             height,
                             icon_x,
                             icon_y,
-                            CLOCK_ICON_SIZE,
-                            CLOCK_ICON_SIZE,
+                            clock_sz,
+                            clock_sz,
                             icon,
                             c.sel_fg,
                         );
                     }
                     let text_x = icon_x
-                        .saturating_add(CLOCK_ICON_SIZE as i32)
-                        .saturating_add(CLOCK_ICON_GAP as i32);
+                        .saturating_add(clock_sz as i32)
+                        .saturating_add(clock_gap as i32);
                     let tail_width = self.workspace_text_width(tail);
                     if active_popup == Some(PopupAnchor::Clock) {
-                        overline = Some((icon_x, clock_overline_width(tail_width)));
+                        overline = Some((
+                            icon_x,
+                            clock_overline_width_scaled(tail_width, clock_sz, clock_gap),
+                        ));
                     }
                     wfont.draw_text(
                         &mut pixels,
@@ -775,7 +828,7 @@ impl Bar {
                     );
                     let caps_x = text_x
                         .saturating_add(tail_width as i32)
-                        .saturating_add(CAPS_ICON_GAP as i32);
+                        .saturating_add(caps_gap as i32);
                     // Locked uses the accent; unlocked stays dimmer but is
                     // always drawn so the state is visible on the right.
                     let (glyph, glyph_color) = if caps_lock {
@@ -790,8 +843,8 @@ impl Bar {
                             height,
                             caps_x,
                             icon_y,
-                            CAPS_ICON_SIZE,
-                            CAPS_ICON_SIZE,
+                            caps_sz,
+                            caps_sz,
                             glyph,
                             glyph_color,
                         );
@@ -820,7 +873,7 @@ impl Bar {
                 ox,
                 POPUP_OVERLINE_Y,
                 ow,
-                POPUP_OVERLINE_HEIGHT,
+                self.scaled_px(POPUP_OVERLINE_HEIGHT),
                 c.sel_bg,
             );
         }
@@ -942,17 +995,23 @@ mod tests {
     #[test]
     fn loads_nerd_font_for_bar() {
         let config = &crate::config::DEFAULT_CONFIG;
-        let font = FontSet::load(config.font).expect("configured font must be loadable");
+        let font = FontSet::load_with_dpi(config.font, None, config.dpi, false)
+            .expect("configured font must be loadable");
         assert!(font.height > 0);
         assert!(font.text_width("T") > 0);
-        // Deterministic regardless of which fallback face was resolved.
         assert!(font.text_width("TT") > font.text_width("T"));
     }
 
     #[test]
     fn workspace_font_pattern_loads_at_configured_size() {
         let config = &crate::config::DEFAULT_CONFIG;
-        let font = FontSet::load(config.workspace_font).expect("workspace font must be loadable");
+        let font = FontSet::load_with_dpi(
+            config.workspace_font,
+            config.workspace_font_size,
+            config.dpi,
+            false,
+        )
+        .expect("workspace font must be loadable");
         assert!((font.size() - 16.0).abs() < 0.01);
         assert!(font.text_width("1") > 0);
     }
@@ -960,7 +1019,8 @@ mod tests {
     #[test]
     fn layout_font_pattern_loads_at_configured_size() {
         let config = &crate::config::DEFAULT_CONFIG;
-        let font = FontSet::load(config.layout_font).expect("layout font must be loadable");
+        let font = FontSet::load_with_dpi(config.layout_font, None, config.dpi, false)
+            .expect("layout font must be loadable");
         assert!((font.size() - 16.0).abs() < 0.01);
         assert!(font.text_width("T") > 0);
     }
@@ -982,15 +1042,12 @@ mod tests {
 
     #[test]
     fn all_bar_icons_are_lifted_two_pixels_and_clamped() {
-        // For a 32 px bar, both 14 px status and clock glyphs start 2 px
-        // above the mathematical centre (7). Short bars clamp to zero.
         assert_eq!(centered_icon_y(32, STATUS_ICON_BOX), 9);
         assert_eq!(bar_icon_y(32, STATUS_ICON_BOX), 7);
-        assert_eq!(clock_icon_y(32), 7);
-        // The configured 35 px bar centres 14 px icons at y=10, lifted to 8.
+        assert_eq!(clock_icon_y(32, CLOCK_ICON_SIZE), 7);
         assert_eq!(centered_icon_y(35, STATUS_ICON_BOX), 10);
         assert_eq!(bar_icon_y(35, STATUS_ICON_BOX), 8);
-        assert_eq!(clock_icon_y(35), 8);
+        assert_eq!(clock_icon_y(35, CLOCK_ICON_SIZE), 8);
         assert_eq!(bar_icon_y(33, STATUS_ICON_BOX), 7);
         assert_eq!(bar_icon_y(31, STATUS_ICON_BOX), 6);
         assert_eq!(bar_icon_y(8, 8), 0);
@@ -1007,11 +1064,14 @@ mod tests {
     }
 
     #[test]
-    fn clock_gaps_are_exactly_ten_pixels() {
+    fn clock_gaps_are_exact_at_96_dpi() {
         assert_eq!(CLOCK_ICON_GAP, 10);
         assert_eq!(CAPS_ICON_GAP, 10);
-        assert_eq!(clock_content_width(40), 14 + 10 + 40 + 10 + 14);
-        assert_eq!(clock_overline_width(40), 14 + 10 + 40);
+        assert_eq!(
+            clock_content_width_scaled(40, 14, 10, 10, 14),
+            14 + 10 + 40 + 10 + 14
+        );
+        assert_eq!(clock_overline_width_scaled(40, 14, 10), 14 + 10 + 40);
         assert_eq!(CAPS_ICON.chars().count(), 1);
         assert_eq!(CAPS_UNLOCK_ICON.chars().count(), 1);
     }
@@ -1022,15 +1082,12 @@ mod tests {
         assert_eq!(status_icons_width_for("   ", 20, 5), 0);
         assert_eq!(status_icons_width_for("A", 20, 5), 20);
         assert_eq!(status_icons_width_for("A B", 20, 5), 45);
-        // Runs of whitespace are collapsed: two spaces do not widen the gap.
         assert_eq!(status_icons_width_for("A  B", 20, 5), 45);
         assert_eq!(status_icons_width_for("A B C D", 20, 5), 95);
     }
 
     #[test]
     fn power_button_is_the_last_cell() {
-        // Four icons in 16 px cells with 16 px gaps, a 2 px leading inset and
-        // a 10 px trailing inset after the power button.
         let content = status_icons_width_for("A B C D", 16, 16);
         let span = (100, content + 2 + STATUS_ICON_RIGHT_PAD);
         let (x, w) = power_span_for(span, "A B C D", 16, 16, 2).expect("power span");
@@ -1055,7 +1112,6 @@ mod tests {
 
     #[test]
     fn icon_spans_follow_the_cluster_order() {
-        // "A B C D" in 16 px cells, 16 px gaps and a 2 px inset, starting at 100.
         let span = (100, 16 * 4 + 16 * 3 + 2);
         for (i, want) in [(0, 102), (1, 134), (2, 166), (3, 198)] {
             assert_eq!(
@@ -1064,7 +1120,6 @@ mod tests {
             );
         }
         assert_eq!(icon_span_for(span, "A B C D", 4, 16, 16, 2), None);
-        // The last index is the power cell, exactly like power_span_for().
         assert_eq!(
             icon_span_for(span, "A B C D", 3, 16, 16, 2),
             power_span_for(span, "A B C D", 16, 16, 2)
@@ -1078,8 +1133,6 @@ mod tests {
         let at = |x| icon_index_at(span, "A B C D", x, 16, 16, 2);
         assert_eq!(at(110), Some(0));
         assert_eq!(at(142), Some(1));
-        // Gap between icon 1 (134..150) and 2 (166..182): the midpoint 158
-        // is closer to neither; both sides resolve to the nearer centre.
         assert_eq!(at(152), Some(1));
         assert_eq!(at(164), Some(2));
         assert_eq!(at(206), Some(3));
@@ -1132,7 +1185,6 @@ mod tests {
             BitsPerPixel::B32,
             ImageOrder::LsbFirst,
         );
-        // One pixel for a two-pixel image: nothing may be written, no panic.
         write_pixels(&mut image, &[0x0011_2233]);
         assert_eq!(image.data(), &[0u8; 8]);
     }

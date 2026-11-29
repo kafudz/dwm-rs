@@ -14,7 +14,31 @@ use anyhow::{anyhow, Result};
 use fontdb::{Database, Family, Query};
 use fontdue::{Font, FontSettings, Metrics};
 
-/// Parsed Xft-style pattern: family name and pixel size.
+/// Reference display DPI (1.0x UI scale).
+pub const DEFAULT_DPI: f32 = 96.0;
+const POINTS_PER_INCH: f32 = 72.0;
+
+/// Scale factor relative to a 96 DPI baseline.
+pub fn dpi_scale(dpi: f32) -> f32 {
+    let clean = if dpi.is_finite() && dpi > 0.0 {
+        dpi
+    } else {
+        DEFAULT_DPI
+    };
+    clean / DEFAULT_DPI
+}
+
+/// Convert typographic points to pixels at `dpi` (`pt * dpi / 72.0`).
+pub fn points_to_px(points: f32, dpi: f32) -> f32 {
+    let clean_dpi = if dpi.is_finite() && dpi > 0.0 {
+        dpi
+    } else {
+        DEFAULT_DPI
+    };
+    points * (clean_dpi / POINTS_PER_INCH)
+}
+
+/// Parsed Xft-style pattern: family name and size.
 pub fn parse_pattern(pattern: &str) -> (String, f32) {
     let mut family = String::new();
     let mut size = 12.0f32;
@@ -74,6 +98,31 @@ impl FontSet {
         Self::load_sized(pattern, None)
     }
 
+    /// Load `pattern` with explicit `dpi` (96.0 baseline). When `xft_points` is
+    /// `true`, `size` / pattern `size=` is treated as typographic points and
+    /// converted to pixels (`pt * dpi / 72.0`). Otherwise `size` is scaled by
+    /// `dpi / 96.0`.
+    pub fn load_with_dpi(
+        pattern: &str,
+        size: Option<f32>,
+        dpi: f32,
+        xft_points: bool,
+    ) -> Result<Self> {
+        let (_, raw_size) = parse_pattern(pattern);
+        let requested = size.unwrap_or(raw_size);
+        let scaled = if xft_points {
+            points_to_px(requested, dpi)
+        } else {
+            requested * dpi_scale(dpi)
+        };
+        let px = if scaled.is_finite() && scaled > 0.0 {
+            scaled.round().max(1.0)
+        } else {
+            12.0
+        };
+        Self::load_sized(pattern, Some(px))
+    }
+
     /// Load `pattern`, overriding the size parsed from it when `size` is given.
     ///
     /// Used for the workspace/tag font: it inherits the main (clock/status)
@@ -93,6 +142,8 @@ impl FontSet {
             candidates.push(format!("{family} Mono"));
         }
         candidates.extend([
+            "Symbols Nerd Font".to_string(),
+            "Symbols Nerd Font Mono".to_string(),
             "VictorMono Nerd Font".to_string(),
             "JetBrainsMono Nerd Font".to_string(),
             "monospace".to_string(),
@@ -495,8 +546,10 @@ impl FontSet {
                 }
                 let dst = *slot;
                 let inv = 255 - alpha;
+                // Rounded division prevents edge darkening on thin strokes/icons.
                 let mix = |shift: u32| {
-                    (((fg >> shift) & 0xff) * alpha + ((dst >> shift) & 0xff) * inv) / 255
+                    let num = ((fg >> shift) & 0xff) * alpha + ((dst >> shift) & 0xff) * inv;
+                    (num + 127) / 255
                 };
                 *slot = (mix(16) << 16) | (mix(8) << 8) | mix(0);
             }
@@ -507,6 +560,15 @@ impl FontSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dpi_helpers_handle_96_baseline() {
+        assert!((dpi_scale(96.0) - 1.0).abs() < f32::EPSILON);
+        assert!((dpi_scale(144.0) - 1.5).abs() < f32::EPSILON);
+        assert!((dpi_scale(0.0) - 1.0).abs() < f32::EPSILON);
+        assert!((dpi_scale(-10.0) - 1.0).abs() < f32::EPSILON);
+        assert!((points_to_px(12.0, 96.0) - 16.0).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn parses_xft_pattern() {
@@ -535,6 +597,14 @@ mod tests {
         if let Ok(font) = FontSet::load_sized("JetBrainsMono Nerd Font:size=12", Some(16.0)) {
             assert!((font.size() - 16.0).abs() < f32::EPSILON);
             assert!(font.height >= 16);
+        }
+    }
+
+    #[test]
+    fn dpi_load_preserves_pixel_size_at_96_dpi() {
+        if let Ok(font) = FontSet::load_with_dpi("JetBrainsMono Nerd Font:size=16", None, 96.0, false)
+        {
+            assert!((font.size() - 16.0).abs() < f32::EPSILON);
         }
     }
 

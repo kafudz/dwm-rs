@@ -14,6 +14,9 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) << 16 | (g as u32) << 8 | b as u32
 }
 
+/// Reference display DPI (1.0x UI scale).
+pub const DEFAULT_DPI: f32 = 96.0;
+
 const GRAY1: u32 = rgb(0x12, 0x13, 0x14);
 const GRAY2: u32 = rgb(0x44, 0x44, 0x44);
 const GRAY3: u32 = rgb(0xbb, 0xbb, 0xbb);
@@ -42,6 +45,8 @@ pub struct Config {
     pub snap: i32,
     pub show_bar: bool,
     pub top_bar: bool,
+    /// Display DPI used for bar height, icon cells, and spacing (96.0 = 1.0x).
+    pub dpi: f32,
     /// 0 means "font height + 2", as upstream.
     pub bar_height: u32,
     /// Gap between the status area and the tag/layout area.
@@ -306,6 +311,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     snap: 32,
     show_bar: true,
     top_bar: true,
+    dpi: DEFAULT_DPI,
     bar_height: 35,
     status_gap: 6,
     font: "Iosevka Nerd Font:size=16",
@@ -474,6 +480,7 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.layouts.len(), 3);
         assert_eq!(DEFAULT_CONFIG.tags.len(), NUM_TAGS);
         assert_eq!(DEFAULT_CONFIG.border_px, 1);
+        assert_eq!(DEFAULT_CONFIG.dpi, 96.0);
         assert_eq!(DEFAULT_CONFIG.bar_height, 35);
         assert_eq!(DEFAULT_CONFIG.master_factor, 0.50);
         assert_eq!(DEFAULT_CONFIG.refresh_rate, 60);
