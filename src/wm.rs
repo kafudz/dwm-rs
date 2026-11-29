@@ -123,8 +123,10 @@ enum PopupKind {
     Bluetooth,
     Network,
     Volume,
-    /// Brightness, battery and power/session buttons.
+    /// Brightness and battery.
     System,
+    /// Power/session buttons.
+    Power,
 }
 
 pub struct Wm {
@@ -2304,14 +2306,14 @@ impl Wm {
         self.spawn_status_popup(PopupKind::Volume, "--volume", StatusIcon::Volume);
     }
 
-    /// Battery level and power/session actions, below the battery icon.
+    /// Brightness and battery level, below the battery icon.
     pub fn spawn_battery(&mut self) {
         self.spawn_status_popup(PopupKind::System, "--system", StatusIcon::Battery);
     }
 
-    /// Battery level and power/session actions, below the power button.
+    /// Power/session actions, below the power button.
     pub fn spawn_power(&mut self) {
-        self.spawn_status_popup(PopupKind::System, "--system", StatusIcon::Power);
+        self.spawn_status_popup(PopupKind::Power, "--power", StatusIcon::Power);
     }
 
     /// Start `dwm-rs <flag> --geometry <work area> [--bottom]` as a child.

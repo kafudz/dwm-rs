@@ -6,8 +6,8 @@
 //! the clock/network ticker thread polls it and publishes the label on the
 //! root window. Each status icon opens its own popup, a short-lived child like
 //! the menu and the calendar: `dwm-rs --network` (status, Wi-Fi, connection
-//! editor), `--volume`, `--bluetooth`, and `--system` (brightness, battery and power)
-//! (battery and power buttons).
+//! editor), `--volume`, `--bluetooth`, `--system` (brightness and
+//! battery) and `--power` (power and session buttons).
 
 use std::borrow::Cow;
 use std::fs;
@@ -1210,7 +1210,10 @@ fn short_state(state: &str) -> &str {
 pub enum PopupMode {
     Network,
     Volume,
+    /// Brightness and battery.
     System,
+    /// Power and session buttons.
+    Power,
     Bluetooth,
 }
 
@@ -1609,8 +1612,8 @@ fn build_popup(
             if lines.len() == before_battery {
                 lines.push(line(Kind::Dim, "", "No battery found"));
             }
-            push_power(&mut lines);
         }
+        PopupMode::Power => push_power(&mut lines),
     }
     lines
 }
@@ -3219,6 +3222,7 @@ pub fn parse_cli(args: &[String]) -> Option<Result<(PopupMode, CalendarInvocatio
         "--network" => PopupMode::Network,
         "--volume" => PopupMode::Volume,
         "--system" => PopupMode::System,
+        "--power" => PopupMode::Power,
         "--bluetooth" => PopupMode::Bluetooth,
         _ => return None,
     };
