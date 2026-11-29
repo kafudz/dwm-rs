@@ -21,6 +21,12 @@ pub const CLOCK_ICON_GAP: u32 = 10;
 pub const CAPS_ICON_SIZE: u32 = 14;
 pub const CAPS_ICON_GAP: u32 = 10;
 
+/// Application launcher button (nf-md-apps), just right of the clock.
+pub const LAUNCHER_ICON: &str = "\u{f003b}";
+pub const LAUNCHER_ICON_SIZE: u32 = 16;
+/// Space between the clock and the launcher button.
+pub const LAUNCHER_GAP: u32 = 10;
+
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 const DATE_CMD_TIMEOUT: Duration = Duration::from_millis(1000);
 

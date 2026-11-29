@@ -166,6 +166,8 @@ pub enum Click {
     StatusText,
     /// The clock drawn in the centre of the bar.
     Clock,
+    /// The application launcher button, just right of the clock.
+    Launcher,
     /// The Bluetooth icon, left of the network icon.
     Bluetooth,
     /// The network status icon at the right of the bar.

@@ -388,14 +388,25 @@ fn handle_button(
                     } else {
                         barw - statusw - gap
                     };
-                    if cx >= left_end
-                        && cx_end <= barw - statusw - gap
-                        && network.is_none_or(|(nx, _)| cx_end <= nx)
-                        && cx_end <= tray_left
-                        && x >= cx
-                        && x < cx_end
-                    {
+                    let free_right = barw - statusw - gap;
+                    let fits = |sx: i32, sw: u32| {
+                        let end = sx + sw as i32;
+                        sx >= left_end
+                            && end <= free_right
+                            && network.is_none_or(|(nx, _)| end <= nx)
+                            && end <= tray_left
+                    };
+                    if fits(cx, cw) && x >= cx && x < cx_end {
                         region = Click::Clock;
+                    } else if let Some((lx, lw)) = wm
+                        .bar
+                        .launcher_span(wm.monitors[idx].bar_width, &wm.clock_text)
+                    {
+                        // The launcher button right of the clock, under the
+                        // same free-space rule as the drawing code.
+                        if fits(lx, lw) && x >= lx && x < lx + lw as i32 {
+                            region = Click::Launcher;
+                        }
                     }
                 }
             }

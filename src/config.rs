@@ -379,6 +379,12 @@ pub const DEFAULT_CONFIG: Config = Config {
             action: Action::SetLayout(2),
         },
         ButtonBinding {
+            click: Click::Launcher,
+            mods: 0,
+            button: 1,
+            action: Action::Menu(MenuMode::Apps),
+        },
+        ButtonBinding {
             click: Click::Clock,
             mods: 0,
             button: 1,
@@ -544,6 +550,16 @@ mod tests {
             binding.mods == MODKEY | SHIFT
                 && binding.key == XK_R
                 && matches!(binding.action, Action::Restart)
+        }));
+    }
+
+    #[test]
+    fn launcher_button_opens_the_applications_menu() {
+        assert!(DEFAULT_CONFIG.buttons.iter().any(|b| {
+            b.click == Click::Launcher
+                && b.button == 1
+                && b.mods == 0
+                && matches!(b.action, Action::Menu(MenuMode::Apps))
         }));
     }
 

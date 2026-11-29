@@ -28,7 +28,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::atom::Atoms;
 use crate::clock::{
     clock_text_parts, CAPS_ICON, CAPS_ICON_SIZE, CAPS_UNLOCK_ICON, CLOCK_ICON,
-    CLOCK_ICON_GAP, CLOCK_ICON_SIZE,
+    CLOCK_ICON_GAP, CLOCK_ICON_SIZE, LAUNCHER_GAP, LAUNCHER_ICON, LAUNCHER_ICON_SIZE,
 };
 use crate::config::Config;
 use crate::font::{dpi_scale, FontSet};
@@ -170,6 +170,13 @@ fn icon_index_at(
         })
         .min_by_key(|&(_, distance)| distance)
         .map(|(i, _)| i)
+}
+
+/// Box `(x, width)` of the launcher button: `gap` pixels right of the clock's
+/// box `clock`, `cell` pixels wide.
+fn launcher_span_for(clock: (i32, u32), gap: u32, cell: u32) -> (i32, u32) {
+    let end = clock.0.saturating_add(clock.1.min(i32::MAX as u32) as i32);
+    (end.saturating_add(gap.min(i32::MAX as u32) as i32), cell)
 }
 
 /// Width of the Caps Lock cell at the left of the bar: the icon plus the same
@@ -368,6 +375,25 @@ impl Bar {
 
     fn clock_icon_gap(&self) -> u32 {
         self.scaled_px(CLOCK_ICON_GAP)
+    }
+
+    fn launcher_icon_size(&self) -> u32 {
+        self.scaled_px(LAUNCHER_ICON_SIZE).min(self.height.max(1))
+    }
+
+    /// Box `(x, width)` of the launcher button, right of the clock. `None`
+    /// when there is no clock to sit beside. The drawing code and the click
+    /// hit-test in `event.rs` both use this.
+    pub fn launcher_span(&self, full_width: u32, text: &str) -> Option<(i32, u32)> {
+        let clock = self.clock_span(full_width, text)?;
+        let cell = self
+            .launcher_icon_size()
+            .saturating_add(self.workspace_lrpad());
+        Some(launcher_span_for(
+            clock,
+            self.scaled_px(LAUNCHER_GAP),
+            cell,
+        ))
     }
 
     fn caps_icon_size(&self) -> u32 {
@@ -864,6 +890,30 @@ impl Bar {
             }
         }
 
+        // Launcher button, just right of the clock. It follows the clock's
+        // free-space rule so it never overlaps the tray or the status icons.
+        if let Some((lx, lw)) = self.launcher_span(full_width, clock_text) {
+            let fits = lx >= x
+                && lx.saturating_add(lw as i32) <= right_limit
+                && lx.saturating_add(lw as i32) <= width as i32;
+            if fits {
+                let size = self.launcher_icon_size();
+                if let Some(icon) = LAUNCHER_ICON.chars().next() {
+                    wfont.draw_icon_fitted(
+                        &mut pixels,
+                        width,
+                        height,
+                        lx.saturating_add((wlrpad / 2) as i32),
+                        clock_icon_y(height, size),
+                        size,
+                        size,
+                        icon,
+                        c.sel_fg,
+                    );
+                }
+            }
+        }
+
         if let Some((ox, ow)) = overline {
             FontSet::fill_rect(
                 &mut pixels,
@@ -1068,6 +1118,18 @@ mod tests {
         assert_eq!(clock_overline_width_scaled(40, 14, 10), 14 + 10 + 40);
         assert_eq!(CAPS_ICON.chars().count(), 1);
         assert_eq!(CAPS_UNLOCK_ICON.chars().count(), 1);
+    }
+
+    #[test]
+    fn launcher_sits_a_fixed_gap_right_of_the_clock() {
+        // Clock occupies 900..1020; 10 px gap; a 32 px cell.
+        assert_eq!(launcher_span_for((900, 120), 10, 32), (1030, 32));
+        assert_eq!(launcher_span_for((0, 0), 10, 32), (10, 32));
+        assert_eq!(LAUNCHER_ICON.chars().count(), 1);
+        assert_eq!(LAUNCHER_GAP, 10);
+        // Never overflows.
+        let far = launcher_span_for((i32::MAX, u32::MAX), u32::MAX, 32);
+        assert_eq!(far.0, i32::MAX);
     }
 
     #[test]
