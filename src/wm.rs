@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use slab::Slab;
@@ -154,15 +154,10 @@ pub struct Wm {
     /// Whether RandR is usable for monitor discovery. Cached at startup so a
     /// transient protocol error cannot make monitors disappear on refresh.
     randr: bool,
-    /// Child processes spawned by key bindings; reaped by the event loop.
-    children: Vec<Child>,
     /// Only one built-in popup may own the keyboard/pointer grabs at a time.
     popup_child: Option<(PopupKind, Child)>,
     /// Bar icon that opened the active popup, and the monitor it sits on.
     active_popup: Option<(usize, PopupAnchor)>,
-    /// Reaping calls `try_wait` for every tracked child, so it is throttled
-    /// instead of running on every X event.
-    last_reap: Instant,
     /// Events that arrived while a pointer grab was active. The nested grab
     /// loop consumes motion/release events and defers everything else so the
     /// main dispatch loop still sees it.
@@ -342,10 +337,8 @@ impl Wm {
             wm_check,
             running: true,
             randr,
-            children: Vec::new(),
             popup_child: None,
             active_popup: None,
-            last_reap: Instant::now(),
             deferred_events: VecDeque::new(),
             popup_grab: false,
             restoring: false,
@@ -550,15 +543,13 @@ impl Wm {
             };
             event::dispatch(self, evt);
             self.poll_popup_child();
-            self.reap_children();
             let _ = self.conn.flush();
         }
         Ok(())
     }
 
     /// The popup is short-lived, so checking it once per event is cheap and
-    /// lets the bar overline disappear as soon as the popup closes. Long-lived
-    /// children are still reaped on the slower schedule below.
+    /// lets the bar overline disappear as soon as the popup closes.
     fn poll_popup_child(&mut self) {
         let Some((_, child)) = self.popup_child.as_mut() else {
             return;
@@ -582,23 +573,23 @@ impl Wm {
         }
     }
 
-    fn reap_children(&mut self) {
-        // Long-lived children (terminals, panels) would otherwise cost a
-        // `waitpid` syscall on every X event for the whole session.
-        if self.last_reap.elapsed() < Duration::from_secs(1) {
-            return;
-        }
-        self.last_reap = Instant::now();
-        self.children.retain_mut(|child| match child.try_wait() {
-            Ok(Some(_)) => false,
-            Ok(None) => true,
-            Err(error) => {
-                tracing::warn!("could not inspect child process state: {error}; stopping it");
-                let _ = child.kill();
+    /// Hand a launched program to a thread that waits for it.
+    ///
+    /// The event loop blocks in `wait_for_event` while nothing happens, so
+    /// reaping children from it left every exited program (a closed terminal,
+    /// a finished command) a zombie until the next X event arrived. A thread
+    /// parked in `waitpid` reaps each child the moment it exits and costs
+    /// nothing while it runs.
+    fn track_child(mut child: Child) {
+        let pid = child.id();
+        if let Err(error) = std::thread::Builder::new()
+            .name("dwm-rs-reaper".into())
+            .spawn(move || {
                 let _ = child.wait();
-                false
-            }
-        });
+            })
+        {
+            tracing::warn!("could not start a reaper for child {pid}: {error}");
+        }
     }
 
     /// Terminate the active built-in popup and wait for it to release its X11
@@ -2270,7 +2261,7 @@ impl Wm {
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(child) => self.children.push(child),
+            Ok(child) => Self::track_child(child),
             Err(e) => tracing::error!("failed to spawn {:?}: {e}", argv[0]),
         }
     }
@@ -2411,7 +2402,7 @@ impl Wm {
             .stderr(Stdio::inherit())
             .spawn()
         {
-            Ok(child) => self.children.push(child),
+            Ok(child) => Self::track_child(child),
             Err(e) => tracing::error!("failed to open applications menu: {e}"),
         }
     }
