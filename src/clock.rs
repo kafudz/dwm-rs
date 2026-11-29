@@ -125,7 +125,9 @@ fn local_offset_secs() -> i64 {
             return offset;
         }
     }
-    let offset = read_utc_offset().or(cached.map(|(_, offset)| offset)).unwrap_or(0);
+    let offset = read_utc_offset()
+        .or(cached.map(|(_, offset)| offset))
+        .unwrap_or(0);
     *OFFSET_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), offset));
     offset
 }
@@ -145,8 +147,7 @@ fn format_local(local_secs: i64) -> (String, String) {
 
     const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
 
     let time_str = format!("{hour:02}:{minute:02}");

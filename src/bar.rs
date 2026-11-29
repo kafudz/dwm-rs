@@ -27,8 +27,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
 use crate::clock::{
-    clock_text_parts, CAPS_ICON, CAPS_ICON_SIZE, CAPS_UNLOCK_ICON, CLOCK_ICON,
-    CLOCK_ICON_GAP, CLOCK_ICON_SIZE, LAUNCHER_GAP, LAUNCHER_ICON, LAUNCHER_ICON_SIZE,
+    clock_text_parts, CAPS_ICON, CAPS_ICON_SIZE, CAPS_UNLOCK_ICON, CLOCK_ICON, CLOCK_ICON_GAP,
+    CLOCK_ICON_SIZE, LAUNCHER_GAP, LAUNCHER_ICON, LAUNCHER_ICON_SIZE,
 };
 use crate::config::Config;
 use crate::font::{dpi_scale, FontSet};
@@ -44,7 +44,7 @@ pub const STATUS_GAP: u32 = 6;
 /// Side length of one compact status icon cell at 96 DPI, in pixels.
 const STATUS_ICON_BOX: u32 = 14;
 /// Spacing between adjacent status/system icon cells at 96 DPI.
-const STATUS_ICON_GAP: u32 = 5;
+const STATUS_ICON_GAP: u32 = 20;
 /// Small leading inset before the status/system icon cluster at 96 DPI.
 const STATUS_ICON_LEFT_PAD: u32 = 2;
 /// Right inset after the power button, the last icon in the cluster, at 96 DPI.
@@ -252,7 +252,12 @@ impl Bar {
         let layout_font = if config.layout_font.is_empty() || config.layout_font == config.font {
             None
         } else {
-            Some(FontSet::load_with_dpi(config.layout_font, None, dpi, false)?)
+            Some(FontSet::load_with_dpi(
+                config.layout_font,
+                None,
+                dpi,
+                false,
+            )?)
         };
 
         // Upstream uses the configured height verbatim (scaled by DPI); zero
@@ -392,11 +397,7 @@ impl Bar {
         let cell = self
             .launcher_icon_size()
             .saturating_add(self.workspace_lrpad());
-        Some(launcher_span_for(
-            clock,
-            self.scaled_px(LAUNCHER_GAP),
-            cell,
-        ))
+        Some(launcher_span_for(clock, self.scaled_px(LAUNCHER_GAP), cell))
     }
 
     fn caps_icon_size(&self) -> u32 {
@@ -1110,7 +1111,7 @@ mod tests {
     #[test]
     fn status_icon_geometry_matches_compact_bar_spec() {
         assert_eq!(STATUS_ICON_BOX, 14);
-        assert_eq!(STATUS_ICON_GAP, 5);
+        assert_eq!(STATUS_ICON_GAP, 20);
         assert_eq!(STATUS_ICON_LEFT_PAD, 2);
         assert_eq!(STATUS_ICON_RIGHT_PAD, 10);
     }
