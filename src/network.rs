@@ -80,6 +80,8 @@ const DANGER: u32 = 0x00d0_5050;
 /// Size of the Bluetooth on/off switch drawn at the right of its heading.
 const SWITCH_W: u32 = 38;
 const SWITCH_H: u32 = 20;
+/// Time for NetworkManager to publish scan results after the radio comes on.
+const WIFI_TOGGLE_SETTLE: Duration = Duration::from_millis(1200);
 const BT_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const ICON_COL: u32 = 34;
 /// Space kept between the left-hand text and the right-aligned detail.
@@ -3590,6 +3592,15 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             if let Err(err) = run_wifi_toggle(enabled) {
                 report_action_error("Wi-Fi", err);
             }
+            // Flipping the switch must not dismiss the popup: reopen it with
+            // the new radio state. After enabling, give NetworkManager a
+            // moment to list networks.
+            let _ = conn.destroy_window(window);
+            let _ = conn.flush();
+            if enabled {
+                thread::sleep(WIFI_TOGGLE_SETTLE);
+            }
+            return run(mode, invocation);
         }
         Some(PopupAction::ConnectWifi(ssid)) => {
             // Close the network popup first; a password prompt replaces it.
