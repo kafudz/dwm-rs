@@ -81,7 +81,7 @@ const DANGER: u32 = 0x00d0_5050;
 const SWITCH_W: u32 = 38;
 const SWITCH_H: u32 = 20;
 /// Time for NetworkManager to publish scan results after the radio comes on.
-const WIFI_TOGGLE_SETTLE: Duration = Duration::from_millis(1200);
+const WIFI_TOGGLE_SETTLE: Duration = Duration::from_millis(600);
 const BT_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const ICON_COL: u32 = 34;
 /// Space kept between the left-hand text and the right-aligned detail.
@@ -1021,8 +1021,9 @@ enum PopupAction {
     BluetoothDevice(String),
     /// Forget (unpair) the device with this address.
     BluetoothForget(String),
-    /// The Bluetooth state changed while the popup was open: rebuild it.
-    BluetoothRefresh,
+    /// The data behind the popup (Bluetooth devices, Wi-Fi networks) changed
+    /// while it was open: rebuild and redraw it.
+    Refresh,
 }
 
 fn wifi_action_for_row(
@@ -1052,6 +1053,18 @@ fn checked_command(program: &str, args: &[&str]) -> Result<()> {
     } else {
         Err(anyhow!("{program} exited with status {status}"))
     }
+}
+
+/// Ask NetworkManager for a fresh scan without waiting for it; results show
+/// up in the next refresh of the popup.
+fn start_wifi_rescan() {
+    let _ = Command::new("nmcli")
+        .args(["device", "wifi", "rescan"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|mut child| thread::spawn(move || child.wait()));
 }
 
 fn run_wifi_toggle(enabled: bool) -> Result<()> {
@@ -2462,7 +2475,7 @@ fn popup_loop(
     panel: &mut Panel,
     root_depth: u8,
     mut watch: Option<WorkspaceWatch>,
-    bluetooth_changed: Option<&dyn Fn() -> bool>,
+    refresh_check: Option<&dyn Fn() -> bool>,
 ) -> Result<Option<PopupAction>> {
     let (tx0, tx1) = track_bounds(m);
     let icon_edge = (PAD + ICON_COL) as i32;
@@ -2486,7 +2499,7 @@ fn popup_loop(
         // The system popup has no controls that change the battery, so a
         // blocking wait would freeze its percentage while the charger is
         // plugged or unplugged. Poll sysfs between X events instead.
-        let event = if mode == PopupMode::Bluetooth {
+        let event = if refresh_check.is_some() {
             // Devices appear and connections finish while the popup is open;
             // poll between X events and rebuild when something changed.
             loop {
@@ -2495,8 +2508,8 @@ fn popup_loop(
                 }
                 if last_bt_poll.elapsed() >= BT_POLL_INTERVAL {
                     last_bt_poll = Instant::now();
-                    if bluetooth_changed.is_some_and(|changed| changed()) {
-                        return Ok(Some(PopupAction::BluetoothRefresh));
+                    if refresh_check.is_some_and(|changed| changed()) {
+                        return Ok(Some(PopupAction::Refresh));
                     }
                 }
                 thread::sleep(BATTERY_POLL_TICK);
@@ -3474,6 +3487,9 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         (devices, aps, panel, outputs)
     };
     let (mut devices, mut aps, mut panel, mut outputs) = read_data();
+    if mode == PopupMode::Network && panel.wifi_enabled == Some(true) {
+        start_wifi_rescan();
+    }
     let (conn, screen_num) = RustConnection::connect(None)?;
     let screen = conn
         .setup()
@@ -3561,6 +3577,12 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     )?;
     let result = loop {
         let watch = WorkspaceWatch::new(&conn, screen.root);
+        // Networks appear while the popup is open: poll, and redraw in place
+        // only when the rows would actually change.
+        let changed = || {
+            let (d, a, p, o) = read_data();
+            build_popup(mode, d.as_deref(), &a, p, &o) != lines
+        };
         let outcome = popup_loop(
             &conn,
             gc,
@@ -3575,17 +3597,23 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             &mut panel,
             screen.root_depth,
             watch,
-            None,
+            (mode == PopupMode::Network).then_some(&changed as &dyn Fn() -> bool),
         );
         // Flipping the Wi-Fi switch keeps the popup: apply it, re-read the
         // state, then resize and redraw the same window (no close and reopen).
-        if let Ok(Some(PopupAction::ToggleWifi(enabled))) = &outcome {
-            let enabled = *enabled;
-            if let Err(err) = run_wifi_toggle(enabled) {
-                report_action_error("Wi-Fi", err);
-            }
-            if enabled {
-                thread::sleep(WIFI_TOGGLE_SETTLE);
+        let toggled = match &outcome {
+            Ok(Some(PopupAction::ToggleWifi(enabled))) => Some(*enabled),
+            _ => None,
+        };
+        if toggled.is_some() || matches!(&outcome, Ok(Some(PopupAction::Refresh))) {
+            if let Some(enabled) = toggled {
+                if let Err(err) = run_wifi_toggle(enabled) {
+                    report_action_error("Wi-Fi", err);
+                }
+                if enabled {
+                    start_wifi_rescan();
+                    thread::sleep(WIFI_TOGGLE_SETTLE);
+                }
             }
             (devices, aps, panel, outputs) = read_data();
             lines = build_popup(mode, devices.as_deref(), &aps, panel, &outputs);
@@ -3687,7 +3715,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             | PopupAction::BluetoothScan
             | PopupAction::BluetoothDevice(_)
             | PopupAction::BluetoothForget(_)
-            | PopupAction::BluetoothRefresh
+            | PopupAction::Refresh
             | PopupAction::ToggleWifi(_),
         )
         | None => {}
