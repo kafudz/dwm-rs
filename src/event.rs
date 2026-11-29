@@ -369,7 +369,6 @@ fn handle_button(
                     region = match wm.status_icon_at(idx, x) {
                         Some(StatusIcon::Bluetooth) => Click::Bluetooth,
                         Some(StatusIcon::Volume) => Click::Volume,
-                        Some(StatusIcon::Brightness) => Click::Brightness,
                         Some(StatusIcon::Battery) => Click::Battery,
                         Some(StatusIcon::Power) => Click::Power,
                         _ => Click::Network,

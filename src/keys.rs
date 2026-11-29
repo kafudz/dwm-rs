@@ -122,8 +122,6 @@ pub enum Action {
     Network,
     /// Open the volume slider popup.
     Volume,
-    /// Open the brightness slider popup.
-    Brightness,
     /// Open the battery popup.
     Battery,
     /// Open the system popup with power/session actions.
@@ -174,8 +172,6 @@ pub enum Click {
     Network,
     /// The volume icon in the status cluster.
     Volume,
-    /// The brightness icon in the status cluster.
-    Brightness,
     /// The battery icon in the status cluster.
     Battery,
     /// The power/session button at the right of the status icon cluster.

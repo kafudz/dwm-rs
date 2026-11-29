@@ -123,8 +123,7 @@ enum PopupKind {
     Bluetooth,
     Network,
     Volume,
-    Brightness,
-    /// Battery and power/session buttons.
+    /// Brightness, battery and power/session buttons.
     System,
 }
 
@@ -2305,15 +2304,6 @@ impl Wm {
         self.spawn_status_popup(PopupKind::Volume, "--volume", StatusIcon::Volume);
     }
 
-    /// Brightness slider.
-    pub fn spawn_brightness(&mut self) {
-        self.spawn_status_popup(
-            PopupKind::Brightness,
-            "--brightness",
-            StatusIcon::Brightness,
-        );
-    }
-
     /// Battery level and power/session actions, below the battery icon.
     pub fn spawn_battery(&mut self) {
         self.spawn_status_popup(PopupKind::System, "--system", StatusIcon::Battery);
@@ -2432,7 +2422,6 @@ impl Wm {
             Action::Bluetooth => self.spawn_bluetooth(),
             Action::Network => self.spawn_network(),
             Action::Volume => self.spawn_volume(),
-            Action::Brightness => self.spawn_brightness(),
             Action::Battery => self.spawn_battery(),
             Action::Power => self.spawn_power(),
             Action::ToggleBar => self.toggle_bar(),

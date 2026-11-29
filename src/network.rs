@@ -6,7 +6,7 @@
 //! the clock/network ticker thread polls it and publishes the label on the
 //! root window. Each status icon opens its own popup, a short-lived child like
 //! the menu and the calendar: `dwm-rs --network` (status, Wi-Fi, connection
-//! editor), `--volume`, `--brightness`, `--bluetooth`, and `--system`
+//! editor), `--volume`, `--bluetooth`, and `--system` (brightness, battery and power)
 //! (battery and power buttons).
 
 use std::borrow::Cow;
@@ -792,10 +792,6 @@ pub fn status_text() -> String {
         text.push_str("  ");
         text.push_str(volume_icon(volume));
     }
-    if read_brightness().is_some() {
-        text.push_str("  ");
-        text.push_str(ICON_BRIGHT);
-    }
     if let Some(battery) = read_battery() {
         text.push_str("  ");
         text.push_str(battery_icon(battery));
@@ -1214,7 +1210,6 @@ fn short_state(state: &str) -> &str {
 pub enum PopupMode {
     Network,
     Volume,
-    Brightness,
     System,
     Bluetooth,
 }
@@ -1604,18 +1599,14 @@ fn build_popup(
                 lines.push(line(Kind::Dim, "", "Volume control unavailable (pactl)"));
             }
         }
-        PopupMode::Brightness => {
-            push_brightness(&mut lines, panel);
-            if lines.is_empty() {
-                lines.push(line(Kind::Dim, "", "No backlight found (brightnessctl)"));
-            }
-        }
         PopupMode::Bluetooth => {
             lines.push(line(Kind::Dim, "", "Bluetooth unavailable"));
         }
         PopupMode::System => {
+            push_brightness(&mut lines, panel);
+            let before_battery = lines.len();
             push_battery(&mut lines, panel);
-            if lines.is_empty() {
+            if lines.len() == before_battery {
                 lines.push(line(Kind::Dim, "", "No battery found"));
             }
             push_power(&mut lines);
@@ -1629,7 +1620,6 @@ pub enum StatusIcon {
     Bluetooth,
     Network,
     Volume,
-    Brightness,
     Battery,
     Power,
 }
@@ -1655,8 +1645,6 @@ pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
         .any(|i| is(i))
     {
         Some(StatusIcon::Volume)
-    } else if is(ICON_BRIGHT) {
-        Some(StatusIcon::Brightness)
     } else if BATTERY_LEVELS
         .iter()
         .chain(BATTERY_CHARGING.iter())
@@ -3230,7 +3218,6 @@ pub fn parse_cli(args: &[String]) -> Option<Result<(PopupMode, CalendarInvocatio
     let mode = match args.first().map(String::as_str)? {
         "--network" => PopupMode::Network,
         "--volume" => PopupMode::Volume,
-        "--brightness" => PopupMode::Brightness,
         "--system" => PopupMode::System,
         "--bluetooth" => PopupMode::Bluetooth,
         _ => return None,
@@ -3249,7 +3236,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     let read_data: Arc<dyn Fn() -> PopupData + Send + Sync> = Arc::new(move || {
         let want_network = mode == PopupMode::Network;
         let want_volume = mode == PopupMode::Volume;
-        let want_brightness = mode == PopupMode::Brightness;
+        let want_brightness = mode == PopupMode::System;
         let want_battery = mode == PopupMode::System;
         let (devices, wifi_enabled, mut aps, vol, mic, bright, battery, outputs) =
             thread::scope(|scope| {

@@ -1177,7 +1177,6 @@ mod tests {
         let text = format!("{ICON_WIFI} {ICON_VOL_MID}");
         assert_eq!(status_icon_index_for(&text, StatusIcon::Network), Some(0));
         assert_eq!(status_icon_index_for(&text, StatusIcon::Volume), Some(1));
-        assert_eq!(status_icon_index_for(&text, StatusIcon::Brightness), None);
     }
 
     #[test]
