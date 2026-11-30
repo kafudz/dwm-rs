@@ -67,3 +67,11 @@ that group layout rather than generating incorrect hitboxes.
 ### Structured status input hardening
 
 The versioned root-property decoder now accepts each locally configured module at most once and ignores unknown module names. It continues to take colors, alignment, and click actions exclusively from the local compile-time module configuration; the X property supplies display text only. This prevents duplicate records from creating duplicate visual modules or ambiguous click targets.
+
+
+### Per-module enable/disable switch
+
+Each `ModuleSpec` now has an `enabled` boolean. Set it to `false` to disable a
+module while preserving its configuration for later. Disabled modules are
+skipped by the sampler and ignored by the structured root-property decoder,
+so they cannot be reintroduced by an external X11 property writer.

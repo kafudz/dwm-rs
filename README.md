@@ -65,7 +65,7 @@ MIT — see [LICENSE](LICENSE).
 ### Configurable status modules
 
 The Polybar-inspired status collector is configured in `src/modules.rs` via
-`MODULES`. Each `ModuleSpec` has a stable name, display icon/label, alignment
+`MODULES`. Each `ModuleSpec` has an `enabled` switch, stable name, display icon/label, alignment
 group (`Left`, `Center`, or `Right`), refresh interval, and module kind. Built-in
 CPU, memory, and battery collectors read `/proc` and `/sys` directly. `Script`
 modules accept an executable plus a literal argv list (no shell expansion), a
@@ -73,6 +73,7 @@ bounded timeout, and a 4 KiB stdout cap. For example:
 
 ```rust
 ModuleSpec {
+    enabled: true,
     name: "volume",
     icon: "VOL",
     alignment: Alignment::Right,
@@ -87,7 +88,7 @@ ModuleSpec {
 }
 ```
 
-A complete spec also supplies `foreground` and `background` RGB colors and an
+Set `enabled: false` to temporarily disable a module without deleting its configuration; disabled modules are neither sampled nor accepted from the X11 status property. A complete spec also supplies `foreground` and `background` RGB colors and an
 optional `click` binding. For example, add `click: Some(ModuleClick { button: 1,
 modifiers: 0, action: Action::Volume })` to open the built-in volume popup, or
 use `Action::Spawn(&["/usr/bin/notify-send", "clicked"])` for a custom

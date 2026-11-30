@@ -31,6 +31,8 @@ pub enum ModuleKind {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ModuleSpec {
+    /// Whether this module is active and published to the bar.
+    pub enabled: bool,
     pub name: &'static str,
     pub icon: &'static str,
     pub alignment: Alignment,
@@ -177,11 +179,11 @@ pub fn layout_modules(widths: &[u32], alignments: &[Alignment], left: i32, right
 /// Edit this list to configure the bar's modules, their icons, placement and
 /// refresh intervals. Script examples use absolute executable paths and argv.
 pub const MODULES: &[ModuleSpec] = &[
-    ModuleSpec { name: "cpu", icon: "CPU", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, click: None },
-    ModuleSpec { name: "memory", icon: "MEM", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, click: None },
-    ModuleSpec { name: "battery", icon: "BAT", alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, click: None },
+    ModuleSpec { enabled: true, name: "cpu", icon: "CPU", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, click: None },
+    ModuleSpec { enabled: true, name: "memory", icon: "MEM", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, click: None },
+    ModuleSpec { enabled: true, name: "battery", icon: "BAT", alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, click: None },
     // Example script module with a custom click action (no shell):
-    // ModuleSpec { name: "volume", icon: "VOL", alignment: Alignment::Right, interval: Duration::from_secs(3),
+    // ModuleSpec { enabled: true, name: "volume", icon: "VOL", alignment: Alignment::Right, interval: Duration::from_secs(3),
     //     kind: ModuleKind::Script { argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout_ms: 700 },
     //     foreground: 0xffffff, background: 0x303030,
     //     click: Some(ModuleClick { button: 1, modifiers: 0, action: Action::Volume }) },
@@ -216,7 +218,7 @@ pub fn decode_modules(wire: &str) -> Option<Vec<ModuleValue>> {
     let mut seen = vec![false; MODULES.len()];
     for line in body.lines().take(MODULES.len().saturating_mul(2)) {
         let Some((name, text)) = line.split_once('\t') else { continue };
-        let Some((index, spec)) = MODULES.iter().enumerate().find(|(_, spec)| spec.name == name) else { continue };
+        let Some((index, spec)) = MODULES.iter().enumerate().find(|(_, spec)| spec.name == name && spec.enabled) else { continue };
         if seen[index] { continue; }
         let text = sanitize_display_value(text);
         if text.is_empty() { continue; }
@@ -267,6 +269,10 @@ impl Sampler {
         }
         let now = Instant::now();
         for (index, module) in MODULES.iter().enumerate() {
+            if !module.enabled {
+                self.last_values[index].clear();
+                continue;
+            }
             let due = self.last_sample[index]
                 .map(|last| now.saturating_duration_since(last) >= module.interval)
                 .unwrap_or(true);
@@ -287,7 +293,7 @@ impl Sampler {
         }
 
         MODULES.iter().zip(self.last_values.iter()).filter_map(|(module, value)| {
-            if value.is_empty() { return None; }
+            if !module.enabled || value.is_empty() { return None; }
             Some(ModuleValue {
                 name: module.name,
                 text: value.clone(),
