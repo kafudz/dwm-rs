@@ -354,9 +354,9 @@ fn handle_button(
                     region = Click::LayoutSymbol;
                 }
             } else {
-                // A tray before the network cluster overlays the full-width
-                // bar; a far-right tray shrinks the bar window.
-                let tray = if wm.config.systray_before_network {
+                // A centered or legacy before-status tray overlays the full
+                // bar; only the legacy far-right tray shrinks the bar window.
+                let tray = if wm.config.systray_centered || wm.config.systray_before_network {
                     0
                 } else {
                     wm.systray_width_for(idx)
@@ -390,31 +390,54 @@ fn handle_button(
                     lx >= left_end && x >= lx && x < lx + lw as i32
                 }) {
                     region = Click::Launcher;
-                } else if let Some((cx, cw)) = wm
-                    .bar
-                    .clock_span(wm.monitors[idx].bar_width, &wm.clock_text)
-                {
-                    // Same free-space rule as the drawing code, so a click on
-                    // a tag, the layout symbol or the status never hits it.
-                    let cx_end = cx + cw as i32;
+                } else {
+                    // Match Bar::draw: the clock occupies the free interval
+                    // between the layout symbol/status cluster and any tray.
                     let tray_width = wm.systray_width_for(idx) as i32;
-                    let tray_left = if wm.config.systray_before_network && tray_width > 0 {
-                        let anchor = caps.map(|(cx, _)| cx).unwrap_or(barw - statusw - gap);
-                        anchor - tray_width - wm.bar.scaled_px(wm.config.systray_network_gap) as i32
-                    } else {
-                        barw - statusw - gap
-                    };
                     let free_right = barw - statusw - gap;
-                    let fits = |sx: i32, sw: u32| {
-                        let end = sx + sw as i32;
-                        sx >= left_end
-                            && end <= free_right
-                            && network.is_none_or(|(nx, _)| end <= nx)
-                            && caps.is_none_or(|(cx, _)| end <= cx)
-                            && end <= tray_left
+                    let mut clock_right = free_right;
+                    if let Some((nx, _)) = network {
+                        clock_right = clock_right.min(nx);
+                    }
+                    if let Some((caps_x, _)) = caps {
+                        clock_right = clock_right.min(caps_x);
+                    }
+                    if tray_width > 1 {
+                        let tray_gap = wm
+                            .bar
+                            .scaled_px(wm.config.systray_network_gap)
+                            as i32;
+                        let tray_left = if wm.config.systray_centered {
+                            (wm.monitors[idx]
+                                .bar_width
+                                .saturating_sub(tray_width as u32)
+                                / 2) as i32
+                        } else if wm.config.systray_before_network {
+                            let anchor = caps.map(|(cx, _)| cx).unwrap_or(free_right);
+                            anchor - tray_width - tray_gap
+                        } else {
+                            free_right
+                        };
+                        if wm.config.systray_centered || wm.config.systray_before_network {
+                            clock_right = clock_right.min(tray_left - tray_gap);
+                        }
+                    }
+                    let span = if wm.config.systray_centered && tray_width > 1 {
+                        wm.bar.clock_span_in_region(left_end, clock_right, &wm.clock_text)
+                    } else {
+                        wm.bar
+                            .clock_span(wm.monitors[idx].bar_width, &wm.clock_text)
+                            .filter(|(sx, sw)| {
+                                *sx >= left_end
+                                    && sx.saturating_add(*sw as i32) <= clock_right
+                                    && sx.saturating_add(*sw as i32) <= barw
+                            })
                     };
-                    if fits(cx, cw) && x >= cx && x < cx_end {
-                        region = Click::Clock;
+                    if let Some((cx, cw)) = span {
+                        let cx_end = cx.saturating_add(cw as i32);
+                        if x >= cx && x < cx_end {
+                            region = Click::Clock;
+                        }
                     }
                 }
             }

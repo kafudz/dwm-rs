@@ -85,13 +85,16 @@ pub struct Config {
     pub show_systray: bool,
     /// `None` means "follow the selected monitor"; `Some(n)` pins to monitor n.
     pub systray_pinning: Option<usize>,
-    /// Place the tray immediately before the right-side network icon cluster.
-    /// When false, pin the tray to the far right and shrink the bar window.
+    /// Center the system tray horizontally within its monitor's bar.
+    /// When false, use the legacy systray_before_network/far-right placement.
+    pub systray_centered: bool,
+    /// Legacy placement: place the tray immediately before the right-side
+    /// status controls when systray_centered is false.
     pub systray_before_network: bool,
     /// Internal spacing between tray icons and the tray window edges.
     pub systray_spacing: u32,
-    /// Gap between the systray and the Caps Lock icon right of it (which sits
-    /// just left of the network/system icon cluster).
+    /// Outer gap between the systray and nearby bar content (including the
+    /// clock when the tray is centered).
     pub systray_network_gap: u32,
     pub systray_icon_size: u32,
     pub systray_pinning_fail_first: bool,
@@ -376,6 +379,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     refresh_rate: 60,
     show_systray: true,
     systray_pinning: None,
+    systray_centered: true,
     systray_before_network: true,
     systray_spacing: 9,
     systray_network_gap: 9,
@@ -500,6 +504,7 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.workspace_font_size, None);
         assert_eq!(DEFAULT_CONFIG.layout_font, "Iosevka Nerd Font:size=16");
         assert_eq!(DEFAULT_CONFIG.systray_icon_size, 14);
+        assert!(DEFAULT_CONFIG.systray_centered);
         assert_eq!(DEFAULT_CONFIG.systray_spacing, 9);
         assert_eq!(DEFAULT_CONFIG.systray_network_gap, 9);
         assert_eq!(DEFAULT_CONFIG.rules.len(), 2);

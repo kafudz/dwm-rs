@@ -177,14 +177,14 @@ pub struct Wm {
     /// True while adopting windows that already existed at startup (a
     /// restart): they keep their workspace and position.
     restoring: bool,
-    /// Formatted local time drawn in the centre of every bar; refreshed once
-    /// a minute by [`Wm::update_clock`].
+    /// Formatted local time drawn in the available clock slot of every bar;
+    /// refreshed once a minute by [`Wm::update_clock`].
     pub clock_text: String,
     /// Mirrors the server's XKB Caps Lock state for the bar indicator.
     caps_lock: bool,
-    /// Network/volume/power labels drawn immediately right of the systray and
-    /// left of the status area; published by the ticker
-    /// thread, empty until the first poll.
+    /// Network/volume/power labels drawn in the right-side controls, left of
+    /// the external status area; published by the ticker thread, empty until
+    /// the first poll.
     pub network_text: String,
     /// Raw ticker property, retained to detect updates and support older WMs.
     system_text: String,
@@ -2223,7 +2223,11 @@ impl Wm {
     ) -> Option<Action> {
         let monitor = self.monitors.get(mon_idx)?;
         if mon_idx != self.focused_monitor || self.system_modules.is_empty() || self.status_width(mon_idx) == 0 { return None; }
-        let tray = if self.config.systray_before_network { 0 } else { self.systray_width_for(mon_idx) };
+        let tray = if self.config.systray_centered || self.config.systray_before_network {
+            0
+        } else {
+            self.systray_width_for(mon_idx)
+        };
         let bar_width = monitor.bar_width.saturating_sub(tray) as i32;
         let status_width = self.status_width(mon_idx).min(bar_width.max(0) as u32) as i32;
         let gap = self.bar.scaled_px(self.config.status_gap).min(bar_width.max(0) as u32) as i32;
@@ -2253,9 +2257,8 @@ impl Wm {
         ).map(|click| click.action)
     }
 
-    /// Box `(x, width)` of the status-label cluster on monitor `mon_idx`: right-aligned
-    /// immediately right of the tray and left of the status area. Mirrors the
-    /// geometry in `Bar::draw`, which also uses it to keep the clock clear.
+    /// Box `(x, width)` of the right-aligned status-label cluster on monitor
+    /// `mon_idx`, immediately left of the external status area.
     pub fn network_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
         if self.network_text.is_empty() {
             return None;
@@ -2265,8 +2268,7 @@ impl Wm {
     }
 
     /// Box `(x, width)` of the Caps Lock indicator on monitor `mon_idx`, leftmost
-    /// of the controls before the status-label cluster. The tray is placed before
-    /// it, and the clock stays clear of it. Mirrors `Bar::draw`.
+    /// of the controls before the status-label cluster. Mirrors `Bar::draw`.
     pub fn caps_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
         let status_x = self.status_x(mon_idx)?;
         Some(self.bar.caps_span(self.network_span(mon_idx), status_x))
@@ -2295,10 +2297,9 @@ impl Wm {
         } else {
             0
         };
-        // When enabled, the tray occupies the space immediately before the
-        // network cluster inside the full-width bar. Otherwise it is pinned to
-        // the far right, outside the shortened bar window.
-        let width = if self.config.systray_before_network {
+        // A centered or legacy before-status tray overlays the full-width bar.
+        // Only the legacy far-right mode shortens the bar window.
+        let width = if self.config.systray_centered || self.config.systray_before_network {
             full
         } else {
             full.saturating_sub(tray)
@@ -2850,7 +2851,8 @@ impl Wm {
         let (status_width, network_left) = match target {
             Some(idx) => (
                 self.status_width(idx),
-                // The tray sits before the Caps Lock icon.
+                // Used only by the legacy before-status placement; the
+                // default centered tray ignores this anchor.
                 self.caps_span(idx).map(|(x, _)| x),
             ),
             None => (self.status_width(self.focused_monitor), None),

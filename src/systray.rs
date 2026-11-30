@@ -74,10 +74,9 @@ fn tray_spacing(config: &Config) -> u32 {
 fn tray_network_gap(config: &Config) -> u32 {
     tray_scaled_px(config, config.systray_network_gap)
 }
-/// Left edge of the tray window in screen coordinates. By default the tray
-/// sits before the Caps Lock icon, which `network_left` is the left edge of (the
-/// Caps Lock icon is drawn just left of the network icon cluster). When that
-/// placement is disabled, the tray is pinned to the far right of the monitor.
+/// Left edge of the tray window in screen coordinates. The default is the
+/// horizontal monitor centre; legacy placement modes remain available when
+/// `systray_centered` is disabled.
 fn tray_x(
     mon: Rect,
     total: u32,
@@ -85,7 +84,15 @@ fn tray_x(
     network_left: Option<i32>,
     config: &Config,
 ) -> i32 {
-    let right = mon.x + mon.w as i32 - total as i32;
+    let total = total.min(mon.w);
+    if config.systray_centered {
+        let offset = mon.w.saturating_sub(total) / 2;
+        return mon.x.saturating_add(offset.min(i32::MAX as u32) as i32);
+    }
+    let right = mon
+        .x
+        .saturating_add(mon.w.min(i32::MAX as u32) as i32)
+        .saturating_sub(total.min(i32::MAX as u32) as i32);
     if !config.systray_before_network {
         return right.max(mon.x);
     }
@@ -613,11 +620,13 @@ impl Systray {
             return Ok(());
         }
 
+        let placement_status_width = if config.systray_centered { 0 } else { status_width };
+        let placement_network_left = if config.systray_centered { None } else { network_left };
         let signature = (
             target_idx.unwrap_or(usize::MAX),
             mon,
-            status_width,
-            network_left,
+            placement_status_width,
+            placement_network_left,
             text_center_y,
             self.icons
                 .iter()
@@ -768,24 +777,36 @@ mod tests {
     }
 
     #[test]
-    fn tray_sits_before_the_caps_lock_icon_with_configured_gap() {
+    fn tray_is_centered_on_the_monitor_by_default() {
         let config = &crate::config::DEFAULT_CONFIG;
         let mon = Rect::new(0, 0, 1920, 32);
-        let x = tray_x(mon, 64, 40, Some(1200), config);
-        assert_eq!(x, 1200 - 64 - config.systray_network_gap as i32);
-        // With no network cluster, place the tray immediately before the
-        // status area instead of leaving it floating beside the clock.
+        assert_eq!(tray_x(mon, 64, 40, Some(1200), config), 928);
+        assert_eq!(tray_x(mon, 65, 40, None, config), 927);
+
+        let offset_monitor = Rect::new(100, 0, 1001, 32);
+        assert_eq!(tray_x(offset_monitor, 64, 40, Some(1200), config), 568);
+    }
+
+    #[test]
+    fn tray_keeps_legacy_before_status_placement_when_centering_is_disabled() {
+        let mut config = crate::config::DEFAULT_CONFIG;
+        config.systray_centered = false;
+        let mon = Rect::new(0, 0, 1920, 32);
         assert_eq!(
-            tray_x(mon, 64, 40, None, config),
+            tray_x(mon, 64, 40, Some(1200), &config),
+            1200 - 64 - config.systray_network_gap as i32
+        );
+        assert_eq!(
+            tray_x(mon, 64, 40, None, &config),
             1920 - 64 - 40 - config.status_gap as i32 - config.systray_network_gap as i32
         );
-        // If the requested position would leave the monitor, clamp to its edge.
-        assert_eq!(tray_x(mon, 64, 40, Some(10), config), 0);
+        assert_eq!(tray_x(mon, 64, 40, Some(10), &config), 0);
     }
 
     #[test]
     fn tray_stays_at_the_far_right_when_before_network_is_disabled() {
         let mut config = crate::config::DEFAULT_CONFIG;
+        config.systray_centered = false;
         config.systray_before_network = false;
         let mon = Rect::new(100, 0, 1000, 32);
         assert_eq!(tray_x(mon, 50, 30, Some(450), &config), 100 + 1000 - 50);

@@ -18,9 +18,9 @@ pub const CAPS_ICON: &str = "\u{f141e}";
 pub const CAPS_UNLOCK_ICON: &str = "\u{f09c}";
 
 /// Preferred square layout/hit-test cell for the centered clock icon at 96 DPI.
-pub const CLOCK_ICON_SIZE: u32 = 20;
+pub const CLOCK_ICON_SIZE: u32 = 16;
 pub const CLOCK_ICON_GAP: u32 = 6;
-pub const CAPS_ICON_SIZE: u32 = 18;
+pub const CAPS_ICON_SIZE: u32 = 16;
 /// Visible space between the launcher icon and the first network icon, which
 /// is drawn to its right.
 pub const LAUNCHER_NETWORK_GAP: u32 = 9;
@@ -29,7 +29,7 @@ pub const LAUNCHER_NETWORK_GAP: u32 = 9;
 /// the Caps Lock status icon.
 pub const LAUNCHER_ICON: &str = "\u{f0349}";
 /// Preferred square layout/hit-test cell for the launcher icon at 96 DPI.
-pub const LAUNCHER_ICON_SIZE: u32 = 20;
+pub const LAUNCHER_ICON_SIZE: u32 = 16;
 /// Visible space between the Caps Lock icon and the launcher icon.
 pub const LAUNCHER_GAP: u32 = 9;
 
