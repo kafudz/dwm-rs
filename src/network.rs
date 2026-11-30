@@ -822,10 +822,6 @@ pub fn status_text() -> String {
         text.push_str("  ");
         text.push_str(battery_icon(battery));
     }
-    if let Some(bluetooth) = bluetooth::read_bar_status() {
-        text.push_str("  ");
-        text.push_str(bluetooth.icon());
-    }
     text
 }
 

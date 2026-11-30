@@ -376,7 +376,7 @@ pub const MODULES: &[ModuleSpec] = &[
     ModuleSpec { enabled: true, name: "cpu", icon: "CPU", order: 10, priority: 20, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, warning_at: Some(70), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
     ModuleSpec { enabled: true, name: "memory", icon: "MEM", order: 20, priority: 30, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, warning_at: Some(75), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
     ModuleSpec { enabled: true, name: "battery", icon: "BAT", order: 30, priority: 100, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, warning_at: Some(30), critical_at: Some(15), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::LowerIsWorse, click: None },
-    ModuleSpec { enabled: true, name: "network", icon: "NET", order: 40, priority: 70, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Network { interface: None }, foreground: 0x5fafff, background: 0x202020, warning_at: None, critical_at: None, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "network", icon: "", order: 40, priority: 70, format: "{value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Network { interface: None }, foreground: 0x5fafff, background: 0x202020, warning_at: None, critical_at: None, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
     // Example script module with a custom click action (no shell):
     // ModuleSpec { enabled: true, name: "volume", icon: "VOL", order: 50, priority: 50, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(3),
     //     kind: ModuleKind::Script { argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout_ms: 700 },
@@ -805,6 +805,16 @@ mod tests {
     fn module_templates_support_name_icon_and_value_tokens() {
         let spec = ModuleSpec { format: "[{name}] {icon}={value}", ..MODULES[0] };
         assert_eq!(format_module_text(&spec, "42%"), "[cpu] CPU=42%");
+    }
+
+    #[test]
+    fn network_module_shows_rates_without_a_text_label() {
+        let network = MODULES.iter().find(|module| module.name == "network").unwrap();
+        assert_eq!(network.icon, "");
+        assert_eq!(
+            render_module_value(network, Some("↓10 KiB/s ↑2 KiB/s")).as_deref(),
+            Some("↓10 KiB/s ↑2 KiB/s"),
+        );
     }
 
     #[test]
