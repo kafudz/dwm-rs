@@ -27,8 +27,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
 use crate::clock::{
-    clock_text_parts, CAPS_ICON, CAPS_ICON_GAP, CAPS_ICON_SIZE, CAPS_UNLOCK_ICON, CLOCK_ICON, CLOCK_ICON_GAP,
-    CLOCK_ICON_SIZE, LAUNCHER_GAP, LAUNCHER_ICON, LAUNCHER_ICON_SIZE,
+    clock_text_parts, CAPS_ICON, CAPS_ICON_GAP, CAPS_ICON_SIZE, CAPS_UNLOCK_ICON, CLOCK_ICON,
+    CLOCK_ICON_GAP, CLOCK_ICON_SIZE, LAUNCHER_GAP, LAUNCHER_ICON, LAUNCHER_ICON_SIZE,
 };
 use crate::config::Config;
 use crate::font::{dpi_scale, FontSet};

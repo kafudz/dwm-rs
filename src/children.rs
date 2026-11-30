@@ -105,7 +105,10 @@ pub fn reap_in_background(mut pids: Vec<u32>) {
 pub fn adopt_inherited_children() {
     let children = children_of(std::process::id());
     if !children.is_empty() {
-        tracing::info!("reaping {} inherited child process(es): {children:?}", children.len());
+        tracing::info!(
+            "reaping {} inherited child process(es): {children:?}",
+            children.len()
+        );
         reap_in_background(children);
     }
 }
@@ -116,7 +119,8 @@ mod tests {
 
     #[test]
     fn parses_stat_lines() {
-        let stat = "339207 (st) Z 663 339207 339207 34817 339207 4228108 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0";
+        let stat =
+            "339207 (st) Z 663 339207 339207 34817 339207 4228108 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0";
         assert_eq!(parse_stat(stat), Some((339207, 663)));
     }
 
@@ -139,7 +143,11 @@ mod tests {
             .spawn()
             .expect("spawn sleep");
         let kids = children_of(std::process::id());
-        assert!(kids.contains(&child.id()), "{kids:?} should contain {}", child.id());
+        assert!(
+            kids.contains(&child.id()),
+            "{kids:?} should contain {}",
+            child.id()
+        );
         assert!(!kids.contains(&std::process::id()));
         let _ = child.kill();
         let _ = child.wait();

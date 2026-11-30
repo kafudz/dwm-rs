@@ -131,7 +131,6 @@ fn watch_caps_lock(conn: &RustConnection) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PopupKind {
     Calendar,
-    Bluetooth,
     Network,
     Volume,
     /// Brightness and battery.
@@ -684,9 +683,7 @@ impl Wm {
         if let Some(sender) = sender {
             if let Err(mpsc::SendError(mut child)) = sender.send(child) {
                 let pid = child.id();
-                tracing::warn!(
-                    "child reaper stopped before child {pid} was queued; waiting here"
-                );
+                tracing::warn!("child reaper stopped before child {pid} was queued; waiting here");
                 let _ = child.wait();
             }
         } else {
@@ -2386,11 +2383,6 @@ impl Wm {
         self.spawn_popup(kind, flag, anchor, PopupAnchor::Status(icon));
     }
 
-    /// Bluetooth switch, paired and nearby devices, below the Bluetooth icon.
-    pub fn spawn_bluetooth(&mut self) {
-        self.spawn_status_popup(PopupKind::Bluetooth, "--bluetooth", StatusIcon::Bluetooth);
-    }
-
     /// Network status, Wi-Fi networks and the connection editor.
     pub fn spawn_network(&mut self) {
         self.spawn_status_popup(PopupKind::Network, "--network", StatusIcon::Network);
@@ -2516,7 +2508,6 @@ impl Wm {
             Action::Spawn(argv) => self.spawn(argv),
             Action::Menu(mode) => self.spawn_menu(mode),
             Action::Calendar => self.spawn_calendar(),
-            Action::Bluetooth => self.spawn_bluetooth(),
             Action::Network => self.spawn_network(),
             Action::Volume => self.spawn_volume(),
             Action::Battery => self.spawn_battery(),

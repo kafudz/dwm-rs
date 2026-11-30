@@ -13,8 +13,7 @@ use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitStatus, Output as ProcessOutput, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -203,9 +202,7 @@ pub(crate) fn output_with_timeout(
             continue;
         }
 
-        if stdout_close_deadline.is_some_and(|close_deadline| {
-            Instant::now() >= close_deadline
-        }) {
+        if stdout_close_deadline.is_some_and(|close_deadline| Instant::now() >= close_deadline) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "command stdout pipe stayed open after the command exited",
@@ -816,10 +813,6 @@ pub fn status_text() -> String {
         None => sysfs_summary(),
     };
     let mut text = String::new();
-    if let Some(bt) = bluetooth::status_icon() {
-        text.push_str(bt);
-        text.push_str("  ");
-    }
     text.push_str(icon);
     if let Some(volume) = read_volume() {
         text.push_str("  ");
@@ -860,6 +853,7 @@ enum Kind {
     BluetoothHeader,
     BtDevice,
     BtDeviceActive,
+    BluetoothScan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1260,7 +1254,6 @@ pub enum PopupMode {
     System,
     /// Power and session buttons.
     Power,
-    Bluetooth,
 }
 
 fn push_volume(lines: &mut Vec<Line>, panel: Panel) {
@@ -1636,10 +1629,16 @@ fn build_popup(
     aps: &[AccessPoint],
     panel: Panel,
     outputs: &[Output],
+    bluetooth: Option<&BtState>,
+    pending: Option<&PendingOp>,
 ) -> Vec<Line> {
     let mut lines = Vec::new();
     match mode {
-        PopupMode::Network => push_network(&mut lines, devices, aps, panel),
+        PopupMode::Network => {
+            push_network(&mut lines, devices, aps, panel);
+            // Bluetooth sits below Wi-Fi and the connection options.
+            lines.extend(build_bluetooth_lines(bluetooth, pending));
+        }
         PopupMode::Volume => {
             push_volume(&mut lines, panel);
             push_microphone(&mut lines, panel);
@@ -1647,9 +1646,6 @@ fn build_popup(
             if lines.is_empty() {
                 lines.push(line(Kind::Dim, "", "Volume control unavailable (pactl)"));
             }
-        }
-        PopupMode::Bluetooth => {
-            lines.push(line(Kind::Dim, "", "Bluetooth unavailable"));
         }
         PopupMode::System => {
             push_brightness(&mut lines, panel);
@@ -1666,7 +1662,6 @@ fn build_popup(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusIcon {
-    Bluetooth,
     Network,
     Volume,
     Battery,
@@ -1675,16 +1670,7 @@ pub enum StatusIcon {
 
 pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
     let is = |icon: &str| icon.starts_with(c);
-    if [
-        bluetooth::ICON_BT,
-        bluetooth::ICON_BT_CONNECTED,
-        bluetooth::ICON_BT_OFF,
-    ]
-    .iter()
-    .any(|i| is(i))
-    {
-        Some(StatusIcon::Bluetooth)
-    } else if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE]
+    if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE]
         .iter()
         .any(|i| is(i))
     {
@@ -1773,7 +1759,7 @@ impl Metrics {
             }
             let height = if is_track(l.kind) {
                 base.saturating_add(track_extra)
-            } else if l.kind == Kind::Action {
+            } else if matches!(l.kind, Kind::Action | Kind::BluetoothScan) {
                 base.saturating_add(action_extra)
             } else if l.kind == Kind::PowerButtons {
                 (font.height + pbtn_h_extra) * POWER_BUTTON_ROWS
@@ -2086,7 +2072,7 @@ fn draw(
             | Kind::BtDeviceActive
             | Kind::Active => colors.sel_fg,
             Kind::Dim | Kind::BatteryEstimate => dim,
-            Kind::Action => colors.sel_fg,
+            Kind::Action | Kind::BluetoothScan => colors.sel_fg,
             _ => colors.norm_fg,
         };
         if i > 0 && is_section_start(l.kind) {
@@ -2206,7 +2192,11 @@ fn draw(
             round_corners(&mut pixels, w, h, rx, top, row_w, rh, bg);
         } else if matches!(
             l.kind,
-            Kind::Action | Kind::WifiAccessPoint | Kind::Output | Kind::BtDevice
+            Kind::Action
+                | Kind::BluetoothScan
+                | Kind::WifiAccessPoint
+                | Kind::Output
+                | Kind::BtDevice
         ) {
             let row_w = w - 2 * (pad / 2);
             let rh = row_h.saturating_sub(6);
@@ -2429,9 +2419,7 @@ fn popup_loop(
                 let kind = row_index.and_then(|row| lines.get(row)).map(|l| l.kind);
                 match e.detail {
                     1 => match kind {
-                        Some(Kind::Action) if mode == PopupMode::Bluetooth => {
-                            return Ok(Some(PopupAction::BluetoothScan))
-                        }
+                        Some(Kind::BluetoothScan) => return Ok(Some(PopupAction::BluetoothScan)),
                         Some(Kind::Action) => return Ok(Some(PopupAction::EditConnections)),
                         Some(Kind::WifiHeader) => {
                             if let Some(enabled) = panel.wifi_enabled {
@@ -3000,12 +2988,9 @@ fn push_bt_device(lines: &mut Vec<Line>, d: &BtDevice, pending: Option<&PendingO
 }
 
 fn build_bluetooth_lines(state: Option<&BtState>, pending: Option<&PendingOp>) -> Vec<Line> {
+    // No adapter: the network popup simply has no Bluetooth section.
     let Some(state) = state else {
-        return vec![line(
-            Kind::Dim,
-            bluetooth::ICON_BT_OFF,
-            "No Bluetooth adapter found (bluetoothctl)",
-        )];
+        return Vec::new();
     };
     let mut lines = Vec::new();
     let icon = if !state.powered {
@@ -3045,7 +3030,7 @@ fn build_bluetooth_lines(state: Option<&BtState>, pending: Option<&PendingOp>) -
     if state.discovering {
         lines.push(line(Kind::Dim, ICON_SEARCH, "Scanning for devices..."));
     } else {
-        lines.push(line(Kind::Action, "", "Scan for devices"));
+        lines.push(line(Kind::BluetoothScan, "", "Scan for devices"));
     }
     if !paired.is_empty() {
         lines.push(line(Kind::Dim, "", "Right-click a device to forget it"));
@@ -3060,305 +3045,34 @@ fn stop_scan(scan: &mut Option<Child>) {
     }
 }
 
-struct BluetoothPollerStop(Arc<AtomicBool>);
-
-impl Drop for BluetoothPollerStop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-fn run_bluetooth(invocation: &CalendarInvocation) -> Result<()> {
-    // `bluetoothctl` can be slow while the adapter wakes up. Query it while the
-    // X connection and font are prepared, and map a placeholder window before
-    // waiting for the answer.
-    let state_thread = thread::Builder::new()
-        .name("dwm-rs-bluetooth-state".into())
-        .spawn(bluetooth::read_state)
-        .ok();
-    let (conn, screen_num) = RustConnection::connect(None)?;
-    let screen = conn
-        .setup()
-        .roots
-        .get(screen_num)
-        .cloned()
-        .ok_or_else(|| anyhow!("X screen {screen_num} missing from connection setup"))?;
-    let (screen_w, screen_h) = (
-        u32::from(screen.width_in_pixels),
-        u32::from(screen.height_in_pixels),
-    );
-    let area = invocation
-        .geometry
-        .unwrap_or_else(|| Rect::new(0, 0, screen_w, screen_h));
-    let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(ui_font_px(FONT_PX)))?;
-    let available_width = area.w.saturating_sub(ui_px(EDGE_GAP).saturating_mul(2));
-    let gc = conn.generate_id()?;
-    conn.create_gc(gc, screen.root, &CreateGCAux::new())?;
-    let map = keymap(&conn)?;
-
-    let pending = bluetooth::Pending::default();
-    let lines = vec![line(Kind::Dim, "", "Loading...")];
-    let m = Metrics::new(&font, &lines, available_width);
-    let (x, y) = popup_origin(
-        area,
-        invocation.bottom,
-        invocation.anchor_center,
-        &m,
-        screen_w,
-        screen_h,
-    );
-    let window = open_popup_window(&conn, &screen, x, y, m.width, m.height)?;
-    conn.flush()?;
-    if state_thread
-        .as_ref()
-        .is_some_and(|handle| !handle.is_finished())
-    {
-        draw(
-            &conn,
-            gc,
-            window,
-            &font,
-            &m,
-            &lines,
-            Panel::default(),
-            None,
-            screen.root_depth,
-        )?;
-        conn.flush()?;
-    }
-
-    let mut state = match state_thread {
-        Some(handle) => handle.join().ok().flatten(),
-        None => bluetooth::read_state(),
-    };
-
-    // Device enumeration can require many bluetoothctl/D-Bus round trips.
-    // Keep refreshes off the X11 event loop and retain at most one pending
-    // snapshot so a slow adapter cannot build an unbounded result queue.
-    let (state_tx, state_rx) = mpsc::sync_channel(1);
-    let poller_cancelled = Arc::new(AtomicBool::new(false));
-    let cancel_for_worker = Arc::clone(&poller_cancelled);
-    let state_poller = match thread::Builder::new()
-        .name("dwm-rs-bluetooth-poller".into())
-        .spawn(move || loop {
-            thread::sleep(BT_POLL_INTERVAL);
-            if cancel_for_worker.load(Ordering::Acquire) {
-                break;
-            }
-            if state_tx.send(bluetooth::read_state()).is_err() {
-                break;
-            }
-        })
-    {
-        Ok(worker) => Some(worker),
-        Err(error) => {
-            tracing::warn!("could not start Bluetooth state poller: {error}");
-            None
-        }
-    };
-    let state_poller_running = state_poller.is_some();
-    let _state_poller = state_poller;
-    let _poller_stop = BluetoothPollerStop(poller_cancelled);
-    let pending_state: Arc<Mutex<Option<Option<BtState>>>> = Arc::new(Mutex::new(None));
-
-    let mut scan: Option<Child> = None;
-    if state.as_ref().is_some_and(|s| s.powered) {
-        scan = bluetooth::start_scan().ok();
-    }
-    // Input aimed at the placeholder must not hit the real rows/buttons that
-    // are about to replace it.
-    for _ in 0..64 {
-        if conn.poll_for_event()?.is_none() {
-            break;
-        }
-    }
-    let session = PopupSession::acquire(
-        &conn,
-        window,
-        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON1_MOTION,
-    )?;
-    let mut popup: Option<(Window, PopupSession<'_>)> = Some((window, session));
-    loop {
-        let shown_pending = bluetooth::pending_op(&pending);
-        let lines = build_bluetooth_lines(state.as_ref(), shown_pending.as_ref());
-        let m = Metrics::new(&font, &lines, available_width);
-        let (x, y) = popup_origin(
-            area,
-            invocation.bottom,
-            invocation.anchor_center,
-            &m,
-            screen_w,
-            screen_h,
-        );
-        let window = match popup {
-            Some((window, _)) => {
-                conn.configure_window(
-                    window,
-                    &ConfigureWindowAux::new()
-                        .x(i32::from(x))
-                        .y(i32::from(y))
-                        .width(m.width.min(u32::from(u16::MAX)))
-                        .height(m.height.min(u32::from(u16::MAX))),
-                )?;
-                window
-            }
-            None => {
-                let window = open_popup_window(&conn, &screen, x, y, m.width, m.height)?;
-                let session = PopupSession::acquire(
-                    &conn,
-                    window,
-                    EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON1_MOTION,
-                )?;
-                popup = Some((window, session));
-                window
-            }
-        };
-        let watch = WorkspaceWatch::new(&conn, screen.root);
-        let mut panel = Panel::default();
-        let displayed_state = state.clone();
-        let pending_state_for_check = Arc::clone(&pending_state);
-        let changed = || {
-            // Consume only the newest snapshot. The synchronous popup loop
-            // never waits for bluetoothctl or spawns processes itself.
-            let mut latest_state = None;
-            while let Ok(next_state) = state_rx.try_recv() {
-                latest_state = Some(next_state);
-            }
-            if let Some(next_state) = latest_state {
-                *pending_state_for_check
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next_state);
-            }
-
-            let state_changed = pending_state_for_check
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .is_some_and(|next_state| next_state != &displayed_state);
-            let pending_changed = bluetooth::pending_op(&pending) != shown_pending;
-            state_changed || pending_changed
-        };
-        let action = popup_loop(
-            &conn,
-            gc,
-            window,
-            &font,
-            &map,
-            &m,
-            PopupMode::Bluetooth,
-            &lines,
-            &[],
-            None,
-            &mut panel,
-            screen.root_depth,
-            watch,
-            Some(&changed),
-        );
-        let action = action?;
-        let is_refresh = matches!(&action, Some(PopupAction::Refresh));
-        match action {
-            None => break,
-            Some(PopupAction::BluetoothToggle(on)) => {
-                stop_scan(&mut scan);
-                match bluetooth::set_power(on) {
-                    Ok(()) if on => scan = bluetooth::start_scan().ok(),
-                    Ok(()) => {}
-                    Err(err) => report_action_error("Bluetooth", err),
-                }
-            }
-            Some(PopupAction::BluetoothScan) => {
-                stop_scan(&mut scan);
-                scan = bluetooth::start_scan().ok();
-            }
-            Some(PopupAction::BluetoothForget(addr)) => {
-                if let Err(err) = bluetooth::forget(&addr) {
-                    report_action_error("Forget device", err);
-                }
-            }
-            Some(PopupAction::BluetoothDevice(addr)) => {
-                let device = state
-                    .as_ref()
-                    .and_then(|s| s.devices.iter().find(|d| d.addr == addr))
-                    .cloned();
-                if let Some(device) = device {
-                    stop_scan(&mut scan);
-                    if device.connected {
-                        bluetooth::spawn_op(
-                            &pending,
-                            addr,
-                            "Disconnecting...",
-                            "Bluetooth disconnect",
-                            bluetooth::disconnect,
-                        );
-                    } else if device.paired {
-                        bluetooth::spawn_op(
-                            &pending,
-                            addr,
-                            "Connecting...",
-                            "Bluetooth connect",
-                            bluetooth::connect,
-                        );
-                    } else {
-                        bluetooth::spawn_op(
-                            &pending,
-                            addr,
-                            "Pairing...",
-                            "Bluetooth pairing",
-                            bluetooth::pair_and_connect,
-                        );
-                    }
-                }
-            }
-            Some(PopupAction::Refresh) => {
-                if let Some(next_state) = pending_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
-                    state = next_state;
-                }
-            }
-            Some(_) => {}
-        }
-        if !state_poller_running && !is_refresh {
-            state = bluetooth::read_state();
-        }
-    }
-    stop_scan(&mut scan);
-    if let Some((window, session)) = popup {
-        drop(session);
-        let _ = conn.destroy_window(window);
-        let _ = conn.flush();
-    }
-    Ok(())
-}
-
 pub fn parse_cli(args: &[String]) -> Option<Result<(PopupMode, CalendarInvocation)>> {
     let mode = match args.first().map(String::as_str)? {
         "--network" => PopupMode::Network,
         "--volume" => PopupMode::Volume,
         "--system" => PopupMode::System,
         "--power" => PopupMode::Power,
-        "--bluetooth" => PopupMode::Bluetooth,
         _ => return None,
     };
     Some(parse_args(&args[1..]).map(|invocation| (mode, invocation)))
 }
 
 /// Everything the status popups read from the system in one pass.
-type PopupData = (Option<Vec<Device>>, Vec<AccessPoint>, Panel, Vec<Output>);
+type PopupData = (
+    Option<Vec<Device>>,
+    Vec<AccessPoint>,
+    Panel,
+    Vec<Output>,
+    Option<BtState>,
+);
 
 pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     exit_when_orphaned();
-    if mode == PopupMode::Bluetooth {
-        return run_bluetooth(&invocation);
-    }
     let read_data: Arc<dyn Fn() -> PopupData + Send + Sync> = Arc::new(move || {
         let want_network = mode == PopupMode::Network;
         let want_volume = mode == PopupMode::Volume;
         let want_brightness = mode == PopupMode::System;
         let want_battery = mode == PopupMode::System;
-        let (devices, wifi_enabled, mut aps, vol, mic, bright, battery, outputs) =
+        let (devices, wifi_enabled, mut aps, vol, mic, bright, battery, outputs, bt) =
             thread::scope(|scope| {
                 let devices_task = scope.spawn(move || {
                     if !want_network {
@@ -3410,6 +3124,13 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
                 });
                 let battery_task =
                     scope.spawn(move || if want_battery { read_battery() } else { None });
+                let bluetooth_task = scope.spawn(move || {
+                    if want_network {
+                        bluetooth::read_state()
+                    } else {
+                        None
+                    }
+                });
                 let outputs_task = scope.spawn(move || {
                     if want_volume {
                         read_outputs()
@@ -3427,6 +3148,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
                     brightness_task.join().ok().flatten(),
                     battery_task.join().ok().flatten(),
                     outputs_task.join().unwrap_or_default(),
+                    bluetooth_task.join().ok().flatten(),
                 )
             });
         if wifi_enabled == Some(false) {
@@ -3439,7 +3161,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             battery,
             wifi_enabled,
         };
-        (devices, aps, panel, outputs)
+        (devices, aps, panel, outputs, bt)
     });
     // Start the (sometimes slow) helper queries while the X connection and
     // font are being prepared. The popup window is mapped before joining this
@@ -3561,14 +3283,24 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         conn.flush()?;
     }
 
-    let (mut devices, mut aps, mut panel, mut outputs) = match data_thread {
+    let (mut devices, mut aps, mut panel, mut outputs, mut bt_state) = match data_thread {
         Some(handle) => handle.join().unwrap_or_else(|_| read_data()),
         None => read_data(),
     };
     if mode == PopupMode::Network && panel.wifi_enabled == Some(true) {
         start_wifi_rescan();
     }
-    lines = build_popup(mode, devices.as_deref(), &aps, panel, &outputs);
+    let bt_pending = bluetooth::Pending::default();
+    let mut bt_scan: Option<Child> = None;
+    lines = build_popup(
+        mode,
+        devices.as_deref(),
+        &aps,
+        panel,
+        &outputs,
+        bt_state.as_ref(),
+        None,
+    );
     m = Metrics::new(&font, &lines, available_width);
     let (x, y) = popup_origin(
         area,
@@ -3607,8 +3339,9 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     let result = loop {
         let watch = WorkspaceWatch::new(&conn, screen.root);
         let changed = || {
-            let (d, a, p, o) = read_data();
-            build_popup(mode, d.as_deref(), &a, p, &o) != lines
+            let (d, a, p, o, b) = read_data();
+            let pending = bluetooth::pending_op(&bt_pending);
+            build_popup(mode, d.as_deref(), &a, p, &o, b.as_ref(), pending.as_ref()) != lines
         };
         let outcome = popup_loop(
             &conn,
@@ -3626,22 +3359,96 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
             watch,
             (mode == PopupMode::Network).then_some(&changed as &dyn Fn() -> bool),
         );
-        let toggled = match &outcome {
-            Ok(Some(PopupAction::ToggleWifi(enabled))) => Some(*enabled),
-            _ => None,
-        };
-        if toggled.is_some() || matches!(&outcome, Ok(Some(PopupAction::Refresh))) {
-            if let Some(enabled) = toggled {
-                if let Err(err) = run_wifi_toggle(enabled) {
-                    report_action_error("Wi-Fi", err);
-                }
-                if enabled {
-                    start_wifi_rescan();
-                    thread::sleep(WIFI_TOGGLE_SETTLE);
+        // Everything below keeps the popup open and redraws the same window.
+        let rebuild = matches!(
+            &outcome,
+            Ok(Some(
+                PopupAction::ToggleWifi(_)
+                    | PopupAction::Refresh
+                    | PopupAction::BluetoothToggle(_)
+                    | PopupAction::BluetoothScan
+                    | PopupAction::BluetoothDevice(_)
+                    | PopupAction::BluetoothForget(_)
+            ))
+        );
+        if rebuild {
+            if let Ok(Some(action)) = &outcome {
+                match action {
+                    PopupAction::ToggleWifi(enabled) => {
+                        if let Err(err) = run_wifi_toggle(*enabled) {
+                            report_action_error("Wi-Fi", err);
+                        }
+                        if *enabled {
+                            start_wifi_rescan();
+                            thread::sleep(WIFI_TOGGLE_SETTLE);
+                        }
+                    }
+                    PopupAction::BluetoothToggle(on) => {
+                        stop_scan(&mut bt_scan);
+                        if let Err(err) = bluetooth::set_power(*on) {
+                            report_action_error("Bluetooth", err);
+                        }
+                    }
+                    PopupAction::BluetoothScan => {
+                        stop_scan(&mut bt_scan);
+                        bt_scan = bluetooth::start_scan().ok();
+                    }
+                    PopupAction::BluetoothForget(addr) => {
+                        if let Err(err) = bluetooth::forget(addr) {
+                            report_action_error("Forget device", err);
+                        }
+                    }
+                    PopupAction::BluetoothDevice(addr) => {
+                        let device = bt_state
+                            .as_ref()
+                            .and_then(|s| s.devices.iter().find(|d| d.addr == *addr))
+                            .cloned();
+                        if let Some(device) = device {
+                            // Connecting while a scan runs is unreliable on
+                            // many adapters, so the scan stops first.
+                            stop_scan(&mut bt_scan);
+                            let addr = addr.clone();
+                            if device.connected {
+                                bluetooth::spawn_op(
+                                    &bt_pending,
+                                    addr,
+                                    "Disconnecting...",
+                                    "Bluetooth disconnect",
+                                    bluetooth::disconnect,
+                                );
+                            } else if device.paired {
+                                bluetooth::spawn_op(
+                                    &bt_pending,
+                                    addr,
+                                    "Connecting...",
+                                    "Bluetooth connect",
+                                    bluetooth::connect,
+                                );
+                            } else {
+                                bluetooth::spawn_op(
+                                    &bt_pending,
+                                    addr,
+                                    "Pairing...",
+                                    "Bluetooth pairing",
+                                    bluetooth::pair_and_connect,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            (devices, aps, panel, outputs) = read_data();
-            lines = build_popup(mode, devices.as_deref(), &aps, panel, &outputs);
+            (devices, aps, panel, outputs, bt_state) = read_data();
+            let pending = bluetooth::pending_op(&bt_pending);
+            lines = build_popup(
+                mode,
+                devices.as_deref(),
+                &aps,
+                panel,
+                &outputs,
+                bt_state.as_ref(),
+                pending.as_ref(),
+            );
             m = Metrics::new(&font, &lines, available_width);
             let (x, y) = popup_origin(
                 area,
@@ -3664,6 +3471,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         break outcome;
     };
     drop(session);
+    stop_scan(&mut bt_scan);
 
     match result? {
         Some(PopupAction::EditConnections) => {
@@ -3744,7 +3552,6 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     }
     Ok(())
 }
-
 
 #[cfg(test)]
 mod process_tests {

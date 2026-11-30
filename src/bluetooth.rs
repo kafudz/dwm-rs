@@ -293,24 +293,6 @@ pub fn read_state() -> Option<BtState> {
     Some(state)
 }
 
-/// Bar icon: `None` without an adapter (no icon is shown at all).
-pub fn status_icon() -> Option<&'static str> {
-    let (powered, _) = parse_show(&bluetoothctl(&["show"])?)?;
-    if !powered {
-        return Some(ICON_BT_OFF);
-    }
-    // `devices Connected` needs BlueZ 5.65; older versions print an error and
-    // the icon simply stays "on, not connected".
-    let connected = bluetoothctl(&["devices", "Connected"])
-        .map(|text| !parse_device_list(&text).is_empty())
-        .unwrap_or(false);
-    Some(if connected {
-        ICON_BT_CONNECTED
-    } else {
-        ICON_BT
-    })
-}
-
 // ---------------------------------------------------------------- actions
 
 fn check_output(args: &[&str], ok_marker: &str, what: &str) -> Result<()> {

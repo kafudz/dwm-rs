@@ -229,8 +229,7 @@ pub fn spawn_ticker(
                         break;
                     }
                     thread::sleep(STATUS_REFRESH_INTERVAL);
-                })
-            {
+                }) {
                 Ok(worker) => Some(worker),
                 Err(error) => {
                     tracing::warn!("could not start status poller: {error}");
