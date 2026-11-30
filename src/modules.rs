@@ -70,6 +70,32 @@ pub struct ModulePlacement {
     pub width: u32,
 }
 
+/// Return the index of the module occupying `x` using the same half-open
+/// interval convention as X11 drawing (`[x, x + width)`). Gaps between modules
+/// deliberately belong to no module.
+pub fn hit_test_module(placements: &[ModulePlacement], x: i32) -> Option<usize> {
+    placements.iter().find_map(|placement| {
+        let end = placement.x.checked_add(i32::try_from(placement.width).ok()?)?;
+        (x >= placement.x && x < end).then_some(placement.index)
+    })
+}
+
+/// Resolve a module's configured mouse action at a pointer coordinate. The
+/// placement indices refer to the corresponding `modules` slice; the same
+/// placement list must be used by the renderer and event dispatcher.
+pub fn module_click_at(
+    modules: &[ModuleValue],
+    placements: &[ModulePlacement],
+    x: i32,
+    button: u8,
+    modifiers: u16,
+) -> Option<ModuleClick> {
+    let index = hit_test_module(placements, x)?;
+    let module = modules.get(index)?;
+    let click = module.click?;
+    (click.button == button && click.modifiers == modifiers).then_some(click)
+}
+
 /// Return the module whose rendered rectangle contains `x`.
 ///
 /// The caller must pass the same placements used by the renderer. Rectangles
@@ -427,6 +453,47 @@ mod tests {
         assert_eq!(module_click_argv(&module, 1, 0), None);
         assert_eq!(module_click_argv(&module, 3, 4), None);
         assert_eq!(module_click_argv(&module, 3, 0), None);
+    }
+
+    #[test]
+    fn module_hit_testing_uses_half_open_rectangles_and_ignores_gaps() {
+        let placements = [
+            ModulePlacement { index: 0, x: 10, width: 20 },
+            ModulePlacement { index: 1, x: 35, width: 10 },
+        ];
+        assert_eq!(hit_test_module(&placements, 9), None);
+        assert_eq!(hit_test_module(&placements, 10), Some(0));
+        assert_eq!(hit_test_module(&placements, 29), Some(0));
+        assert_eq!(hit_test_module(&placements, 30), None);
+        assert_eq!(hit_test_module(&placements, 34), None);
+        assert_eq!(hit_test_module(&placements, 35), Some(1));
+        assert_eq!(hit_test_module(&placements, 45), None);
+    }
+
+    #[test]
+    fn module_click_dispatch_requires_exact_button_and_modifiers() {
+        let click = ModuleClick { button: 1, modifiers: 4, argv: &["/usr/bin/true"] };
+        let modules = [ModuleValue {
+            name: "test", text: "test".into(), alignment: Alignment::Left,
+            foreground: 0xffffff, background: 0, click: Some(click),
+        }];
+        let placements = [ModulePlacement { index: 0, x: 20, width: 30 }];
+        assert_eq!(module_click_at(&modules, &placements, 20, 1, 4), Some(click));
+        assert_eq!(module_click_at(&modules, &placements, 49, 1, 4), Some(click));
+        assert_eq!(module_click_at(&modules, &placements, 50, 1, 4), None);
+        assert_eq!(module_click_at(&modules, &placements, 25, 3, 4), None);
+        assert_eq!(module_click_at(&modules, &placements, 25, 1, 0), None);
+    }
+
+    #[test]
+    fn module_click_dispatch_rejects_stale_or_out_of_range_indices() {
+        let modules = [ModuleValue {
+            name: "test", text: "test".into(), alignment: Alignment::Left,
+            foreground: 0xffffff, background: 0,
+            click: Some(ModuleClick { button: 1, modifiers: 0, argv: &["/usr/bin/true"] }),
+        }];
+        let placements = [ModulePlacement { index: 5, x: 0, width: 10 }];
+        assert_eq!(module_click_at(&modules, &placements, 1, 1, 0), None);
     }
 
     #[test]
