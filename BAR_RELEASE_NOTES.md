@@ -81,3 +81,13 @@ output includes a parseable percentage such as `42%`.
 
 Default thresholds are CPU 70/90%, memory 75/90%, and battery 30/15% (warning /
 critical). Set both thresholds to `None` for a fixed color.
+
+
+## Network rates and state-colored status icons
+
+- Added a native Linux `/proc/net/dev` network module with receive/transmit rates.
+- The default aggregates non-loopback interfaces; configurations can pin sampling to a named interface.
+- Network sampling uses counter deltas and elapsed time, with saturating arithmetic for counter resets.
+- Existing compact status icons now receive state-aware foreground colors: offline network red, connecting amber, muted audio gray, low battery red, medium battery amber, and charging/full battery green.
+- Icon geometry and click hit-testing are unchanged.
+- Added tests for rate formatting and status-icon color selection.

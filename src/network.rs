@@ -1663,6 +1663,32 @@ pub enum StatusIcon {
     Battery,
 }
 
+/// Select an accent color for the compact bar status icons. These colors
+/// intentionally communicate state without changing the icon's click target or
+/// layout: offline/connecting network, muted audio, and low battery stand out.
+pub fn status_icon_foreground(c: char, default: u32) -> u32 {
+    let is = |icon: &str| icon.starts_with(c);
+    if is(ICON_OFFLINE) {
+        0xff5f5f
+    } else if is(ICON_CONNECTING) {
+        0xffd75f
+    } else if is(ICON_VOL_OFF) {
+        0x808080
+    } else if is(ICON_VOL_LOW) {
+        0xffd75f
+    } else if BATTERY_LEVELS[..3].iter().any(|icon| is(icon)) {
+        0xff5f5f
+    } else if BATTERY_LEVELS[3..5].iter().any(|icon| is(icon)) {
+        0xffd75f
+    } else if BATTERY_CHARGING.iter().any(|icon| is(icon)) || is(BATTERY_CHARGING_FULL) {
+        0x00d7af
+    } else if is(BATTERY_FULL) {
+        0x00d7af
+    } else {
+        default
+    }
+}
+
 pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
     let is = |icon: &str| icon.starts_with(c);
     if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE]
@@ -3551,6 +3577,18 @@ mod process_tests {
     use std::io::ErrorKind;
     use std::process::Command;
     use std::time::Duration;
+
+    #[test]
+    fn status_icons_use_stateful_foreground_colors() {
+        assert_eq!(super::status_icon_foreground(super::ICON_OFFLINE.chars().next().unwrap(), 0xffffff), 0xff5f5f);
+        assert_eq!(super::status_icon_foreground(super::ICON_CONNECTING.chars().next().unwrap(), 0xffffff), 0xffd75f);
+        assert_eq!(super::status_icon_foreground(super::ICON_VOL_OFF.chars().next().unwrap(), 0xffffff), 0x808080);
+        assert_eq!(super::status_icon_foreground(super::ICON_VOL_LOW.chars().next().unwrap(), 0xffffff), 0xffd75f);
+        assert_eq!(super::status_icon_foreground(super::ICON_WIFI.chars().next().unwrap(), 0x123456), 0x123456);
+        assert_eq!(super::status_icon_foreground(super::BATTERY_LEVELS[0].chars().next().unwrap(), 0xffffff), 0xff5f5f);
+        assert_eq!(super::status_icon_foreground(super::BATTERY_LEVELS[4].chars().next().unwrap(), 0xffffff), 0xffd75f);
+        assert_eq!(super::status_icon_foreground(super::BATTERY_CHARGING_FULL.chars().next().unwrap(), 0xffffff), 0x00d7af);
+    }
 
     #[test]
     fn command_output_is_captured_without_a_reader_thread() {

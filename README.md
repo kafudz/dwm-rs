@@ -105,3 +105,5 @@ battery colors change at low-charge thresholds. Script output ending in a
 percentage can use the same threshold coloring. Module polling runs in the
 background ticker; it does not block the X11 event loop. The legacy `xsetroot -name` status text remains supported. See
 `BAR_RELEASE_NOTES.md` for integration details and release validation steps.
+
+The native status bar includes configurable CPU, memory, battery, and network-rate modules. The network module aggregates non-loopback interfaces by default; set `ModuleKind::Network { interface: Some("wlan0") }` to pin it to one interface. Existing network, volume, and battery status icons also use state colors (offline/connecting, muted audio, low battery, and charging/full).

@@ -34,7 +34,7 @@ use crate::config::Config;
 use crate::font::{dpi_scale, FontSet};
 use crate::monitor::Monitor;
 use crate::modules::{layout_modules, Alignment, ModulePlacement, ModuleValue};
-use crate::network::{status_icon_kind, StatusIcon};
+use crate::network::{status_icon_foreground, status_icon_kind, StatusIcon};
 
 /// `WM_CLASS` advertised by every bar window, identical to upstream's so
 /// scripts and rules that match the bar keep working.
@@ -516,8 +516,9 @@ impl Bar {
             if !first {
                 cx = cx.saturating_add(gap as i32);
             }
+            let icon_fg = status_icon_foreground(c, fg);
             self.workspace_font()
-                .draw_icon_fitted(pixels, width, height, cx, y, box_w, box_w, c, fg);
+                .draw_icon_fitted(pixels, width, height, cx, y, box_w, box_w, c, icon_fg);
             cx = cx.saturating_add(box_w as i32);
             first = false;
         }

@@ -75,3 +75,13 @@ Each `ModuleSpec` now has an `enabled` boolean. Set it to `false` to disable a
 module while preserving its configuration for later. Disabled modules are
 skipped by the sampler and ignored by the structured root-property decoder,
 so they cannot be reintroduced by an external X11 property writer.
+
+
+## Network rates and state-colored status icons
+
+- Added a native Linux `/proc/net/dev` network module with receive/transmit rates.
+- The default aggregates non-loopback interfaces; configurations can pin sampling to a named interface.
+- Network sampling uses counter deltas and elapsed time, with saturating arithmetic for counter resets.
+- Existing compact status icons now receive state-aware foreground colors: offline network red, connecting amber, muted audio gray, low battery red, medium battery amber, and charging/full battery green.
+- Icon geometry and click hit-testing are unchanged.
+- Added tests for rate formatting and status-icon color selection.

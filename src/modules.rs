@@ -25,6 +25,9 @@ pub enum ModuleKind {
     Cpu,
     Memory,
     Battery,
+    /// Read receive/transmit byte counters from /proc/net/dev. `None` aggregates
+    /// all non-loopback interfaces; `Some(name)` selects one interface.
+    Network { interface: Option<&'static str> },
     /// Run a program without a shell. Arguments are passed literally.
     Script { argv: &'static [&'static str], timeout_ms: u64 },
 }
@@ -196,6 +199,7 @@ pub const MODULES: &[ModuleSpec] = &[
     ModuleSpec { enabled: true, name: "cpu", icon: "CPU", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, warning_at: Some(70), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
     ModuleSpec { enabled: true, name: "memory", icon: "MEM", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, warning_at: Some(75), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
     ModuleSpec { enabled: true, name: "battery", icon: "BAT", alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, warning_at: Some(30), critical_at: Some(15), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::LowerIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "network", icon: "NET", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Network { interface: None }, foreground: 0x5fafff, background: 0x202020, warning_at: None, critical_at: None, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
     // Example script module with a custom click action (no shell):
     // ModuleSpec { enabled: true, name: "volume", icon: "VOL", alignment: Alignment::Right, interval: Duration::from_secs(3),
     //     kind: ModuleKind::Script { argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout_ms: 700 },
@@ -258,6 +262,7 @@ pub struct Sampler {
     last_sample: Vec<Option<Instant>>,
     last_values: Vec<String>,
     last_metrics: Vec<Option<u8>>,
+    previous_networks: Vec<Option<(Instant, u64, u64)>>,
 }
 
 impl Sampler {
@@ -285,6 +290,7 @@ impl Sampler {
             self.last_sample = vec![None; MODULES.len()];
             self.last_values = vec![String::new(); MODULES.len()];
             self.last_metrics = vec![None; MODULES.len()];
+            self.previous_networks = vec![None; MODULES.len()];
         }
         let now = Instant::now();
         for (index, module) in MODULES.iter().enumerate() {
@@ -309,6 +315,18 @@ impl Sampler {
                 ModuleKind::Battery => {
                     let reading = battery_percent();
                     (reading.map(|(v, charging)| format!("{v:>2}%{}", if charging { "+" } else { "" })), reading.map(|(v, _)| v))
+                }
+                ModuleKind::Network { interface } => {
+                    let reading = network_counters(interface);
+                    let formatted = reading.and_then(|(rx, tx)| {
+                        let now = Instant::now();
+                        let previous = self.previous_networks[index].replace((now, rx, tx));
+                        previous.map(|(then, old_rx, old_tx)| {
+                            let seconds = now.saturating_duration_since(then).as_secs_f64().max(0.001);
+                            format!("↓{} ↑{}", format_rate(rx.saturating_sub(old_rx) as f64 / seconds), format_rate(tx.saturating_sub(old_tx) as f64 / seconds))
+                        })
+                    });
+                    (formatted, None)
                 }
                 ModuleKind::Script { argv, timeout_ms } => {
                     let value = run_script(argv, timeout_ms);
@@ -453,6 +471,37 @@ fn run_script(argv: &[&str], timeout_ms: u64) -> Option<String> {
             }
         }
     }
+}
+
+/// Read byte counters from Linux procfs. The default aggregates all active
+/// non-loopback interfaces; an explicit interface keeps the module stable on
+/// machines with VPNs, docks, or multiple network devices.
+fn network_counters(interface: Option<&str>) -> Option<(u64, u64)> {
+    let contents = fs::read_to_string("/proc/net/dev").ok()?;
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    let mut found = false;
+    for line in contents.lines().skip(2) {
+        let (name, counters) = line.split_once(':')?;
+        let name = name.trim();
+        if name == "lo" || interface.is_some_and(|wanted| wanted != name) { continue; }
+        let mut fields = counters.split_whitespace();
+        let rx = fields.next()?.parse::<u64>().ok()?;
+        let tx = fields.nth(7)?.parse::<u64>().ok()?;
+        rx_total = rx_total.saturating_add(rx);
+        tx_total = tx_total.saturating_add(tx);
+        found = true;
+    }
+    found.then_some((rx_total, tx_total))
+}
+
+fn format_rate(bytes_per_second: f64) -> String {
+    const UNITS: [&str; 4] = ["B", "K", "M", "G"];
+    let mut value = bytes_per_second.max(0.0);
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 { value /= 1024.0; unit += 1; }
+    if unit == 0 { format!("{value:.0}{}", UNITS[unit]) }
+    else { format!("{value:.1}{}", UNITS[unit]) }
 }
 
 fn memory_percent() -> Option<u8> {
@@ -673,6 +722,21 @@ mod tests {
         assert_eq!(critical[0].foreground, cpu.critical_foreground & 0x00ff_ffff);
         let untrusted = decode_modules(&format!("@dwm-modules-v1\n{}\tCPU 999%\n", cpu.name)).unwrap();
         assert_eq!(untrusted[0].foreground, cpu.foreground & 0x00ff_ffff);
+    }
+
+    #[test]
+    fn network_rate_formatting_uses_binary_units() {
+        assert_eq!(format_rate(512.0), "512B");
+        assert_eq!(format_rate(1536.0), "1.5K");
+        assert_eq!(format_rate(2.0 * 1024.0 * 1024.0), "2.0M");
+    }
+
+    #[test]
+    fn network_counter_reader_can_sample_procfs() {
+        // The loopback interface is intentionally excluded from aggregate mode.
+        let (rx, tx) = network_counters(None).expect("Linux procfs network counters should be readable");
+        assert!(rx > 0 || tx > 0 || network_counters(Some("lo")).is_none());
+        assert!(network_counters(Some("dwm-rs-no-such-interface")).is_none());
     }
 
     #[test]
