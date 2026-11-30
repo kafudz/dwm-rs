@@ -13,6 +13,10 @@ not add a C++ runtime.
 - Per-module refresh intervals and left/center/right grouping in the sampler.
 - Script execution has a bounded timeout and retained output limit. Output is
   drained after the retention limit to avoid filling the child's stdout pipe.
+- Script output is normalized to one line: control characters are removed,
+  whitespace is collapsed, Unicode is preserved, and visible output is capped
+  at 128 characters so scripts cannot inject terminal escapes or multiline
+  layouts into the bar. Regression tests cover these rules.
 - Module collection runs on its own worker thread and publishes snapshots over
   a one-slot channel. Slow custom scripts therefore do not block the 1 Hz X11
   clock/property heartbeat or the window-manager event loop.

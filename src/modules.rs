@@ -74,7 +74,7 @@ impl Sampler {
                 ModuleKind::Script { argv, timeout_ms } => run_script(argv, timeout_ms),
             };
             if let Some(value) = value {
-                let value: String = value.trim().chars().take(128).collect();
+                let value = sanitize_display_value(&value);
                 self.last_values[index] = if value.is_empty() { String::new() } else { format!("{} {value}", module.icon) };
             } else {
                 self.last_values[index].clear();
@@ -115,6 +115,22 @@ impl Sampler {
         self.previous_cpu = Some(current);
         result
     }
+}
+
+/// Keep arbitrary script output safe and predictable for a single-line bar.
+/// Control characters (including embedded newlines and terminal escapes) are
+/// discarded, whitespace is collapsed, and output is bounded by Unicode chars.
+fn sanitize_display_value(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(128)
+        .collect()
 }
 
 fn run_script(argv: &[&str], timeout_ms: u64) -> Option<String> {
@@ -202,6 +218,20 @@ fn battery_percent() -> Option<(u8, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_values_are_single_line_and_bounded() {
+        let input = format!("  ready\n\x1b[31mred\x1b[0m\t{}  ", "x".repeat(200));
+        let output = sanitize_display_value(&input);
+        assert!(!output.chars().any(char::is_control));
+        assert!(output.chars().count() <= 128);
+        assert!(output.starts_with("ready[31mred[0m"));
+    }
+
+    #[test]
+    fn display_values_collapse_whitespace_and_preserve_unicode() {
+        assert_eq!(sanitize_display_value("  café  \n 世界  "), "café 世界");
+    }
 
     #[test]
     fn script_modules_pass_arguments_without_shell_interpretation() {
