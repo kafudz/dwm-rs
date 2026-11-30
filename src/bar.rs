@@ -79,6 +79,15 @@ fn fit_icon_size(
         .max(1)
 }
 
+/// Fit a square icon cell to the bar without limiting it to the text font's
+/// cap height. Clock and launcher glyphs are rasterized to fill this cell,
+/// while short custom bars still reduce the cell to preserve vertical insets.
+fn fit_icon_cell_size(preferred: u32, bar_height: u32, vertical_inset: u32) -> u32 {
+    preferred
+        .min(bar_height.saturating_sub(vertical_inset).max(1))
+        .max(1)
+}
+
 /// Resolve a font's configured/default pixel size and scale it with the bar.
 /// `FontSet::load_with_dpi` applies display-DPI scaling afterwards.
 fn scaled_font_size(pattern: &str, requested: Option<f32>, bar_scale: f32) -> f32 {
@@ -433,9 +442,8 @@ impl Bar {
     }
 
     fn clock_icon_size(&self) -> u32 {
-        fit_icon_size(
+        fit_icon_cell_size(
             self.scaled_px(CLOCK_ICON_SIZE),
-            self.workspace_font().cap_height,
             self.height,
             self.scaled_px(6),
         )
@@ -446,9 +454,8 @@ impl Bar {
     }
 
     fn launcher_icon_size(&self) -> u32 {
-        fit_icon_size(
+        fit_icon_cell_size(
             self.scaled_px(LAUNCHER_ICON_SIZE),
-            self.font.cap_height,
             self.height,
             self.scaled_px(6),
         )
@@ -1200,6 +1207,13 @@ mod tests {
     }
 
     #[test]
+    fn clock_and_launcher_cells_are_20px_and_shrink_for_short_bars() {
+        assert_eq!(fit_icon_cell_size(20, 36, 6), 20);
+        assert_eq!(fit_icon_cell_size(20, 24, 6), 18);
+        assert_eq!(fit_icon_cell_size(20, 4, 6), 1);
+    }
+
+    #[test]
     fn font_sizes_scale_with_bar_height() {
         assert_eq!(scaled_font_size("Iosevka:size=16", None, 1.0), 16.0);
         assert_eq!(scaled_font_size("Iosevka:size=16", None, 0.75), 12.0);
@@ -1215,8 +1229,8 @@ mod tests {
     }
 
     #[test]
-    fn clock_gaps_are_exact_at_96_dpi() {
-        assert_eq!(CLOCK_ICON_SIZE, 18);
+    fn clock_cell_and_gap_are_exact_at_96_dpi() {
+        assert_eq!(CLOCK_ICON_SIZE, 20);
         assert_eq!(CLOCK_ICON_GAP, 6);
         assert_eq!(
             clock_overline_width_scaled(40, CLOCK_ICON_SIZE, CLOCK_ICON_GAP),
@@ -1232,7 +1246,7 @@ mod tests {
         assert_eq!(LAUNCHER_ICON, "\u{f0349}");
         assert_eq!(LAUNCHER_GAP, 9);
         assert_eq!(LAUNCHER_NETWORK_GAP, 9);
-        assert_eq!(LAUNCHER_ICON_SIZE, 18);
+        assert_eq!(LAUNCHER_ICON_SIZE, 20);
         assert_eq!(CAPS_ICON_SIZE, 18);
 
         // Status cluster box at 1700; its first label starts 2 px in. The
@@ -1270,6 +1284,20 @@ mod tests {
             launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,
             1900
         );
+
+        // An 18 px Caps Lock box beside the 20 px launcher box. Drawing and
+        // mouse hit-testing share these exact dimensions.
+        let (caps, launcher) = status_icon_prefix_spans_for(
+            Some(1700),
+            1900,
+            STATUS_LABEL_LEFT_PAD,
+            LAUNCHER_GAP,
+            LAUNCHER_NETWORK_GAP,
+            CAPS_ICON_SIZE,
+            LAUNCHER_ICON_SIZE,
+        );
+        assert_eq!(caps, (1646, 18));
+        assert_eq!(launcher, (1673, 20));
 
         // Never overflows.
         let (caps, launcher) = status_icon_prefix_spans_for(

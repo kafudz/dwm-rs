@@ -154,3 +154,19 @@ DWM_BAR_PROFILE=dashboard dwm-rs
 Validation: ZIP integrity is checked after packaging. Cargo, rustc, and rustfmt
 are not installed in this environment, so formatting, compilation, and Rust
 tests still need to be run on a Rust build host.
+
+
+## Clock and launcher icon cells
+
+- Increased the centered clock icon cell from 18 px to 20 px at the 96-DPI,
+  36 px reference bar size.
+- Increased the launcher icon cell from 18 px to 20 px using the same reference.
+- Removed the text cap-height clamp for these two cells so their glyphs can use
+  the full fitted cell; the existing baseline alignment is retained.
+- Drawing width, clock centering/overline geometry, and launcher mouse hit-testing
+  all use the same scaled cell size.
+- Cells still shrink on short custom bars to preserve the vertical inset.
+- Added regression coverage for 20 px cells and their hitbox dimensions.
+
+Validation: source-level checks only; Cargo, rustc, and rustfmt are unavailable
+in this environment. Run formatting, Clippy, and tests on a Rust build host.
