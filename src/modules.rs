@@ -34,14 +34,100 @@ pub struct ModuleSpec {
     pub alignment: Alignment,
     pub interval: Duration,
     pub kind: ModuleKind,
+    /// RGB foreground and background colors (0xRRGGBB).
+    pub foreground: u32,
+    pub background: u32,
+    /// Optional argv executed for this module's mouse binding. No shell.
+    pub click: Option<ModuleClick>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleClick {
+    /// X11 button number: 1=left, 2=middle, 3=right.
+    pub button: u8,
+    /// X11 modifier mask (for example ShiftMask=1, ControlMask=4).
+    pub modifiers: u16,
+    pub argv: &'static [&'static str],
+}
+
+/// One independently styled status item produced by the sampler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleValue {
+    pub name: &'static str,
+    pub text: String,
+    pub alignment: Alignment,
+    pub foreground: u32,
+    pub background: u32,
+    pub click: Option<ModuleClick>,
+}
+
+/// Horizontal placement calculated from the exact text widths used by the
+/// renderer. The caller can use these rectangles for drawing and hit testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModulePlacement {
+    pub index: usize,
+    pub x: i32,
+    pub width: u32,
+}
+
+/// Lay out three independent groups inside `[left, right)`. Center modules are
+/// centered as a group; side groups retain their natural order. If the groups
+/// cannot fit, return no placements rather than creating overlapping hitboxes.
+pub fn layout_modules(widths: &[u32], alignments: &[Alignment], left: i32, right: i32, gap: u32) -> Option<Vec<ModulePlacement>> {
+    if widths.len() != alignments.len() || right < left { return None; }
+    let mut groups: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (index, alignment) in alignments.iter().enumerate() {
+        let group = match alignment { Alignment::Left => 0, Alignment::Center => 1, Alignment::Right => 2 };
+        groups[group].push(index);
+    }
+    let group_width = |indices: &[usize]| -> u64 {
+        indices.iter().fold(0u64, |sum, &i| sum.saturating_add(widths[i] as u64))
+            .saturating_add((indices.len().saturating_sub(1) as u64).saturating_mul(gap as u64))
+    };
+    let left_w = group_width(&groups[0]);
+    let center_w = group_width(&groups[1]);
+    let right_w = group_width(&groups[2]);
+    let available = (right as i64 - left as i64) as u64;
+    if left_w.saturating_add(center_w).saturating_add(right_w)
+        .saturating_add(if !groups[0].is_empty() && !groups[1].is_empty() { gap as u64 } else { 0 })
+        .saturating_add(if !groups[1].is_empty() && !groups[2].is_empty() { gap as u64 } else { 0 }) > available {
+        return None;
+    }
+    let left_end = left as i64 + left_w as i64;
+    let center_start = left as i64 + ((available as i64 - center_w as i64) / 2);
+    let center_end = center_start + center_w as i64;
+    let right_start = right as i64 - right_w as i64;
+    if (!groups[0].is_empty() && !groups[1].is_empty() && left_end + gap as i64 > center_start)
+        || (!groups[1].is_empty() && !groups[2].is_empty() && center_end + gap as i64 > right_start)
+        || (groups[1].is_empty() && !groups[0].is_empty() && !groups[2].is_empty() && left_end + gap as i64 > right_start) {
+        return None;
+    }
+    let mut result = Vec::with_capacity(widths.len());
+    let mut x = left as i64;
+    for &index in &groups[0] {
+        result.push(ModulePlacement { index, x: x as i32, width: widths[index] });
+        x += widths[index] as i64 + gap as i64;
+    }
+    x = center_start;
+    for &index in &groups[1] {
+        result.push(ModulePlacement { index, x: x as i32, width: widths[index] });
+        x += widths[index] as i64 + gap as i64;
+    }
+    x = right as i64 - right_w as i64;
+    for &index in &groups[2] {
+        result.push(ModulePlacement { index, x: x as i32, width: widths[index] });
+        x += widths[index] as i64 + gap as i64;
+    }
+    result.sort_by_key(|placement| placement.index);
+    Some(result)
 }
 
 /// Edit this list to configure the bar's modules, their icons, placement and
 /// refresh intervals. Script examples use absolute executable paths and argv.
 pub const MODULES: &[ModuleSpec] = &[
-    ModuleSpec { name: "cpu", icon: "CPU", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu },
-    ModuleSpec { name: "memory", icon: "MEM", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory },
-    ModuleSpec { name: "battery", icon: "BAT", alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery },
+    ModuleSpec { name: "cpu", icon: "CPU", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, click: None },
+    ModuleSpec { name: "memory", icon: "MEM", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, click: None },
+    ModuleSpec { name: "battery", icon: "BAT", alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, click: None },
     // Example custom module; uncomment and edit to enable:
     // ModuleSpec { name: "volume", icon: "VOL", alignment: Alignment::Right, interval: Duration::from_secs(3), kind: ModuleKind::Script { argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout_ms: 700 } },
 ];
@@ -57,6 +143,18 @@ impl Sampler {
     /// Sample due modules and return their current display string. Modules are
     /// grouped in left/center/right order; groups are separated by a small gap.
     pub fn sample(&mut self) -> String {
+        let mut modules = self.sample_modules();
+        modules.sort_by_key(|module| match module.alignment {
+            Alignment::Left => 0,
+            Alignment::Center => 1,
+            Alignment::Right => 2,
+        });
+        modules.iter().map(|module| module.text.as_str()).collect::<Vec<_>>().join("  ")
+    }
+
+    /// Return structured module values. The legacy `sample()` API remains
+    /// available for the current xsetroot status-property integration.
+    pub fn sample_modules(&mut self) -> Vec<ModuleValue> {
         if self.last_sample.len() != MODULES.len() {
             self.last_sample = vec![None; MODULES.len()];
             self.last_values = vec![String::new(); MODULES.len()];
@@ -82,13 +180,17 @@ impl Sampler {
             self.last_sample[index] = Some(now);
         }
 
-        let mut groups: [Vec<&str>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for (module, value) in MODULES.iter().zip(self.last_values.iter()) {
-            if value.is_empty() { continue; }
-            let slot = match module.alignment { Alignment::Left => 0, Alignment::Center => 1, Alignment::Right => 2 };
-            groups[slot].push(value.as_str());
-        }
-        groups.iter().map(|group| group.join("  ")).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("     ")
+        MODULES.iter().zip(self.last_values.iter()).filter_map(|(module, value)| {
+            if value.is_empty() { return None; }
+            Some(ModuleValue {
+                name: module.name,
+                text: value.clone(),
+                alignment: module.alignment,
+                foreground: module.foreground & 0x00ff_ffff,
+                background: module.background & 0x00ff_ffff,
+                click: module.click,
+            })
+        }).collect()
     }
 
     fn cpu_percent(&mut self) -> Option<u8> {
@@ -231,6 +333,43 @@ mod tests {
     #[test]
     fn display_values_collapse_whitespace_and_preserve_unicode() {
         assert_eq!(sanitize_display_value("  café  \n 世界  "), "café 世界");
+    }
+
+
+    #[test]
+    fn module_layout_keeps_centered_and_right_groups_disjoint() {
+        let widths = [20, 30, 25];
+        let alignments = [Alignment::Left, Alignment::Center, Alignment::Right];
+        let placements = layout_modules(&widths, &alignments, 10, 210, 5).unwrap();
+        assert_eq!(placements[0], ModulePlacement { index: 0, x: 10, width: 20 });
+        assert_eq!(placements[1], ModulePlacement { index: 1, x: 95, width: 30 });
+        assert_eq!(placements[2], ModulePlacement { index: 2, x: 185, width: 25 });
+    }
+
+    #[test]
+    fn module_layout_rejects_overflow_instead_of_overlapping_hitboxes() {
+        let widths = [60, 60, 60];
+        let alignments = [Alignment::Left, Alignment::Center, Alignment::Right];
+        assert_eq!(layout_modules(&widths, &alignments, 0, 100, 4), None);
+    }
+
+    #[test]
+    fn module_layout_rejects_mismatched_inputs() {
+        assert_eq!(layout_modules(&[10], &[], 0, 100, 2), None);
+    }
+
+    #[test]
+    fn module_layout_handles_empty_center_group() {
+        let widths = [20, 25];
+        let alignments = [Alignment::Left, Alignment::Right];
+        let placements = layout_modules(&widths, &alignments, 5, 105, 4).unwrap();
+        assert_eq!(placements[0].x, 5);
+        assert_eq!(placements[1].x, 80);
+    }
+
+    #[test]
+    fn module_layout_rejects_invalid_bounds() {
+        assert_eq!(layout_modules(&[10], &[Alignment::Left], 10, 9, 0), None);
     }
 
     #[test]
