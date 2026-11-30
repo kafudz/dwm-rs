@@ -458,6 +458,8 @@ fn handle_property(wm: &mut Wm, window: Window, atom: Atom, state: Property) {
             wm.update_clock();
         } else if atom == wm.atoms.network_status {
             wm.update_network();
+        } else if atom == wm.atoms.system_status {
+            wm.update_system_status();
         }
         return;
     }

@@ -61,3 +61,31 @@ cargo build --release --no-default-features
 ## Licence
 
 MIT — see [LICENSE](LICENSE).
+
+### Configurable status modules
+
+The Polybar-inspired status collector is configured in `src/modules.rs` via
+`MODULES`. Each `ModuleSpec` has a stable name, display icon/label, alignment
+group (`Left`, `Center`, or `Right`), refresh interval, and module kind. Built-in
+CPU, memory, and battery collectors read `/proc` and `/sys` directly. `Script`
+modules accept an executable plus a literal argv list (no shell expansion), a
+bounded timeout, and a 4 KiB stdout cap. For example:
+
+```rust
+ModuleSpec {
+    name: "volume",
+    icon: "VOL",
+    alignment: Alignment::Right,
+    interval: Duration::from_secs(3),
+    kind: ModuleKind::Script {
+        argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+        timeout_ms: 700,
+    },
+}
+```
+
+Uncomment/add the spec in `MODULES` to enable it. Module polling runs in the
+existing background ticker; it does not block the X11 event loop. Alignment
+groups are currently emitted in left/center/right order in the status text;
+per-module foreground/background styling and clickable action dispatch are
+not yet wired into the bar renderer/event handler.

@@ -185,6 +185,8 @@ pub struct Wm {
     /// right of the systray and left of the status area; published by the ticker
     /// thread, empty until the first poll.
     pub network_text: String,
+    /// Polybar-inspired CPU, memory and battery modules published by ticker.
+    system_text: String,
 }
 
 impl Wm {
@@ -227,6 +229,9 @@ impl Wm {
         // status-icon region while that background connection is starting.
         let initial_network_text = atoms
             .get_text_opt(&conn, root, atoms.network_status)
+            .unwrap_or_default();
+        let initial_system_text = atoms
+            .get_text_opt(&conn, root, atoms.system_status)
             .unwrap_or_default();
 
         // Upstream `setup()` gives the root window a left_ptr cursor; without
@@ -353,11 +358,13 @@ impl Wm {
             caps_lock,
             clock_text: crate::clock::clock_text(caps_lock),
             network_text: initial_network_text,
+            system_text: initial_system_text,
         };
         let _clock_ticker = crate::clock::spawn_ticker(
             root,
             wm.atoms.clock_tick,
             wm.atoms.network_status,
+            wm.atoms.system_status,
             wm.atoms.utf8_string,
         )?;
 
@@ -2284,7 +2291,13 @@ impl Wm {
             .get_text_opt(&self.conn, self.root, self.atoms.net_wm_name);
         // No built-in "dwm-rs <version>" label: with nothing set on the root
         // window the right-hand status area stays empty.
-        resolve_status_text(wm_name.as_deref(), net_wm_name.as_deref())
+        let external = resolve_status_text(wm_name.as_deref(), net_wm_name.as_deref());
+        match (external.is_empty(), self.system_text.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => external,
+            (true, false) => self.system_text.clone(),
+            (false, false) => format!("{external}  |  {}", self.system_text),
+        }
     }
 
     /// Root-name change (`xsetroot -name`): redraw only when the text really
@@ -2331,6 +2344,14 @@ impl Wm {
     }
 
     /// The ticker thread published a new network label on the root window.
+    /// Refresh built-in system modules after the ticker publishes a snapshot.
+    pub fn update_system_status(&mut self) {
+        let text = self.atoms.get_text_opt(&self.conn, self.root, self.atoms.system_status).unwrap_or_default();
+        if text == self.system_text { return; }
+        self.system_text = text;
+        self.update_status();
+    }
+
     pub fn update_network(&mut self) {
         let text = self
             .atoms

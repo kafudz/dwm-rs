@@ -25,6 +25,7 @@ pub mod keys;
 pub mod layout;
 pub mod menu;
 pub mod monitor;
+pub mod modules;
 pub mod network;
 pub mod rules;
 pub mod systray;

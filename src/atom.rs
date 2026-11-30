@@ -56,6 +56,8 @@ pub struct Atoms {
     /// Root-window property carrying the network label published by the
     /// ticker thread.
     pub network_status: Atom,
+    /// Root property carrying the latest Polybar-inspired system module text.
+    pub system_status: Atom,
 }
 
 impl Atoms {
@@ -104,6 +106,7 @@ impl Atoms {
             string: AtomEnum::STRING.into(),
             clock_tick: intern(conn, b"_DWM_RS_CLOCK_TICK")?,
             network_status: intern(conn, b"_DWM_RS_NETWORK")?,
+            system_status: intern(conn, b"_DWM_RS_SYSTEM_STATUS")?,
         })
     }
 

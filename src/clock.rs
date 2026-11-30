@@ -210,6 +210,7 @@ pub fn spawn_ticker(
     root: Window,
     clock_tick: u32,
     network_status: u32,
+    system_status: u32,
     utf8_string: u32,
 ) -> std::io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
@@ -238,11 +239,49 @@ pub fn spawn_ticker(
                 }
             };
 
+            // Module collectors (especially user scripts) must never run on
+            // the clock/X-property heartbeat. Keep only the newest snapshot
+            // in a one-slot channel so a slow sampler cannot build a backlog.
+            let (module_tx, module_rx) = mpsc::sync_channel(1);
+            let _module_worker = match thread::Builder::new()
+                .name("dwm-rs-module-poller".into())
+                .spawn(move || {
+                    let mut sampler = crate::modules::Sampler::default();
+                    loop {
+                        let snapshot = sampler.sample();
+                        match module_tx.try_send(snapshot) {
+                            Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                            Err(mpsc::TrySendError::Disconnected(_)) => break,
+                        }
+                        thread::sleep(Duration::from_secs(1));
+                    }
+                }) {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    tracing::warn!("could not start module poller: {error}");
+                    None
+                }
+            };
+
             let mut tick_counter: u32 = 0;
             let mut last_network_text: Option<String> = None;
+            let mut last_system_text: Option<String> = None;
             loop {
                 thread::sleep(TICK_INTERVAL);
                 tick_counter = tick_counter.wrapping_add(1);
+                let mut latest_system_text = None;
+                while let Ok(text) = module_rx.try_recv() {
+                    latest_system_text = Some(text);
+                }
+                if let Some(text) = latest_system_text {
+                    if last_system_text.as_ref() != Some(&text) {
+                        let _ = ProtoConnectionExt::change_property(
+                            &conn, PropMode::REPLACE, root, system_status, utf8_string,
+                            8, text.len() as u32, text.as_bytes(),
+                        );
+                        last_system_text = Some(text);
+                    }
+                }
 
                 // Drain the channel and retain only the newest completed
                 // snapshot. Publish only when its value changes; this avoids
