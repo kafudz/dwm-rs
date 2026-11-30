@@ -398,6 +398,12 @@ pub const DEFAULT_CONFIG: Config = Config {
             action: Action::Network,
         },
         ButtonBinding {
+            click: Click::Bluetooth,
+            mods: 0,
+            button: 1,
+            action: Action::Bluetooth,
+        },
+        ButtonBinding {
             click: Click::Volume,
             mods: 0,
             button: 1,
@@ -510,6 +516,7 @@ mod tests {
         for (click, action) in [
             (Click::Volume, Action::Volume),
             (Click::Battery, Action::Battery),
+            (Click::Bluetooth, Action::Bluetooth),
         ] {
             assert!(DEFAULT_CONFIG
                 .buttons

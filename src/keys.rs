@@ -118,6 +118,8 @@ pub enum Action {
     Calendar,
     /// Open the network popup (status, Wi-Fi, connection editor).
     Network,
+    /// Open the network popup at the Bluetooth status icon.
+    Bluetooth,
     /// Open the volume slider popup.
     Volume,
     /// Open the battery popup.
@@ -168,6 +170,8 @@ pub enum Click {
     Volume,
     /// The battery icon in the status cluster.
     Battery,
+    /// The Bluetooth icon in the status cluster.
+    Bluetooth,
     WinTitle,
     ClientWin,
     RootWin,

@@ -96,3 +96,15 @@ so they cannot be reintroduced by an external X11 property writer.
 - Added regression checks for signal-meter levels and interface filtering.
 
 The Wi-Fi and Ethernet modules are enabled in the default `MODULES` list. On systems without a corresponding interface, the module is simply omitted. To pin either collector to one device, edit its `interface` field in `src/modules.rs`.
+
+
+## Bluetooth status icon integration
+
+- Added a compact Bluetooth icon to the existing right-side status cluster when a BlueZ controller is available.
+- The icon distinguishes adapter-off, powered-idle, and connected states; its foreground changes to red when off and green when a device is connected.
+- Clicking the Bluetooth icon opens the existing network/Bluetooth popup, anchored to the Bluetooth icon itself.
+- The popup already lists paired and nearby devices, connection state, and per-device battery percentage when BlueZ exposes it.
+- Bluetooth status polling stays in the existing background status worker; it does not run in the X11 event loop.
+- Added state mapping, icon classification, color, and default click-binding regression tests.
+
+Validation for this archive: ZIP integrity checked. Rust formatting, compilation, and tests must be run in an environment with the Rust toolchain.

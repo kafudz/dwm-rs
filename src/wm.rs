@@ -2472,6 +2472,11 @@ impl Wm {
         self.spawn_status_popup(PopupKind::Network, "--network", StatusIcon::Network);
     }
 
+    /// Bluetooth device controls, anchored to the Bluetooth status icon.
+    pub fn spawn_bluetooth(&mut self) {
+        self.spawn_status_popup(PopupKind::Network, "--network", StatusIcon::Bluetooth);
+    }
+
     /// Volume slider.
     pub fn spawn_volume(&mut self) {
         self.spawn_status_popup(PopupKind::Volume, "--volume", StatusIcon::Volume);
@@ -2588,6 +2593,7 @@ impl Wm {
             Action::Menu(mode) => self.spawn_menu(mode),
             Action::Calendar => self.spawn_calendar(),
             Action::Network => self.spawn_network(),
+            Action::Bluetooth => self.spawn_bluetooth(),
             Action::Volume => self.spawn_volume(),
             Action::Battery => self.spawn_battery(),
             Action::ToggleBar => self.toggle_bar(),

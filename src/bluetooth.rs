@@ -207,6 +207,28 @@ fn bluetoothctl(args: &[&str]) -> Option<String> {
         .and_then(|out| String::from_utf8(out.stdout).ok())
 }
 
+/// Compact bar state. `None` means no usable BlueZ controller is available.
+pub fn status_icon() -> Option<&'static str> {
+    let (powered, _) = parse_show(&bluetoothctl(&["show"])?)?;
+    let connected = powered
+        && !parse_device_list(
+            &bluetoothctl(&["devices", "Connected"]).unwrap_or_default(),
+        )
+        .is_empty();
+    Some(status_icon_for(powered, connected))
+}
+
+/// Pure state-to-icon mapping, kept separate so all radio states are testable.
+pub fn status_icon_for(powered: bool, connected: bool) -> &'static str {
+    if !powered {
+        ICON_BT_OFF
+    } else if connected {
+        ICON_BT_CONNECTED
+    } else {
+        ICON_BT
+    }
+}
+
 /// Adapter and device state. `None` when there is no adapter or no
 /// `bluetoothctl`. Devices are only listed while the adapter is powered.
 pub fn read_state() -> Option<BtState> {
@@ -708,4 +730,13 @@ mod tests {
         }
         panic!("operation never finished");
     }
+
+    #[test]
+    fn status_icon_reflects_power_and_connection_state() {
+        assert_eq!(status_icon_for(false, false), ICON_BT_OFF);
+        assert_eq!(status_icon_for(false, true), ICON_BT_OFF);
+        assert_eq!(status_icon_for(true, false), ICON_BT);
+        assert_eq!(status_icon_for(true, true), ICON_BT_CONNECTED);
+    }
+
 }

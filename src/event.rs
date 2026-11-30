@@ -378,6 +378,7 @@ fn handle_button(
                     region = match wm.status_icon_at(idx, x) {
                         Some(StatusIcon::Volume) => Click::Volume,
                         Some(StatusIcon::Battery) => Click::Battery,
+                        Some(StatusIcon::Bluetooth) => Click::Bluetooth,
                         _ => Click::Network,
                     };
                 } else if wm.launcher_span(idx).is_some_and(|(lx, lw)| {

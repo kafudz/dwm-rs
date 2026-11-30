@@ -822,6 +822,10 @@ pub fn status_text() -> String {
         text.push_str("  ");
         text.push_str(battery_icon(battery));
     }
+    if let Some(bluetooth) = bluetooth::status_icon() {
+        text.push_str("  ");
+        text.push_str(bluetooth);
+    }
     text
 }
 
@@ -1661,6 +1665,7 @@ pub enum StatusIcon {
     Network,
     Volume,
     Battery,
+    Bluetooth,
 }
 
 /// Select an accent color for the compact bar status icons. These colors
@@ -1668,7 +1673,11 @@ pub enum StatusIcon {
 /// layout: offline/connecting network, muted audio, and low battery stand out.
 pub fn status_icon_foreground(c: char, default: u32) -> u32 {
     let is = |icon: &str| icon.starts_with(c);
-    if is(ICON_OFFLINE) {
+    if is(bluetooth::ICON_BT_OFF) {
+        0xff5f5f
+    } else if is(bluetooth::ICON_BT_CONNECTED) {
+        0x00d7af
+    } else if is(ICON_OFFLINE) {
         0xff5f5f
     } else if is(ICON_CONNECTING) {
         0xffd75f
@@ -1691,7 +1700,16 @@ pub fn status_icon_foreground(c: char, default: u32) -> u32 {
 
 pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
     let is = |icon: &str| icon.starts_with(c);
-    if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE]
+    if [
+        bluetooth::ICON_BT,
+        bluetooth::ICON_BT_CONNECTED,
+        bluetooth::ICON_BT_OFF,
+    ]
+    .iter()
+    .any(|i| is(i))
+    {
+        Some(StatusIcon::Bluetooth)
+    } else if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE]
         .iter()
         .any(|i| is(i))
     {
@@ -3585,6 +3603,26 @@ mod process_tests {
         assert_eq!(super::status_icon_foreground(super::ICON_VOL_OFF.chars().next().unwrap(), 0xffffff), 0x808080);
         assert_eq!(super::status_icon_foreground(super::ICON_VOL_LOW.chars().next().unwrap(), 0xffffff), 0xffd75f);
         assert_eq!(super::status_icon_foreground(super::ICON_WIFI.chars().next().unwrap(), 0x123456), 0x123456);
+        assert_eq!(
+            super::status_icon_foreground(
+                crate::bluetooth::ICON_BT_OFF.chars().next().unwrap(),
+                0xffffff,
+            ),
+            0xff5f5f
+        );
+        assert_eq!(
+            super::status_icon_foreground(
+                crate::bluetooth::ICON_BT_CONNECTED.chars().next().unwrap(),
+                0xffffff,
+            ),
+            0x00d7af
+        );
+        assert_eq!(
+            super::status_icon_kind(
+                crate::bluetooth::ICON_BT_CONNECTED.chars().next().unwrap()
+            ),
+            Some(super::StatusIcon::Bluetooth)
+        );
         assert_eq!(super::status_icon_foreground(super::BATTERY_LEVELS[0].chars().next().unwrap(), 0xffffff), 0xff5f5f);
         assert_eq!(super::status_icon_foreground(super::BATTERY_LEVELS[4].chars().next().unwrap(), 0xffffff), 0xffd75f);
         assert_eq!(super::status_icon_foreground(super::BATTERY_CHARGING_FULL.chars().next().unwrap(), 0xffffff), 0x00d7af);

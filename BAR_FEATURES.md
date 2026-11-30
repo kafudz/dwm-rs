@@ -36,3 +36,8 @@ arbitrary colors or actions. Existing tag, layout, clock, network,
 launcher and systray interactions remain in place.
 
 See `src/BAR_RELEASE_NOTES.md` for configuration examples and validation steps.
+
+
+### Bluetooth status indicator
+
+When a BlueZ controller is available, the compact bar status cluster shows Bluetooth off, powered-idle, or connected state. The connected icon uses the healthy accent and the powered-off icon uses the critical accent. Clicking it opens the existing Bluetooth section in the network popup; connected devices show battery percentage when their firmware and BlueZ expose it.
