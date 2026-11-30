@@ -31,7 +31,7 @@ use crate::clock::{
     CLOCK_ICON_SIZE, LAUNCHER_GAP, LAUNCHER_ICON, LAUNCHER_ICON_SIZE, LAUNCHER_NETWORK_GAP,
 };
 use crate::config::Config;
-use crate::font::{dpi_scale, FontSet};
+use crate::font::{dpi_scale, parse_pattern, FontSet};
 use crate::monitor::Monitor;
 use crate::modules::{layout_modules_with_priority, Alignment, ModulePlacement, ModuleValue};
 use crate::network::{status_icon_foreground, status_icon_kind, StatusIcon};
@@ -40,19 +40,19 @@ use crate::network::{status_icon_foreground, status_icon_kind, StatusIcon};
 /// scripts and rules that match the bar keep working.
 pub const BAR_WM_CLASS: &[u8] = b"dwm\0dwm\0";
 /// Upstream `STATUSGAP` from `dwm.c`.
-pub const STATUS_GAP: u32 = 6;
+pub const STATUS_GAP: u32 = 7;
 /// Horizontal gap between independently rendered status modules.
-pub const MODULE_GAP: u32 = 4;
+pub const MODULE_GAP: u32 = 5;
 
 /// Preferred maximum side length of a status icon cell at 96 DPI. The actual
 /// cell is reduced to the selected font's measured uppercase ink height.
-const STATUS_ICON_BOX: u32 = 14;
+const STATUS_ICON_BOX: u32 = 18;
 /// Spacing between adjacent status/system icon cells at 96 DPI.
-const STATUS_ICON_GAP: u32 = 6;
+const STATUS_ICON_GAP: u32 = 7;
 /// Small leading inset before the status/system icon cluster at 96 DPI.
 const STATUS_ICON_LEFT_PAD: u32 = 2;
 /// Right inset after the last icon in the cluster (the bar's right padding), at 96 DPI.
-const STATUS_ICON_RIGHT_PAD: u32 = 8;
+const STATUS_ICON_RIGHT_PAD: u32 = 9;
 /// Accent line drawn at the top of the bar above the active popup icon.
 const POPUP_OVERLINE_HEIGHT: u32 = 2;
 /// Vertical inset of that accent line; it hugs the bar's top edge.
@@ -78,6 +78,19 @@ fn fit_icon_size(
         .min(font_cap_height.max(1))
         .min(bar_height.saturating_sub(vertical_inset).max(1))
         .max(1)
+}
+
+/// Resolve a font's configured/default pixel size and scale it with the bar.
+/// `FontSet::load_with_dpi` applies display-DPI scaling afterwards.
+fn scaled_font_size(pattern: &str, requested: Option<f32>, bar_scale: f32) -> f32 {
+    let (_, pattern_size) = parse_pattern(pattern);
+    let base = requested.unwrap_or(pattern_size);
+    let valid = if base.is_finite() && base > 0.0 {
+        base
+    } else {
+        12.0
+    };
+    (valid * bar_scale).clamp(1.0, 256.0)
 }
 
 /// Width of `text` rendered as uniform icon cells. Whitespace only separates
@@ -192,6 +205,7 @@ pub struct Bar {
     layout_font: Option<FontSet>,
     /// Effective display DPI (96.0 = 1.0x).
     pub dpi: f32,
+    /// Combined DPI and configured-bar-height scale for bar dimensions.
     scale: f32,
     pub height: u32,
     /// Advance width of `M`, kept for callers that need a single-cell width.
@@ -211,9 +225,16 @@ impl Bar {
         } else {
             crate::config::DEFAULT_DPI
         };
-        let scale = dpi_scale(dpi);
+        let bar_scale = config.bar_scale();
+        // Every bar font follows the same ratio as the configured bar height.
+        let scale = dpi_scale(dpi) * bar_scale;
 
-        let font = FontSet::load_with_dpi(config.font, None, dpi, false)?;
+        let font = FontSet::load_with_dpi(
+            config.font,
+            Some(scaled_font_size(config.font, None, bar_scale)),
+            dpi,
+            false,
+        )?;
 
         // Workspace numbers can use a different face and/or size. An empty
         // pattern inherits the main face, which is the upstream behaviour.
@@ -228,7 +249,11 @@ impl Bar {
             } else {
                 Some(FontSet::load_with_dpi(
                     workspace_pattern,
-                    config.workspace_font_size,
+                    Some(scaled_font_size(
+                        workspace_pattern,
+                        config.workspace_font_size,
+                        bar_scale,
+                    )),
                     dpi,
                     false,
                 )?)
@@ -238,7 +263,7 @@ impl Bar {
         } else {
             Some(FontSet::load_with_dpi(
                 config.layout_font,
-                None,
+                Some(scaled_font_size(config.layout_font, None, bar_scale)),
                 dpi,
                 false,
             )?)
@@ -247,7 +272,7 @@ impl Bar {
         // Upstream uses the configured height verbatim (scaled by DPI); zero
         // requests the font-derived height (`lrpad + 2`).
         let height = if config.bar_height > 0 {
-            ((config.bar_height as f32) * scale).round().max(1.0) as u32
+            ((config.bar_height as f32) * dpi_scale(dpi)).round().max(1.0) as u32
         } else {
             font.height + 2
         };
@@ -282,7 +307,7 @@ impl Bar {
         })
     }
 
-    /// Scale a 96-DPI pixel dimension to the active DPI, rounded to integer pixels.
+    /// Scale a baseline bar dimension by DPI and configured bar height.
     pub(crate) fn scaled_px(&self, base_px: u32) -> u32 {
         if base_px == 0 {
             return 0;
@@ -315,6 +340,10 @@ impl Bar {
     /// Compute the exact module rectangles used by both drawing and X11
     /// button dispatch. Widths include the same horizontal padding as the
     /// renderer, preventing visual/hitbox drift.
+    pub(crate) fn module_gap(&self) -> u32 {
+        self.scaled_px(MODULE_GAP)
+    }
+
     pub fn status_module_placements(
         &self,
         modules: &[ModuleValue],
@@ -326,7 +355,14 @@ impl Bar {
             .collect();
         let alignments: Vec<Alignment> = modules.iter().map(|module| module.alignment).collect();
         let priorities: Vec<u8> = modules.iter().map(|module| module.priority).collect();
-        layout_modules_with_priority(&widths, &alignments, &priorities, left, right, MODULE_GAP)
+        layout_modules_with_priority(
+            &widths,
+            &alignments,
+            &priorities,
+            left,
+            right,
+            self.module_gap(),
+        )
     }
 
     /// Width of workspace/tag text, honouring the workspace font size.
@@ -789,7 +825,7 @@ impl Bar {
                 );
             }
             let module_left = status_x.saturating_add(external_width as i32)
-                .saturating_add(if external_width > 0 && !modules.is_empty() { MODULE_GAP as i32 } else { 0 });
+                .saturating_add(if external_width > 0 && !modules.is_empty() { self.module_gap() as i32 } else { 0 });
             let module_right = (width as i32 - gap).max(module_left);
             if let Some(placements) = self.status_module_placements(modules, module_left, module_right) {
                 for placement in placements {
@@ -1134,18 +1170,29 @@ mod tests {
     }
 
     #[test]
+    fn font_sizes_scale_with_bar_height() {
+        assert_eq!(scaled_font_size("Iosevka:size=16", None, 1.0), 16.0);
+        assert_eq!(scaled_font_size("Iosevka:size=16", None, 0.75), 12.0);
+        assert_eq!(scaled_font_size("Iosevka:size=16", Some(18.0), 1.25), 22.5);
+    }
+
+    #[test]
     fn status_icon_geometry_matches_compact_bar_spec() {
         // Preferred maximum; the actual cell follows the measured font cap height.
-        assert_eq!(STATUS_ICON_BOX, 14);
-        assert_eq!(STATUS_ICON_GAP, 6);
+        assert_eq!(STATUS_ICON_BOX, 18);
+        assert_eq!(STATUS_ICON_GAP, 7);
         assert_eq!(STATUS_ICON_LEFT_PAD, 2);
-        assert_eq!(STATUS_ICON_RIGHT_PAD, 8);
+        assert_eq!(STATUS_ICON_RIGHT_PAD, 9);
     }
 
     #[test]
     fn clock_gaps_are_exact_at_96_dpi() {
-        assert_eq!(CLOCK_ICON_GAP, 5);
-        assert_eq!(clock_overline_width_scaled(40, 10, 5), 10 + 5 + 40);
+        assert_eq!(CLOCK_ICON_SIZE, 18);
+        assert_eq!(CLOCK_ICON_GAP, 6);
+        assert_eq!(
+            clock_overline_width_scaled(40, CLOCK_ICON_SIZE, CLOCK_ICON_GAP),
+            CLOCK_ICON_SIZE + CLOCK_ICON_GAP + 40
+        );
         assert_eq!(CAPS_ICON.chars().count(), 1);
         assert_eq!(CAPS_UNLOCK_ICON.chars().count(), 1);
     }
@@ -1154,28 +1201,42 @@ mod tests {
     fn launcher_sits_right_of_caps_with_compact_gaps() {
         assert_eq!(LAUNCHER_ICON.chars().count(), 1);
         assert_eq!(LAUNCHER_ICON, "\u{f0349}");
-        assert_eq!(LAUNCHER_GAP, 8);
-        assert_eq!(LAUNCHER_NETWORK_GAP, 8);
-        assert_eq!(LAUNCHER_ICON_SIZE, 14);
-        assert_eq!(CAPS_ICON_SIZE, 14);
+        assert_eq!(LAUNCHER_GAP, 9);
+        assert_eq!(LAUNCHER_NETWORK_GAP, 9);
+        assert_eq!(LAUNCHER_ICON_SIZE, 18);
+        assert_eq!(CAPS_ICON_SIZE, 18);
 
-        // Network cluster box at 1700; its first icon starts 2 px in. Caps is
-        // 8 px left of the launcher, which is 8 px left of that first icon.
-        let (caps, launcher) =
-            status_icon_prefix_spans_for(Some(1700), 1900, 2, 8, 8, 10, 10);
-        assert_eq!(caps, (1666, 10));
-        assert_eq!(launcher, (1684, 10));
+        // Network cluster box at 1700; its first icon starts 2 px in. Both
+        // icon gaps use the same 9 px baseline spacing as the bar renderer.
+        let (caps, launcher) = status_icon_prefix_spans_for(
+            Some(1700),
+            1900,
+            STATUS_ICON_LEFT_PAD,
+            LAUNCHER_GAP,
+            LAUNCHER_NETWORK_GAP,
+            10,
+            10,
+        );
+        assert_eq!(caps, (1664, 10));
+        assert_eq!(launcher, (1683, 10));
         assert_eq!(caps.0 + caps.1 as i32 + LAUNCHER_GAP as i32, launcher.0);
         assert_eq!(
             launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,
-            1700 + 2
+            1700 + STATUS_ICON_LEFT_PAD as i32
         );
 
         // Without a network cluster both compact gaps are kept to the status area.
-        let (caps, launcher) =
-            status_icon_prefix_spans_for(None, 1900, 2, 8, 8, 10, 10);
-        assert_eq!(caps, (1864, 10));
-        assert_eq!(launcher, (1882, 10));
+        let (caps, launcher) = status_icon_prefix_spans_for(
+            None,
+            1900,
+            STATUS_ICON_LEFT_PAD,
+            LAUNCHER_GAP,
+            LAUNCHER_NETWORK_GAP,
+            10,
+            10,
+        );
+        assert_eq!(caps, (1862, 10));
+        assert_eq!(launcher, (1881, 10));
         assert_eq!(
             launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,
             1900

@@ -16,6 +16,8 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 
 /// Reference display DPI (1.0x UI scale).
 pub const DEFAULT_DPI: f32 = 96.0;
+/// Reference bar height for the default typography and spacing.
+pub const BASE_BAR_HEIGHT: u32 = 36;
 
 const GRAY1: u32 = rgb(0x12, 0x13, 0x14);
 const GRAY2: u32 = rgb(0x44, 0x44, 0x44);
@@ -45,7 +47,8 @@ pub struct Config {
     pub snap: i32,
     pub show_bar: bool,
     pub top_bar: bool,
-    /// Display DPI used for bar height, icon cells, and spacing (96.0 = 1.0x).
+    /// Display DPI used for bar geometry. Bar-relative text and spacing scale
+    /// separately from `bar_height / BASE_BAR_HEIGHT`.
     pub dpi: f32,
     /// 0 means "font height + 2", as upstream.
     pub bar_height: u32,
@@ -94,6 +97,19 @@ pub struct Config {
     pub systray_pinning_fail_first: bool,
     pub keys: &'static [KeyBinding],
     pub buttons: &'static [ButtonBinding],
+}
+
+impl Config {
+    /// UI scale derived from the configured bar height. Font sizes, icon cells,
+    /// and bar spacing all use this same ratio so custom bar heights remain
+    /// visually balanced. Extreme values are bounded to keep tiny or unusually
+    /// tall bars from producing impractical raster sizes.
+    pub fn bar_scale(&self) -> f32 {
+        if self.bar_height == 0 {
+            return 1.0;
+        }
+        (self.bar_height as f32 / BASE_BAR_HEIGHT as f32).clamp(0.5, 2.0)
+    }
 }
 
 const BASE_KEYS: &[KeyBinding] = &[
@@ -313,12 +329,12 @@ pub const DEFAULT_CONFIG: Config = Config {
     show_bar: true,
     top_bar: true,
     dpi: DEFAULT_DPI,
-    bar_height: 32,
-    status_gap: 6,
-    font: "Iosevka Nerd Font:size=14",
-    workspace_font: "Iosevka Nerd Font:size=14",
+    bar_height: BASE_BAR_HEIGHT,
+    status_gap: 7,
+    font: "Iosevka Nerd Font:size=16",
+    workspace_font: "Iosevka Nerd Font:size=16",
     workspace_font_size: None,
-    layout_font: "Iosevka Nerd Font:size=14",
+    layout_font: "Iosevka Nerd Font:size=16",
     colors: Colors {
         norm_fg: GRAY3,
         norm_bg: GRAY1,
@@ -361,9 +377,9 @@ pub const DEFAULT_CONFIG: Config = Config {
     show_systray: true,
     systray_pinning: None,
     systray_before_network: true,
-    systray_spacing: 8,
-    systray_network_gap: 8,
-    systray_icon_size: 12,
+    systray_spacing: 9,
+    systray_network_gap: 9,
+    systray_icon_size: 14,
     systray_pinning_fail_first: true,
     keys: &ALL_KEYS,
     buttons: &[
@@ -476,19 +492,31 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.tags.len(), NUM_TAGS);
         assert_eq!(DEFAULT_CONFIG.border_px, 1);
         assert_eq!(DEFAULT_CONFIG.dpi, 96.0);
-        assert_eq!(DEFAULT_CONFIG.bar_height, 32);
+        assert_eq!(DEFAULT_CONFIG.bar_height, BASE_BAR_HEIGHT);
         assert_eq!(DEFAULT_CONFIG.master_factor, 0.50);
         assert_eq!(DEFAULT_CONFIG.refresh_rate, 60);
-        assert_eq!(DEFAULT_CONFIG.font, "Iosevka Nerd Font:size=14");
-        assert_eq!(DEFAULT_CONFIG.workspace_font, "Iosevka Nerd Font:size=14");
+        assert_eq!(DEFAULT_CONFIG.font, "Iosevka Nerd Font:size=16");
+        assert_eq!(DEFAULT_CONFIG.workspace_font, "Iosevka Nerd Font:size=16");
         assert_eq!(DEFAULT_CONFIG.workspace_font_size, None);
-        assert_eq!(DEFAULT_CONFIG.layout_font, "Iosevka Nerd Font:size=14");
-        assert_eq!(DEFAULT_CONFIG.systray_icon_size, 12);
-        assert_eq!(DEFAULT_CONFIG.systray_spacing, 8);
-        assert_eq!(DEFAULT_CONFIG.systray_network_gap, 8);
+        assert_eq!(DEFAULT_CONFIG.layout_font, "Iosevka Nerd Font:size=16");
+        assert_eq!(DEFAULT_CONFIG.systray_icon_size, 14);
+        assert_eq!(DEFAULT_CONFIG.systray_spacing, 9);
+        assert_eq!(DEFAULT_CONFIG.systray_network_gap, 9);
         assert_eq!(DEFAULT_CONFIG.rules.len(), 2);
         assert!(!DEFAULT_CONFIG.keys.is_empty());
         assert!(!DEFAULT_CONFIG.buttons.is_empty());
+    }
+
+    #[test]
+    fn bar_scale_tracks_height_and_handles_auto_height() {
+        let mut config = DEFAULT_CONFIG;
+        assert_eq!(config.bar_scale(), 1.0);
+        config.bar_height = 18;
+        assert_eq!(config.bar_scale(), 0.5);
+        config.bar_height = 72;
+        assert_eq!(config.bar_scale(), 2.0);
+        config.bar_height = 0;
+        assert_eq!(config.bar_scale(), 1.0);
     }
 
     #[test]

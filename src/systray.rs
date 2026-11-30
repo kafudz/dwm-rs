@@ -38,9 +38,13 @@ const UNMAP_STRIKE_LIMIT: u8 = 3;
 /// Strikes older than this decay, so a legitimate hide much later still works.
 const UNMAP_STRIKE_WINDOW: Duration = Duration::from_secs(2);
 
-/// Scale tray metrics from the 96-DPI configuration units, matching the bar.
+/// Scale tray metrics from 96-DPI units and the configured bar-height ratio.
 fn tray_scaled_px(config: &Config, base: u32) -> u32 {
-    crate::clock::scale_px(base, config.dpi)
+    if base == 0 {
+        return 0;
+    }
+    let scale = crate::font::dpi_scale(config.dpi) * config.bar_scale();
+    ((base as f32) * scale).round().max(1.0) as u32
 }
 
 /// Keep tray icons inside the bar's vertical content area. A zero `bar_height`
@@ -51,7 +55,14 @@ fn tray_icon_limit(config: &Config) -> u32 {
     if config.bar_height == 0 {
         return preferred;
     }
-    let bar_height = tray_scaled_px(config, config.bar_height);
+    let dpi = if config.dpi.is_finite() && config.dpi > 0.0 {
+        config.dpi
+    } else {
+        crate::config::DEFAULT_DPI
+    };
+    let bar_height = ((config.bar_height as f32) * crate::font::dpi_scale(dpi))
+        .round()
+        .max(1.0) as u32;
     let inset = tray_scaled_px(config, 6);
     preferred.min(bar_height.saturating_sub(inset).max(1))
 }
@@ -739,21 +750,21 @@ mod tests {
     #[test]
     fn network_gap_is_independent_of_internal_tray_spacing() {
         let config = &crate::config::DEFAULT_CONFIG;
-        assert_eq!(tray_network_gap(config), 8);
-        assert_eq!(tray_spacing(config), 8);
+        assert_eq!(tray_network_gap(config), 9);
+        assert_eq!(tray_spacing(config), 9);
     }
 
     #[test]
     fn tray_metrics_scale_with_dpi_and_respect_bar_height() {
         let mut config = crate::config::DEFAULT_CONFIG;
-        assert_eq!(tray_icon_limit(&config), 12);
-        assert_eq!(tray_spacing(&config), 8);
+        assert_eq!(tray_icon_limit(&config), 14);
+        assert_eq!(tray_spacing(&config), 9);
         config.dpi = 144.0;
-        assert_eq!(tray_icon_limit(&config), 18);
-        assert_eq!(tray_spacing(&config), 12);
+        assert_eq!(tray_icon_limit(&config), 21);
+        assert_eq!(tray_spacing(&config), 14);
         config.dpi = 96.0;
         config.bar_height = 16;
-        assert_eq!(tray_icon_limit(&config), 10);
+        assert_eq!(tray_icon_limit(&config), 7);
     }
 
     #[test]

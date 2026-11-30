@@ -2207,8 +2207,12 @@ impl Wm {
             sum.saturating_add(self.bar.text_width(&module.text).saturating_add(self.bar.lrpad()))
         });
         let module_gaps = (modules.len().saturating_sub(1) as u32)
-            .saturating_mul(crate::bar::MODULE_GAP);
-        let between = if external > 0 && module_width > 0 { crate::bar::MODULE_GAP } else { 0 };
+            .saturating_mul(self.bar.module_gap());
+        let between = if external > 0 && module_width > 0 {
+            self.bar.module_gap()
+        } else {
+            0
+        };
         external.saturating_add(module_width).saturating_add(module_gaps).saturating_add(between)
     }
 
@@ -2241,7 +2245,7 @@ impl Wm {
             effective_status_width(self.bar.text_width(&monitor.status_text), self.bar.lrpad()) as i32
         };
         let module_left = status_left + external_width
-            + if external_width > 0 { crate::bar::MODULE_GAP as i32 } else { 0 };
+            + if external_width > 0 { self.bar.module_gap() as i32 } else { 0 };
         let module_right = (bar_width - gap).max(module_left);
         let placements = self.bar.status_module_placements(&self.system_modules, module_left, module_right)?;
         crate::modules::module_click_at(
@@ -2287,7 +2291,7 @@ impl Wm {
             0
         };
         let gap = if reserved > 0 {
-            self.config.status_gap.min(full) as i32
+            self.bar.scaled_px(self.config.status_gap).min(full) as i32
         } else {
             0
         };

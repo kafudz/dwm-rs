@@ -364,7 +364,9 @@ fn handle_button(
                 let barw = wm.monitors[idx].bar_width.saturating_sub(tray) as i32;
                 let statusw = wm.status_width(idx) as i32;
                 let gap = if statusw > 0 {
-                    wm.config.status_gap.min(wm.monitors[idx].bar_width) as i32
+                    wm.bar
+                        .scaled_px(wm.config.status_gap)
+                        .min(wm.monitors[idx].bar_width) as i32
                 } else {
                     0
                 };
@@ -398,7 +400,7 @@ fn handle_button(
                     let tray_width = wm.systray_width_for(idx) as i32;
                     let tray_left = if wm.config.systray_before_network && tray_width > 0 {
                         let anchor = caps.map(|(cx, _)| cx).unwrap_or(barw - statusw - gap);
-                        anchor - tray_width - wm.config.systray_network_gap as i32
+                        anchor - tray_width - wm.bar.scaled_px(wm.config.systray_network_gap) as i32
                     } else {
                         barw - statusw - gap
                     };
