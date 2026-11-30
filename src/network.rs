@@ -4,10 +4,10 @@
 //! fallback when it is missing. `nmcli` can block (for example while
 //! NetworkManager restarts), so the bar never calls it from the event loop:
 //! the clock/network ticker thread polls it and publishes the label on the
-//! root window. Each status icon opens its own popup, a short-lived child like
-//! the menu and the calendar: `dwm-rs --network` (status, Wi-Fi, connection
-//! editor, Bluetooth), `--volume` and `--system` (brightness, battery and the
-//! power and session buttons).
+//! root window. Each textual status label opens the same popup as its former
+//! icon, a short-lived child like the menu and the calendar: `dwm-rs --network`
+//! (status, Wi-Fi, connection editor, Bluetooth), `--volume` and `--system`
+//! (brightness, battery and the power and session buttons).
 
 use std::borrow::Cow;
 use std::fs;
@@ -292,7 +292,8 @@ fn stop_child(child: &mut Child) -> io::Result<()> {
     }
 }
 
-// Bar icons: Nerd Font v3 Material Design network glyphs (nf-md-*).
+// Popup headings and other in-popup controls still use Nerd Font glyphs.
+// The bar's network/volume/power status controls are rendered as text labels.
 pub const ICON_WIFI: &str = "\u{f05a9}";
 pub const ICON_WIRED: &str = "\u{f0200}";
 pub const ICON_CONNECTING: &str = "\u{f16c0}";
@@ -801,8 +802,20 @@ fn set_brightness(percent: u32) -> bool {
     .is_ok_and(|status| status.success())
 }
 
+fn network_status_label(icon: &str) -> &'static str {
+    if icon == ICON_WIFI {
+        "WIFI"
+    } else if icon == ICON_WIRED {
+        "LAN"
+    } else if icon == ICON_CONNECTING {
+        "WAIT"
+    } else {
+        "OFF"
+    }
+}
+
 pub fn status_text() -> String {
-    let icon = match nmcli(&[
+    let network_icon = match nmcli(&[
         "-t",
         "-f",
         "DEVICE,TYPE,STATE,CONNECTION",
@@ -812,15 +825,14 @@ pub fn status_text() -> String {
         Some(text) => summarize(&parse_devices(&text)),
         None => sysfs_summary(),
     };
-    let mut text = String::new();
-    text.push_str(icon);
+    let mut text = network_status_label(network_icon).to_owned();
     if let Some(volume) = read_volume() {
-        text.push_str("  ");
-        text.push_str(volume_icon(volume));
+        text.push_str(if volume.muted { " MUTE" } else { " VOL" });
     }
-    if let Some(battery) = read_battery() {
-        text.push_str("  ");
-        text.push_str(battery_icon(battery));
+    if read_battery().is_some() {
+        // `PWR` deliberately avoids bringing back the old `BAT` label or a
+        // percentage field; the same system popup remains attached to it.
+        text.push_str(" PWR");
     }
     text
 }
@@ -1665,62 +1677,27 @@ pub enum StatusIcon {
     Bluetooth,
 }
 
-/// Select an accent color for the compact bar status icons. These colors
-/// intentionally communicate state without changing the icon's click target or
-/// layout: offline/connecting network, muted audio, and low battery stand out.
-pub fn status_icon_foreground(c: char, default: u32) -> u32 {
-    let is = |icon: &str| icon.starts_with(c);
-    if is(ICON_OFFLINE) {
-        0xff5f5f
-    } else if is(ICON_CONNECTING) {
-        0xffd75f
-    } else if is(ICON_VOL_OFF) {
-        0x808080
-    } else if is(ICON_VOL_LOW) {
-        0xffd75f
-    } else if is(bluetooth::ICON_BT_OFF) {
-        0xff5f5f
-    } else if is(bluetooth::ICON_BT_CONNECTED) {
-        0x00d7af
-    } else if BATTERY_LEVELS[..3].iter().any(|icon| is(icon)) {
-        0xff5f5f
-    } else if BATTERY_LEVELS[3..5].iter().any(|icon| is(icon)) {
-        0xffd75f
-    } else if BATTERY_CHARGING.iter().any(|icon| is(icon)) || is(BATTERY_CHARGING_FULL) {
-        0x00d7af
-    } else if is(BATTERY_FULL) {
-        0x00d7af
-    } else {
-        default
+/// Accent labels that communicate network state without changing the label's
+/// click target or measured geometry.
+pub fn status_label_foreground(label: &str, default: u32) -> u32 {
+    match label {
+        "OFF" => 0xff5f5f,
+        "WAIT" => 0xffd75f,
+        "MUTE" => 0x808080,
+        _ => default,
     }
 }
 
-pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
-    let is = |icon: &str| icon.starts_with(c);
-    if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE]
-        .iter()
-        .any(|i| is(i))
-    {
-        Some(StatusIcon::Network)
-    } else if [ICON_VOL_OFF, ICON_VOL_LOW, ICON_VOL_MID, ICON_VOL_HIGH]
-        .iter()
-        .any(|i| is(i))
-    {
-        Some(StatusIcon::Volume)
-    } else if [bluetooth::ICON_BT, bluetooth::ICON_BT_CONNECTED, bluetooth::ICON_BT_OFF]
-        .iter()
-        .any(|i| is(i))
-    {
-        Some(StatusIcon::Bluetooth)
-    } else if BATTERY_LEVELS
-        .iter()
-        .chain(BATTERY_CHARGING.iter())
-        .chain([BATTERY_FULL, BATTERY_CHARGING_FULL].iter())
-        .any(|i| is(i))
-    {
-        Some(StatusIcon::Battery)
-    } else {
-        None
+/// Map each textual status control to the same logical popup it opened when
+/// represented by an icon. `BT` is retained for compatibility with the
+/// keyboard-launched Bluetooth popup, although Bluetooth is not shown in the bar.
+pub fn status_label_kind(label: &str) -> Option<StatusIcon> {
+    match label {
+        "NET" | "WIFI" | "LAN" | "WAIT" | "OFF" => Some(StatusIcon::Network),
+        "VOL" | "MUTE" => Some(StatusIcon::Volume),
+        "PWR" => Some(StatusIcon::Battery),
+        "BT" => Some(StatusIcon::Bluetooth),
+        _ => None,
     }
 }
 
@@ -3602,18 +3579,32 @@ mod process_tests {
     use std::time::Duration;
 
     #[test]
-    fn status_icons_use_stateful_foreground_colors() {
-        assert_eq!(super::status_icon_foreground(super::ICON_OFFLINE.chars().next().unwrap(), 0xffffff), 0xff5f5f);
-        assert_eq!(super::status_icon_foreground(super::ICON_CONNECTING.chars().next().unwrap(), 0xffffff), 0xffd75f);
-        assert_eq!(super::status_icon_foreground(super::ICON_VOL_OFF.chars().next().unwrap(), 0xffffff), 0x808080);
-        assert_eq!(super::status_icon_foreground(super::ICON_VOL_LOW.chars().next().unwrap(), 0xffffff), 0xffd75f);
-        assert_eq!(super::status_icon_foreground(super::ICON_WIFI.chars().next().unwrap(), 0x123456), 0x123456);
-        assert_eq!(super::status_icon_foreground(super::BATTERY_LEVELS[0].chars().next().unwrap(), 0xffffff), 0xff5f5f);
-        assert_eq!(super::status_icon_foreground(super::BATTERY_LEVELS[4].chars().next().unwrap(), 0xffffff), 0xffd75f);
-        assert_eq!(super::status_icon_foreground(super::BATTERY_CHARGING_FULL.chars().next().unwrap(), 0xffffff), 0x00d7af);
-        assert_eq!(super::status_icon_foreground(super::bluetooth::ICON_BT_OFF.chars().next().unwrap(), 0xffffff), 0xff5f5f);
-        assert_eq!(super::status_icon_foreground(super::bluetooth::ICON_BT_CONNECTED.chars().next().unwrap(), 0xffffff), 0x00d7af);
-        assert_eq!(super::status_icon_kind(super::bluetooth::ICON_BT.chars().next().unwrap()), Some(super::StatusIcon::Bluetooth));
+    fn textual_status_labels_keep_their_popup_actions_and_state_colors() {
+        use super::{StatusIcon, status_label_kind, status_label_foreground};
+
+        assert_eq!(status_label_kind("WIFI"), Some(StatusIcon::Network));
+        assert_eq!(status_label_kind("LAN"), Some(StatusIcon::Network));
+        assert_eq!(status_label_kind("WAIT"), Some(StatusIcon::Network));
+        assert_eq!(status_label_kind("OFF"), Some(StatusIcon::Network));
+        assert_eq!(status_label_kind("VOL"), Some(StatusIcon::Volume));
+        assert_eq!(status_label_kind("MUTE"), Some(StatusIcon::Volume));
+        assert_eq!(status_label_kind("PWR"), Some(StatusIcon::Battery));
+        assert_eq!(status_label_kind("BT"), Some(StatusIcon::Bluetooth));
+        assert_eq!(status_label_kind("CPU"), None);
+        assert_eq!(status_label_foreground("OFF", 0xffffff), 0xff5f5f);
+        assert_eq!(status_label_foreground("WAIT", 0xffffff), 0xffd75f);
+        assert_eq!(status_label_foreground("MUTE", 0xffffff), 0x808080);
+        assert_eq!(status_label_foreground("WIFI", 0x123456), 0x123456);
+    }
+
+    #[test]
+    fn network_states_are_converted_to_readable_labels() {
+        use super::{ICON_CONNECTING, ICON_OFFLINE, ICON_WIRED, ICON_WIFI, network_status_label};
+
+        assert_eq!(network_status_label(ICON_WIFI), "WIFI");
+        assert_eq!(network_status_label(ICON_WIRED), "LAN");
+        assert_eq!(network_status_label(ICON_CONNECTING), "WAIT");
+        assert_eq!(network_status_label(ICON_OFFLINE), "OFF");
     }
 
     #[test]

@@ -375,9 +375,9 @@ fn handle_button(
                 if x > barw - statusw - gap && x < barw - gap {
                     region = Click::StatusText;
                 } else if network.is_some_and(|(nx, nw)| x >= nx && x < nx + nw as i32) {
-                    // Every icon of the cluster has its own popup; a click in
-                    // the gap goes to the nearest icon.
-                    region = match wm.status_icon_at(idx, x) {
+                    // Every textual status control keeps its existing popup;
+                    // a click in the gap goes to the nearest label.
+                    region = match wm.status_label_at(idx, x) {
                         Some(StatusIcon::Volume) => Click::Volume,
                         Some(StatusIcon::Battery) => Click::Battery,
                         Some(StatusIcon::Bluetooth) => Click::Bluetooth,

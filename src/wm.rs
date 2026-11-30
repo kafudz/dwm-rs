@@ -30,7 +30,7 @@ use crate::keys::{Action, KeyMap, MenuMode, CLEANMASK, LOCK, MOD2};
 use crate::layout::{self, LayoutKind};
 use crate::monitor::Monitor;
 use crate::modules::{decode_modules, ModuleValue};
-use crate::network::{status_icon_kind, StatusIcon};
+use crate::network::{status_label_kind, StatusIcon};
 use crate::rules;
 use crate::systray::Systray;
 use crate::util::{effective_status_width, resolve_status_text, Rect, NUM_TAGS, TAGMASK};
@@ -182,8 +182,8 @@ pub struct Wm {
     pub clock_text: String,
     /// Mirrors the server's XKB Caps Lock state for the bar indicator.
     caps_lock: bool,
-    /// Network/status icon cluster drawn at the right of the bar, immediately
-    /// right of the systray and left of the status area; published by the ticker
+    /// Network/volume/power labels drawn immediately right of the systray and
+    /// left of the status area; published by the ticker
     /// thread, empty until the first poll.
     pub network_text: String,
     /// Raw ticker property, retained to detect updates and support older WMs.
@@ -2253,7 +2253,7 @@ impl Wm {
         ).map(|click| click.action)
     }
 
-    /// Box `(x, width)` of the network icon on monitor `mon_idx`: right-aligned
+    /// Box `(x, width)` of the status-label cluster on monitor `mon_idx`: right-aligned
     /// immediately right of the tray and left of the status area. Mirrors the
     /// geometry in `Bar::draw`, which also uses it to keep the clock clear.
     pub fn network_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
@@ -2264,16 +2264,16 @@ impl Wm {
         self.bar.network_span(status_x, &self.network_text)
     }
 
-    /// Box `(x, width)` of the Caps Lock icon on monitor `mon_idx`: leftmost of
-    /// the status icons before the network cluster. The system tray is placed
-    /// before it, and the clock stays clear of it. Mirrors `Bar::draw`.
+    /// Box `(x, width)` of the Caps Lock indicator on monitor `mon_idx`, leftmost
+    /// of the controls before the status-label cluster. The tray is placed before
+    /// it, and the clock stays clear of it. Mirrors `Bar::draw`.
     pub fn caps_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
         let status_x = self.status_x(mon_idx)?;
         Some(self.bar.caps_span(self.network_span(mon_idx), status_x))
     }
 
     /// Box `(x, width)` of the launcher icon on monitor `mon_idx`: right of
-    /// Caps Lock, immediately left of the network cluster. Mirrors `Bar::draw`.
+    /// Caps Lock, immediately left of the status-label cluster. Mirrors `Bar::draw`.
     pub fn launcher_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
         let status_x = self.status_x(mon_idx)?;
         self.bar
@@ -2306,28 +2306,26 @@ impl Wm {
         Some(width as i32 - reserved as i32 - gap)
     }
 
-    /// Box `(x, width)` of the first status icon of `kind` on monitor
-    /// `mon_idx`. `None` when the cluster has no such icon (for example no
+    /// Box `(x, width)` of the first status label for `kind` on monitor
+    /// `mon_idx`. `None` when the cluster has no such label (for example no
     /// battery on a desktop).
-    pub fn status_icon_span(&self, mon_idx: usize, kind: StatusIcon) -> Option<(i32, u32)> {
+    pub fn status_label_span(&self, mon_idx: usize, kind: StatusIcon) -> Option<(i32, u32)> {
         let span = self.network_span(mon_idx)?;
         let index = self
             .network_text
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .position(|c| status_icon_kind(c) == Some(kind))?;
-        self.bar.status_icon_span(span, &self.network_text, index)
+            .split_whitespace()
+            .position(|label| status_label_kind(label) == Some(kind))?;
+        self.bar.status_label_span(span, &self.network_text, index)
     }
 
-    /// The status icon under bar x coordinate `x` on monitor `mon_idx`.
-    pub fn status_icon_at(&self, mon_idx: usize, x: i32) -> Option<StatusIcon> {
+    /// The status label under bar x coordinate `x` on monitor `mon_idx`.
+    pub fn status_label_at(&self, mon_idx: usize, x: i32) -> Option<StatusIcon> {
         let span = self.network_span(mon_idx)?;
-        let index = self.bar.status_icon_index_at(span, &self.network_text, x)?;
+        let index = self.bar.status_label_index_at(span, &self.network_text, x)?;
         self.network_text
-            .chars()
-            .filter(|c| !c.is_whitespace())
+            .split_whitespace()
             .nth(index)
-            .and_then(status_icon_kind)
+            .and_then(status_label_kind)
     }
 
     /// Read the root window name, falling back to a fixed label.
@@ -2465,7 +2463,7 @@ impl Wm {
     /// centred on the icon's centre.
     fn spawn_status_popup(&mut self, kind: PopupKind, flag: &str, icon: StatusIcon) {
         let anchor = self.monitors.get(self.focused_monitor).and_then(|mon| {
-            self.status_icon_span(self.focused_monitor, icon)
+            self.status_label_span(self.focused_monitor, icon)
                 .map(|(x, w)| mon.full_geometry.x + x + (w / 2) as i32)
         });
         self.spawn_popup(kind, flag, anchor, PopupAnchor::Status(icon));
@@ -2486,7 +2484,7 @@ impl Wm {
         self.spawn_status_popup(PopupKind::System, "--system", StatusIcon::Battery);
     }
 
-    /// Bluetooth controls and connected-device details, below its status icon.
+    /// Bluetooth controls and connected-device details, opened from the network popup.
     pub fn spawn_bluetooth(&mut self) {
         self.spawn_status_popup(PopupKind::Network, "--network", StatusIcon::Bluetooth);
     }

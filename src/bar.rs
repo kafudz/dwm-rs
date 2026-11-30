@@ -34,7 +34,7 @@ use crate::config::Config;
 use crate::font::{dpi_scale, parse_pattern, FontSet};
 use crate::monitor::Monitor;
 use crate::modules::{layout_modules_with_priority, Alignment, ModulePlacement, ModuleValue};
-use crate::network::{status_icon_foreground, status_icon_kind, StatusIcon};
+use crate::network::{status_label_foreground, status_label_kind, StatusIcon};
 
 /// `WM_CLASS` advertised by every bar window, identical to upstream's so
 /// scripts and rules that match the bar keep working.
@@ -44,21 +44,20 @@ pub const STATUS_GAP: u32 = 7;
 /// Horizontal gap between independently rendered status modules.
 pub const MODULE_GAP: u32 = 5;
 
-/// Preferred maximum side length of a status icon cell at 96 DPI. The actual
-/// cell is reduced to the selected font's measured uppercase ink height.
-const STATUS_ICON_BOX: u32 = 18;
-/// Spacing between adjacent status/system icon cells at 96 DPI.
-const STATUS_ICON_GAP: u32 = 7;
-/// Small leading inset before the status/system icon cluster at 96 DPI.
-const STATUS_ICON_LEFT_PAD: u32 = 2;
-/// Right inset after the last icon in the cluster (the bar's right padding), at 96 DPI.
-const STATUS_ICON_RIGHT_PAD: u32 = 9;
-/// Accent line drawn at the top of the bar above the active popup icon.
+/// Horizontal inset inside each textual status control at 96 DPI.
+const STATUS_LABEL_PAD_X: u32 = 5;
+/// Spacing between adjacent textual status controls at 96 DPI.
+const STATUS_LABEL_GAP: u32 = 8;
+/// Small leading inset before the status-label cluster at 96 DPI.
+const STATUS_LABEL_LEFT_PAD: u32 = 2;
+/// Right inset after the final status label (the bar's right padding), at 96 DPI.
+const STATUS_LABEL_RIGHT_PAD: u32 = 9;
+/// Accent line drawn at the top of the bar above the active popup label.
 const POPUP_OVERLINE_HEIGHT: u32 = 2;
 /// Vertical inset of that accent line; it hugs the bar's top edge.
 const POPUP_OVERLINE_Y: i32 = 0;
 
-/// Which bar icon opened the active popup.
+/// Which bar control opened the active popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupAnchor {
     Clock,
@@ -93,75 +92,97 @@ fn scaled_font_size(pattern: &str, requested: Option<f32>, bar_scale: f32) -> f3
     (valid * bar_scale).clamp(1.0, 256.0)
 }
 
-/// Width of `text` rendered as uniform icon cells. Whitespace only separates
-/// icons, so runs of spaces do not add extra width.
-fn status_icons_width_for(text: &str, box_w: u32, gap: u32) -> u32 {
-    let count = text.chars().filter(|c| !c.is_whitespace()).count() as u32;
-    if count == 0 {
-        return 0;
+/// Width of a text-label cluster. Each token receives horizontal padding and
+/// labels are separated by a fixed gap. The measuring closure is the same font
+/// advance calculation used by the renderer, so hit boxes exactly follow text.
+fn status_labels_width_for<F>(text: &str, pad_x: u32, gap: u32, mut measure: F) -> u32
+where
+    F: FnMut(&str) -> u32,
+{
+    let mut total = 0u32;
+    let mut count = 0u32;
+    for label in text.split_whitespace() {
+        if count > 0 {
+            total = total.saturating_add(gap);
+        }
+        total = total.saturating_add(measure(label).saturating_add(pad_x.saturating_mul(2)));
+        count = count.saturating_add(1);
     }
-    count
-        .saturating_mul(box_w)
-        .saturating_add(count.saturating_sub(1).saturating_mul(gap))
+    total
 }
 
-/// Index of the first status icon of `icon` in the cluster text.
-fn status_icon_index_for(text: &str, icon: StatusIcon) -> Option<usize> {
-    text.chars()
-        .filter(|c| !c.is_whitespace())
-        .position(|c| status_icon_kind(c) == Some(icon))
+/// Index of the first status label for `kind` in the rendered label sequence.
+fn status_label_index_for(text: &str, icon: StatusIcon) -> Option<usize> {
+    text.split_whitespace()
+        .position(|label| status_label_kind(label) == Some(icon))
 }
 
-/// Box `(x, width)` of the `index`-th icon (0-based, whitespace ignored) in a
-/// right-aligned cluster span.
-fn icon_span_for(
+/// Box `(x, width)` of the `index`-th status label in a right-aligned cluster.
+/// The label width is measured with the active font and includes its horizontal
+/// padding; `leading_pad` is the cluster's outer left inset.
+fn status_label_span_for<F>(
     span: (i32, u32),
     text: &str,
     index: usize,
-    box_w: u32,
+    pad_x: u32,
     gap: u32,
-    pad: u32,
-) -> Option<(i32, u32)> {
-    let count = text.chars().filter(|c| !c.is_whitespace()).count();
-    if index >= count {
-        return None;
+    leading_pad: u32,
+    mut measure: F,
+) -> Option<(i32, u32)>
+where
+    F: FnMut(&str) -> u32,
+{
+    let mut x = span.0.saturating_add(leading_pad.min(i32::MAX as u32) as i32);
+    for (current, label) in text.split_whitespace().enumerate() {
+        let width = measure(label).saturating_add(pad_x.saturating_mul(2));
+        if current == index {
+            return Some((x, width));
+        }
+        x = x
+            .saturating_add(width.min(i32::MAX as u32) as i32)
+            .saturating_add(gap.min(i32::MAX as u32) as i32);
     }
-    let offset = (index as u32)
-        .saturating_mul(box_w.saturating_add(gap))
-        .min(i32::MAX as u32);
-    let x = span
-        .0
-        .saturating_add(pad as i32)
-        .saturating_add(offset as i32);
-    Some((x, box_w))
+    None
 }
 
-/// Index of the icon whose cell centre is nearest to `x`, so a click in the gap
-/// between two icons still picks the closer one.
-fn icon_index_at(
+/// Index of the label whose clickable cell centre is nearest to `x`. A click
+/// in the inter-label gap is assigned to the nearest adjacent label.
+fn status_label_index_at_for<F>(
     span: (i32, u32),
     text: &str,
     x: i32,
-    box_w: u32,
+    pad_x: u32,
     gap: u32,
-    pad: u32,
-) -> Option<usize> {
-    let count = text.chars().filter(|c| !c.is_whitespace()).count();
-    (0..count)
-        .filter_map(|i| {
-            let (left, w) = icon_span_for(span, text, i, box_w, gap, pad)?;
-            let centre = left + (w / 2) as i32;
-            Some((i, (x - centre).abs()))
+    leading_pad: u32,
+    mut measure: F,
+) -> Option<usize>
+where
+    F: FnMut(&str) -> u32,
+{
+    text.split_whitespace()
+        .enumerate()
+        .filter_map(|(index, _)| {
+            let (left, width) = status_label_span_for(
+                span,
+                text,
+                index,
+                pad_x,
+                gap,
+                leading_pad,
+                &mut measure,
+            )?;
+            let centre = left.saturating_add((width / 2).min(i32::MAX as u32) as i32);
+            Some((index, (x as i64 - centre as i64).unsigned_abs()))
         })
         .min_by_key(|&(_, distance)| distance)
-        .map(|(i, _)| i)
+        .map(|(index, _)| index)
 }
 
-/// Boxes `(caps, launcher)` for the two status icons immediately left of the
-/// network cluster. Both gaps are *visible* pixel gaps between icon edges.
+/// Boxes `(caps, launcher)` for the two status controls immediately left of the
+/// network-label cluster. Both gaps are *visible* pixel gaps between control edges.
 ///
-/// `network_x` is the left edge of the network cluster; its first icon is drawn
-/// `left_pad` pixels into that box. Without a network cluster the launcher sits
+/// `network_x` is the left edge of the status-label cluster; its first label is
+/// drawn `left_pad` pixels into that box. Without a status cluster the launcher sits
 /// `network_gap` pixels left of `status_x`, the left edge of the status area.
 /// The tray anchors to the returned Caps Lock box, the leftmost of the pair.
 fn status_icon_prefix_spans_for(
@@ -186,8 +207,8 @@ fn status_icon_prefix_spans_for(
 }
 
 /// Width of the clock's rendered content (the clock icon, its gap and the
-/// time), which is also the popup overline. The Caps Lock icon is no longer
-/// part of the clock: it sits left of the network icons.
+/// time), which is also the popup overline. The Caps Lock indicator is no longer
+/// part of the clock: it sits left of the status-label cluster.
 fn clock_overline_width_scaled(text_width: u32, clock_icon_size: u32, clock_icon_gap: u32) -> u32 {
     clock_icon_size
         .saturating_add(clock_icon_gap)
@@ -391,32 +412,24 @@ impl Bar {
         self.layout_font().height
     }
 
-    /// Side length of one uniform cell in the compact status icon cluster.
-    /// Scaled from [`STATUS_ICON_BOX`], capped by the bar height so a very short
-    /// bar cannot clip the icons.
-    fn status_icon_box(&self) -> u32 {
-        fit_icon_size(
-            self.scaled_px(STATUS_ICON_BOX),
-            self.font.cap_height,
-            self.height,
-            self.scaled_px(6),
-        )
+    /// Horizontal padding inside each status text label.
+    fn status_label_pad_x(&self) -> u32 {
+        self.scaled_px(STATUS_LABEL_PAD_X).min(self.height.max(1) / 2)
     }
 
-    /// Compact gap between adjacent status/system icon cells.
-    fn status_icon_gap(&self) -> u32 {
-        self.scaled_px(STATUS_ICON_GAP).min(self.height / 2)
+    /// Gap between adjacent status labels.
+    fn status_label_gap(&self) -> u32 {
+        self.scaled_px(STATUS_LABEL_GAP).min(self.height.max(1) / 2)
     }
 
-    /// Small leading inset before the compact status icon cluster.
-    fn status_icon_left_pad(&self) -> u32 {
-        self.scaled_px(STATUS_ICON_LEFT_PAD)
-            .min(self.status_icon_box())
+    /// Small leading inset before the status-label cluster.
+    fn status_label_left_pad(&self) -> u32 {
+        self.scaled_px(STATUS_LABEL_LEFT_PAD)
     }
 
-    /// Trailing inset after the power button, the last icon in the cluster.
-    fn status_icon_right_pad(&self) -> u32 {
-        self.scaled_px(STATUS_ICON_RIGHT_PAD)
+    /// Trailing inset after the last status label.
+    fn status_label_right_pad(&self) -> u32 {
+        self.scaled_px(STATUS_LABEL_RIGHT_PAD)
     }
 
     fn clock_icon_size(&self) -> u32 {
@@ -450,9 +463,9 @@ impl Bar {
         )
     }
 
-    /// Boxes for the status icons before the network cluster. The launcher is
-    /// immediately right of Caps Lock; the tray anchors to Caps Lock. Drawing
-    /// and click hit-testing share these spans.
+    /// Boxes for Caps Lock and launcher controls before the status-label cluster.
+    /// The launcher is immediately right of Caps Lock; the tray anchors there.
+    /// Drawing and click hit-testing share these spans.
     fn status_icon_prefix_spans(
         &self,
         network_span: Option<(i32, u32)>,
@@ -461,7 +474,7 @@ impl Bar {
         status_icon_prefix_spans_for(
             network_span.map(|(nx, _)| nx),
             status_x,
-            self.status_icon_left_pad(),
+            self.status_label_left_pad(),
             self.scaled_px(LAUNCHER_GAP),
             self.scaled_px(LAUNCHER_NETWORK_GAP),
             self.caps_icon_size(),
@@ -469,13 +482,13 @@ impl Bar {
         )
     }
 
-    /// Box `(x, width)` of the Caps Lock icon, just left of the launcher.
+    /// Box `(x, width)` of the Caps Lock indicator, just left of the launcher.
     pub fn caps_span(&self, network_span: Option<(i32, u32)>, status_x: i32) -> (i32, u32) {
         self.status_icon_prefix_spans(network_span, status_x).0
     }
 
-    /// Box `(x, width)` of the launcher icon, right of Caps Lock and left of
-    /// the first network icon. `None` when status icons are disabled.
+    /// Box `(x, width)` of the launcher button, right of Caps Lock and left of
+    /// the first status label. `None` when text rendering is disabled.
     pub fn launcher_span_for_status(
         &self,
         network_span: Option<(i32, u32)>,
@@ -487,68 +500,72 @@ impl Bar {
         Some(self.status_icon_prefix_spans(network_span, status_x).1)
     }
 
-    /// Width of the compact status icon cluster. Whitespace in `text` only
-    /// separates icons; it is collapsed so every icon gets the same cell.
-    pub fn status_icons_width(&self, text: &str) -> u32 {
+    /// Width of the right-aligned status-label cluster. Measurements use the
+    /// main bar font so the visible text and clickable cells stay in lockstep.
+    pub fn status_labels_width(&self, text: &str) -> u32 {
         if !cfg!(feature = "text") {
             return 0;
         }
-        let content = status_icons_width_for(text, self.status_icon_box(), self.status_icon_gap());
+        let content = status_labels_width_for(
+            text,
+            self.status_label_pad_x(),
+            self.status_label_gap(),
+            |label| self.font.text_width(label),
+        );
         if content == 0 {
             0
         } else {
             content
-                .saturating_add(self.status_icon_left_pad())
-                .saturating_add(self.status_icon_right_pad())
+                .saturating_add(self.status_label_left_pad())
+                .saturating_add(self.status_label_right_pad())
         }
     }
 
-    /// Right-aligned span `(x, width)` of the compact status icon cluster.
-    /// The cluster stays on the right, immediately right of the tray and left
-    /// of the status area. `None` when there is no icon text or it would start left of the
-    /// bar.
+    /// Right-aligned span `(x, width)` of the status-label cluster.
     pub fn network_span(&self, right: i32, text: &str) -> Option<(i32, u32)> {
-        let w = self.status_icons_width(text);
+        let w = self.status_labels_width(text);
         if w == 0 {
             return None;
         }
-        let x = right.saturating_sub(w as i32);
+        let x = right.saturating_sub(w.min(i32::MAX as u32) as i32);
         (x >= 0).then_some((x, w))
     }
 
-    /// Box `(x, width)` of the `index`-th icon of the status cluster.
-    pub fn status_icon_span(
+    /// Box `(x, width)` of the `index`-th status label.
+    pub fn status_label_span(
         &self,
         span: (i32, u32),
         text: &str,
         index: usize,
     ) -> Option<(i32, u32)> {
-        icon_span_for(
+        status_label_span_for(
             span,
             text,
             index,
-            self.status_icon_box(),
-            self.status_icon_gap(),
-            self.status_icon_left_pad(),
+            self.status_label_pad_x(),
+            self.status_label_gap(),
+            self.status_label_left_pad(),
+            |label| self.font.text_width(label),
         )
     }
 
-    /// Index of the status icon nearest to `x`.
-    pub fn status_icon_index_at(&self, span: (i32, u32), text: &str, x: i32) -> Option<usize> {
-        icon_index_at(
+    /// Index of the status label nearest to `x`.
+    pub fn status_label_index_at(&self, span: (i32, u32), text: &str, x: i32) -> Option<usize> {
+        status_label_index_at_for(
             span,
             text,
             x,
-            self.status_icon_box(),
-            self.status_icon_gap(),
-            self.status_icon_left_pad(),
+            self.status_label_pad_x(),
+            self.status_label_gap(),
+            self.status_label_left_pad(),
+            |label| self.font.text_width(label),
         )
     }
 
-    /// Draw status icons at the main status font's baseline, with cells sized
-    /// to its uppercase ink height rather than its full line height.
+    /// Draw status labels using the same font metrics as the bar's other text.
+    /// Each label is padded, baseline-aligned, and measured by `text_width`.
     #[allow(clippy::too_many_arguments)]
-    fn draw_status_icons(
+    fn draw_status_labels(
         &self,
         pixels: &mut [u32],
         width: u32,
@@ -557,25 +574,28 @@ impl Bar {
         text: &str,
         fg: u32,
     ) {
-        let box_w = self.status_icon_box();
-        let gap = self.status_icon_gap();
+        let pad_x = self.status_label_pad_x();
+        let gap = self.status_label_gap();
         let font = &self.font;
-        let baseline = font.baseline_y(height);
-        let mut cx = x.saturating_add(self.status_icon_left_pad() as i32);
-        let mut first = true;
-        for c in text.chars() {
-            if c.is_whitespace() {
-                continue;
-            }
-            if !first {
-                cx = cx.saturating_add(gap as i32);
-            }
-            let icon_fg = status_icon_foreground(c, fg);
-            font.draw_icon_at_baseline(
-                pixels, width, height, cx, baseline, box_w, box_w, c, icon_fg,
+        let mut cx = x.saturating_add(self.status_label_left_pad() as i32);
+        for label in text.split_whitespace() {
+            let label_width = font.text_width(label);
+            let cell_width = label_width.saturating_add(pad_x.saturating_mul(2));
+            let color = status_label_foreground(label, fg);
+            font.draw_text(
+                pixels,
+                width,
+                height,
+                cx,
+                0,
+                cell_width,
+                pad_x,
+                label,
+                color,
             );
-            cx = cx.saturating_add(box_w as i32);
-            first = false;
+            cx = cx
+                .saturating_add(cell_width.min(i32::MAX as u32) as i32)
+                .saturating_add(gap.min(i32::MAX as u32) as i32);
         }
     }
 
@@ -839,19 +859,18 @@ impl Bar {
             }
         }
 
-        // Compact status icons: right-aligned immediately to the right of the
-        // tray and just left of the status area. Each glyph is scaled into the
-        // same square cell, so the icons all have the same size regardless of
-        // their natural ink bounds.
+        // Compact status labels: right-aligned immediately to the right of the
+        // tray and just left of the status area. Text widths and click spans use
+        // the same font metrics, so every label remains a precise button.
         let mut right_limit = status_x;
         let mut overline: Option<(i32, u32)> = None;
         let net = network_span.filter(|&(nx, _)| nx >= x);
         let network_left = net.map(|(nx, nw)| {
             FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
-            self.draw_status_icons(&mut pixels, width, height, nx, network_text, c.norm_fg);
+            self.draw_status_labels(&mut pixels, width, height, nx, network_text, c.norm_fg);
             if let Some(PopupAnchor::Status(icon)) = active_popup {
-                if let Some(index) = status_icon_index_for(network_text, icon) {
-                    overline = self.status_icon_span((nx, nw), network_text, index);
+                if let Some(index) = status_label_index_for(network_text, icon) {
+                    overline = self.status_label_span((nx, nw), network_text, index);
                 }
             }
             right_limit = right_limit.min(nx);
@@ -923,7 +942,7 @@ impl Bar {
         }
 
         // Clock, centred on the monitor. It is only drawn when it fits between
-        // the layout symbol and the network icon / status area; the click
+        // the layout symbol and the status-label / status-text area; the click
         // hit-test in `event.rs` applies the same rule.
         if let Some((cx, cw)) = self.clock_span(full_width, clock_text) {
             let fits = cx >= x
@@ -1188,12 +1207,11 @@ mod tests {
     }
 
     #[test]
-    fn status_icon_geometry_matches_compact_bar_spec() {
-        // Preferred maximum; the actual cell follows the measured font cap height.
-        assert_eq!(STATUS_ICON_BOX, 18);
-        assert_eq!(STATUS_ICON_GAP, 7);
-        assert_eq!(STATUS_ICON_LEFT_PAD, 2);
-        assert_eq!(STATUS_ICON_RIGHT_PAD, 9);
+    fn status_label_geometry_matches_compact_bar_spec() {
+        assert_eq!(STATUS_LABEL_PAD_X, 5);
+        assert_eq!(STATUS_LABEL_GAP, 8);
+        assert_eq!(STATUS_LABEL_LEFT_PAD, 2);
+        assert_eq!(STATUS_LABEL_RIGHT_PAD, 9);
     }
 
     #[test]
@@ -1217,12 +1235,12 @@ mod tests {
         assert_eq!(LAUNCHER_ICON_SIZE, 18);
         assert_eq!(CAPS_ICON_SIZE, 18);
 
-        // Network cluster box at 1700; its first icon starts 2 px in. Both
-        // icon gaps use the same 9 px baseline spacing as the bar renderer.
+        // Status cluster box at 1700; its first label starts 2 px in. The
+        // launcher-to-label gap matches the bar renderer.
         let (caps, launcher) = status_icon_prefix_spans_for(
             Some(1700),
             1900,
-            STATUS_ICON_LEFT_PAD,
+            STATUS_LABEL_LEFT_PAD,
             LAUNCHER_GAP,
             LAUNCHER_NETWORK_GAP,
             10,
@@ -1233,14 +1251,14 @@ mod tests {
         assert_eq!(caps.0 + caps.1 as i32 + LAUNCHER_GAP as i32, launcher.0);
         assert_eq!(
             launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,
-            1700 + STATUS_ICON_LEFT_PAD as i32
+            1700 + STATUS_LABEL_LEFT_PAD as i32
         );
 
         // Without a network cluster both compact gaps are kept to the status area.
         let (caps, launcher) = status_icon_prefix_spans_for(
             None,
             1900,
-            STATUS_ICON_LEFT_PAD,
+            STATUS_LABEL_LEFT_PAD,
             LAUNCHER_GAP,
             LAUNCHER_NETWORK_GAP,
             10,
@@ -1265,55 +1283,62 @@ mod tests {
         );
         assert_eq!(caps.0, i32::MIN);
         assert_eq!(launcher.0, i32::MIN);
-        // The clock's width still excludes both status icons.
+        // The clock's width still excludes both leading status controls.
         assert_eq!(clock_overline_width_scaled(40, 10, 5), 10 + 5 + 40);
     }
 
     #[test]
-    fn status_icon_cells_are_uniform_and_compact() {
-        assert_eq!(status_icons_width_for("", 20, 5), 0);
-        assert_eq!(status_icons_width_for("   ", 20, 5), 0);
-        assert_eq!(status_icons_width_for("A", 20, 5), 20);
-        assert_eq!(status_icons_width_for("A B", 20, 5), 45);
-        assert_eq!(status_icons_width_for("A  B", 20, 5), 45);
-        assert_eq!(status_icons_width_for("A B C D", 20, 5), 95);
+    fn status_label_width_uses_measured_text_and_compact_padding() {
+        let measure = |label: &str| (label.len() as u32) * 8;
+        assert_eq!(status_labels_width_for("", 4, 8, measure), 0);
+        assert_eq!(status_labels_width_for("   ", 4, 8, measure), 0);
+        assert_eq!(status_labels_width_for("NET", 4, 8, measure), 32);
+        assert_eq!(status_labels_width_for("NET VOL", 4, 8, measure), 72);
+        assert_eq!(status_labels_width_for("NET  VOL", 4, 8, measure), 72);
+        assert_eq!(status_labels_width_for("WIFI VOL PWR", 5, 8, measure), 126);
+        assert_eq!(status_labels_width_for("WIFI MUTE PWR", 4, 8, measure), 128);
     }
 
     #[test]
-    fn popup_overline_finds_the_clicked_status_icon() {
-        use crate::network::{ICON_VOL_MID, ICON_WIFI};
-
+    fn popup_overline_finds_the_clicked_status_label() {
         assert_eq!((POPUP_OVERLINE_Y, POPUP_OVERLINE_HEIGHT), (0, 2));
-        let text = format!("{ICON_WIFI} {ICON_VOL_MID}");
-        assert_eq!(status_icon_index_for(&text, StatusIcon::Network), Some(0));
-        assert_eq!(status_icon_index_for(&text, StatusIcon::Volume), Some(1));
+        let text = "WIFI VOL";
+        assert_eq!(status_label_index_for(&text, StatusIcon::Network), Some(0));
+        assert_eq!(status_label_index_for(&text, StatusIcon::Volume), Some(1));
     }
 
     #[test]
-    fn icon_spans_follow_the_cluster_order() {
-        let span = (100, 16 * 4 + 16 * 3 + 2);
-        for (i, want) in [(0, 102), (1, 134), (2, 166), (3, 198)] {
-            assert_eq!(
-                icon_span_for(span, "A B C D", i, 16, 16, 2),
-                Some((want, 16))
-            );
-        }
-        assert_eq!(icon_span_for(span, "A B C D", 4, 16, 16, 2), None);
-        assert_eq!(icon_span_for((0, 0), "  ", 0, 16, 16, 2), None);
+    fn status_label_spans_follow_measured_text_widths() {
+        let measure = |label: &str| (label.len() as u32) * 8;
+        let span = (100, 139);
+        assert_eq!(
+            status_label_span_for(span, "WIFI MUTE PWR", 0, 4, 8, 2, measure),
+            Some((102, 40))
+        );
+        assert_eq!(
+            status_label_span_for(span, "WIFI MUTE PWR", 1, 4, 8, 2, measure),
+            Some((150, 40))
+        );
+        assert_eq!(
+            status_label_span_for(span, "WIFI MUTE PWR", 2, 4, 8, 2, measure),
+            Some((198, 32))
+        );
+        assert_eq!(status_label_span_for(span, "NET VOL", 2, 4, 8, 2, measure), None);
+        assert_eq!(status_label_span_for((0, 0), "  ", 0, 4, 8, 2, measure), None);
     }
 
     #[test]
-    fn clicks_pick_the_nearest_icon_even_in_the_gaps() {
-        let span = (100, 16 * 4 + 16 * 3 + 2);
-        let at = |x| icon_index_at(span, "A B C D", x, 16, 16, 2);
-        assert_eq!(at(110), Some(0));
-        assert_eq!(at(142), Some(1));
-        assert_eq!(at(152), Some(1));
-        assert_eq!(at(164), Some(2));
-        assert_eq!(at(206), Some(3));
-        assert_eq!(at(1000), Some(3));
+    fn clicks_pick_the_nearest_status_label_even_in_the_gaps() {
+        let measure = |label: &str| (label.len() as u32) * 8;
+        let span = (100, 139);
+        let at = |x| status_label_index_at_for(span, "WIFI MUTE PWR", x, 4, 8, 2, measure);
+        assert_eq!(at(115), Some(0));
+        assert_eq!(at(165), Some(1));
+        assert_eq!(at(185), Some(1));
+        assert_eq!(at(205), Some(2));
+        assert_eq!(at(1000), Some(2));
         assert_eq!(at(-50), Some(0));
-        assert_eq!(icon_index_at(span, "", 110, 16, 16, 2), None);
+        assert_eq!(status_label_index_at_for(span, "", 110, 4, 8, 2, measure), None);
     }
 
     #[test]
