@@ -37,6 +37,32 @@ pub const XEMBED_MAPPED: u32 = 1;
 const UNMAP_STRIKE_LIMIT: u8 = 3;
 /// Strikes older than this decay, so a legitimate hide much later still works.
 const UNMAP_STRIKE_WINDOW: Duration = Duration::from_secs(2);
+
+/// Scale tray metrics from the 96-DPI configuration units, matching the bar.
+fn tray_scaled_px(config: &Config, base: u32) -> u32 {
+    crate::clock::scale_px(base, config.dpi)
+}
+
+/// Keep tray icons inside the bar's vertical content area. A zero `bar_height`
+/// means the main bar derives its height from the font, so retain the preferred
+/// icon size and let the final bar geometry constrain placement.
+fn tray_icon_limit(config: &Config) -> u32 {
+    let preferred = tray_scaled_px(config, config.systray_icon_size);
+    if config.bar_height == 0 {
+        return preferred;
+    }
+    let bar_height = tray_scaled_px(config, config.bar_height);
+    let inset = tray_scaled_px(config, 6);
+    preferred.min(bar_height.saturating_sub(inset).max(1))
+}
+
+fn tray_spacing(config: &Config) -> u32 {
+    tray_scaled_px(config, config.systray_spacing)
+}
+
+fn tray_network_gap(config: &Config) -> u32 {
+    tray_scaled_px(config, config.systray_network_gap)
+}
 /// Left edge of the tray window in screen coordinates. By default the tray
 /// sits before the Caps Lock icon, which `network_left` is the left edge of (the
 /// Caps Lock icon is drawn just left of the network icon cluster). When that
@@ -52,11 +78,11 @@ fn tray_x(
     if !config.systray_before_network {
         return right.max(mon.x);
     }
-    let gap = config.systray_network_gap.min(i32::MAX as u32) as i32;
+    let gap = tray_network_gap(config).min(i32::MAX as u32) as i32;
     let total = total.min(i32::MAX as u32) as i32;
     let status_width = status_width.min(mon.w) as i32;
     let status_gap = if status_width > 0 {
-        config.status_gap.min(mon.w) as i32
+        tray_scaled_px(config, config.status_gap).min(mon.w) as i32
     } else {
         0
     };
@@ -154,11 +180,10 @@ fn compute_icon_size(geom_w: u16, geom_h: u16, max_size: u32) -> (u32, u32) {
     (w, h)
 }
 
-/// Vertically place an embedded tray icon 2 px above centre in the bar.
-/// Clamp at the top edge for short bars so the child window never gets a
-/// negative Y coordinate.
+/// Centre an embedded tray icon vertically, matching the text and glyph
+/// baselines used by the main bar renderer.
 fn tray_icon_y(bar_height: u32, icon_height: u32) -> i32 {
-    ((bar_height.saturating_sub(icon_height) / 2).saturating_sub(2)).min(i32::MAX as u32) as i32
+    (bar_height.saturating_sub(icon_height) / 2).min(i32::MAX as u32) as i32
 }
 
 impl Systray {
@@ -332,7 +357,7 @@ impl Systray {
             return Ok(());
         };
 
-        let (w, h) = compute_icon_size(geom.width, geom.height, config.systray_icon_size);
+        let (w, h) = compute_icon_size(geom.width, geom.height, tray_icon_limit(config));
         let active =
             xembed_flags(atoms, conn, window).is_none_or(|flags| flags & XEMBED_MAPPED != 0);
 
@@ -444,7 +469,7 @@ impl Systray {
         let Some(icon) = self.icons.iter_mut().find(|i| i.window == window) else {
             return false;
         };
-        let (w, h) = compute_icon_size(width, height, config.systray_icon_size);
+        let (w, h) = compute_icon_size(width, height, tray_icon_limit(config));
         icon.width = w;
         icon.height = h;
         self.dirty = true;
@@ -494,14 +519,13 @@ impl Systray {
             return 1;
         }
         let mut w = 0u32;
+        let spacing = tray_spacing(config);
         for icon in &self.icons {
             if icon.active {
-                w = w
-                    .saturating_add(icon.width)
-                    .saturating_add(config.systray_spacing);
+                w = w.saturating_add(icon.width).saturating_add(spacing);
             }
         }
-        w.saturating_add(config.systray_spacing)
+        w.saturating_add(spacing)
     }
 
     /// Pick the monitor index the tray belongs to (pinning or selected).
@@ -603,7 +627,8 @@ impl Systray {
         )?;
         conn.map_window(self.window)?;
 
-        let mut cursor = x + config.systray_spacing as i32;
+        let spacing = tray_spacing(config).min(i32::MAX as u32) as i32;
+        let mut cursor = x.saturating_add(spacing);
         for icon in self.icons.iter().filter(|i| i.active) {
             let h = icon.height.min(mon.h).max(1);
             let w = icon.width.min(mon.w).max(1);
@@ -612,7 +637,7 @@ impl Systray {
             if let Err(err) = conn.configure_window(
                 icon.window,
                 &ConfigureWindowAux::new()
-                    .x(cursor - x)
+                    .x(cursor.saturating_sub(x))
                     .y(tray_icon_y(mon.h, h))
                     .width(w)
                     .height(h),
@@ -626,7 +651,9 @@ impl Systray {
             )
             .ok();
             conn.map_window(icon.window).ok();
-            cursor += w as i32 + config.systray_spacing as i32;
+            cursor = cursor
+                .saturating_add(w.min(i32::MAX as u32) as i32)
+                .saturating_add(spacing);
         }
         for icon in self.icons.iter().filter(|i| !i.active) {
             conn.unmap_window(icon.window).ok();
@@ -707,8 +734,21 @@ mod tests {
     #[test]
     fn network_gap_is_independent_of_internal_tray_spacing() {
         let config = &crate::config::DEFAULT_CONFIG;
-        assert_eq!(config.systray_network_gap, 10);
-        assert_eq!(config.systray_spacing, 20);
+        assert_eq!(tray_network_gap(config), 8);
+        assert_eq!(tray_spacing(config), 8);
+    }
+
+    #[test]
+    fn tray_metrics_scale_with_dpi_and_respect_bar_height() {
+        let mut config = crate::config::DEFAULT_CONFIG;
+        assert_eq!(tray_icon_limit(&config), 14);
+        assert_eq!(tray_spacing(&config), 8);
+        config.dpi = 144.0;
+        assert_eq!(tray_icon_limit(&config), 21);
+        assert_eq!(tray_spacing(&config), 12);
+        config.dpi = 96.0;
+        config.bar_height = 16;
+        assert_eq!(tray_icon_limit(&config), 10);
     }
 
     #[test]
@@ -736,10 +776,10 @@ mod tests {
     }
 
     #[test]
-    fn tray_icons_are_lifted_two_pixels_and_clamped() {
-        assert_eq!(tray_icon_y(32, 16), 6);
-        assert_eq!(tray_icon_y(33, 16), 6);
-        assert_eq!(tray_icon_y(31, 16), 5);
+    fn tray_icons_are_centered_and_clamped() {
+        assert_eq!(tray_icon_y(32, 14), 9);
+        assert_eq!(tray_icon_y(33, 14), 9);
+        assert_eq!(tray_icon_y(31, 14), 8);
         assert_eq!(tray_icon_y(8, 8), 0);
         assert_eq!(tray_icon_y(1, 1), 0);
         assert_eq!(tray_icon_y(0, 1), 0);

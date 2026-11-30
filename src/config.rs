@@ -313,12 +313,12 @@ pub const DEFAULT_CONFIG: Config = Config {
     show_bar: true,
     top_bar: true,
     dpi: DEFAULT_DPI,
-    bar_height: 35,
+    bar_height: 32,
     status_gap: 6,
-    font: "Iosevka Nerd Font:size=16",
-    workspace_font: "Iosevka Nerd Font:size=16",
+    font: "Iosevka Nerd Font:size=14",
+    workspace_font: "Iosevka Nerd Font:size=14",
     workspace_font_size: None,
-    layout_font: "Iosevka Nerd Font:size=16",
+    layout_font: "Iosevka Nerd Font:size=14",
     colors: Colors {
         norm_fg: GRAY3,
         norm_bg: GRAY1,
@@ -361,9 +361,9 @@ pub const DEFAULT_CONFIG: Config = Config {
     show_systray: true,
     systray_pinning: None,
     systray_before_network: true,
-    systray_spacing: 20,
-    systray_network_gap: 10,
-    systray_icon_size: 16,
+    systray_spacing: 8,
+    systray_network_gap: 8,
+    systray_icon_size: 14,
     systray_pinning_fail_first: true,
     keys: &ALL_KEYS,
     buttons: &[
@@ -476,13 +476,16 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.tags.len(), NUM_TAGS);
         assert_eq!(DEFAULT_CONFIG.border_px, 1);
         assert_eq!(DEFAULT_CONFIG.dpi, 96.0);
-        assert_eq!(DEFAULT_CONFIG.bar_height, 35);
+        assert_eq!(DEFAULT_CONFIG.bar_height, 32);
         assert_eq!(DEFAULT_CONFIG.master_factor, 0.50);
         assert_eq!(DEFAULT_CONFIG.refresh_rate, 60);
-        assert_eq!(DEFAULT_CONFIG.font, "Iosevka Nerd Font:size=16");
-        assert_eq!(DEFAULT_CONFIG.workspace_font, "Iosevka Nerd Font:size=16");
+        assert_eq!(DEFAULT_CONFIG.font, "Iosevka Nerd Font:size=14");
+        assert_eq!(DEFAULT_CONFIG.workspace_font, "Iosevka Nerd Font:size=14");
         assert_eq!(DEFAULT_CONFIG.workspace_font_size, None);
-        assert_eq!(DEFAULT_CONFIG.layout_font, "Iosevka Nerd Font:size=16");
+        assert_eq!(DEFAULT_CONFIG.layout_font, "Iosevka Nerd Font:size=14");
+        assert_eq!(DEFAULT_CONFIG.systray_icon_size, 14);
+        assert_eq!(DEFAULT_CONFIG.systray_spacing, 8);
+        assert_eq!(DEFAULT_CONFIG.systray_network_gap, 8);
         assert_eq!(DEFAULT_CONFIG.rules.len(), 2);
         assert!(!DEFAULT_CONFIG.keys.is_empty());
         assert!(!DEFAULT_CONFIG.buttons.is_empty());

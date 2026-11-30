@@ -47,11 +47,11 @@ pub const MODULE_GAP: u32 = 4;
 /// Side length of one compact status icon cell at 96 DPI, in pixels.
 const STATUS_ICON_BOX: u32 = 14;
 /// Spacing between adjacent status/system icon cells at 96 DPI.
-const STATUS_ICON_GAP: u32 = 20;
+const STATUS_ICON_GAP: u32 = 8;
 /// Small leading inset before the status/system icon cluster at 96 DPI.
 const STATUS_ICON_LEFT_PAD: u32 = 2;
 /// Right inset after the last icon in the cluster (the bar's right padding), at 96 DPI.
-const STATUS_ICON_RIGHT_PAD: u32 = 15;
+const STATUS_ICON_RIGHT_PAD: u32 = 8;
 /// Accent line drawn at the top of the bar above the active popup icon.
 const POPUP_OVERLINE_HEIGHT: u32 = 2;
 /// Vertical inset of that accent line; it hugs the bar's top edge.
@@ -71,13 +71,26 @@ fn centered_icon_y(bar_height: u32, icon_size: u32) -> i32 {
     (bar_height.saturating_sub(icon_size) / 2) as i32
 }
 
-/// Lift a bar icon slightly above the geometric centre of its cell.
-/// The offset is visual-only and clamps at the top edge for short bars, so
-/// no icon can acquire a negative drawing coordinate.
+/// Bar glyphs are centred exactly like text and embedded tray icons. Keeping
+/// one vertical alignment rule avoids the subtle upward drift from separately
+/// "lifting" icon classes by a fixed number of pixels.
 fn bar_icon_y(bar_height: u32, icon_size: u32) -> i32 {
     centered_icon_y(bar_height, icon_size)
-        .saturating_sub(2)
-        .max(0)
+}
+
+/// Keep icon ink proportional to the configured font and available bar space.
+/// `vertical_inset` reserves breathing room above and below the glyph; for very
+/// short custom bars the cell shrinks instead of clipping into adjacent UI.
+fn fit_icon_size(
+    preferred: u32,
+    font_height: u32,
+    bar_height: u32,
+    vertical_inset: u32,
+) -> u32 {
+    preferred
+        .min(font_height.max(1))
+        .min(bar_height.saturating_sub(vertical_inset).max(1))
+        .max(1)
 }
 
 /// Clock glyph uses the same vertical alignment as the other bar icons.
@@ -364,12 +377,17 @@ impl Bar {
     /// Scaled from [`STATUS_ICON_BOX`], capped by the bar height so a very short
     /// bar cannot clip the icons.
     fn status_icon_box(&self) -> u32 {
-        self.scaled_px(STATUS_ICON_BOX).min(self.height.max(1))
+        fit_icon_size(
+            self.scaled_px(STATUS_ICON_BOX),
+            self.workspace_font().height,
+            self.height,
+            self.scaled_px(6),
+        )
     }
 
     /// Compact gap between adjacent status/system icon cells.
     fn status_icon_gap(&self) -> u32 {
-        self.scaled_px(STATUS_ICON_GAP)
+        self.scaled_px(STATUS_ICON_GAP).min(self.height / 2)
     }
 
     /// Small leading inset before the compact status icon cluster.
@@ -384,7 +402,12 @@ impl Bar {
     }
 
     fn clock_icon_size(&self) -> u32 {
-        self.scaled_px(CLOCK_ICON_SIZE).min(self.height.max(1))
+        fit_icon_size(
+            self.scaled_px(CLOCK_ICON_SIZE),
+            self.workspace_font().height,
+            self.height,
+            self.scaled_px(6),
+        )
     }
 
     fn clock_icon_gap(&self) -> u32 {
@@ -392,11 +415,21 @@ impl Bar {
     }
 
     fn launcher_icon_size(&self) -> u32 {
-        self.scaled_px(LAUNCHER_ICON_SIZE).min(self.height.max(1))
+        fit_icon_size(
+            self.scaled_px(LAUNCHER_ICON_SIZE),
+            self.workspace_font().height,
+            self.height,
+            self.scaled_px(6),
+        )
     }
 
     fn caps_icon_size(&self) -> u32 {
-        self.scaled_px(CAPS_ICON_SIZE).min(self.height.max(1))
+        fit_icon_size(
+            self.scaled_px(CAPS_ICON_SIZE),
+            self.workspace_font().height,
+            self.height,
+            self.scaled_px(6),
+        )
     }
 
     /// Boxes for the status icons before the network cluster. The launcher is
@@ -1079,7 +1112,7 @@ mod tests {
             false,
         )
         .expect("workspace font must be loadable");
-        assert!((font.size() - 16.0).abs() < 0.01);
+        assert!((font.size() - 14.0).abs() < 0.01);
         assert!(font.text_width("1") > 0);
     }
 
@@ -1088,7 +1121,7 @@ mod tests {
         let config = &crate::config::DEFAULT_CONFIG;
         let font = FontSet::load_with_dpi(config.layout_font, None, config.dpi, false)
             .expect("layout font must be loadable");
-        assert!((font.size() - 16.0).abs() < 0.01);
+        assert!((font.size() - 14.0).abs() < 0.01);
         assert!(font.text_width("T") > 0);
     }
 
@@ -1108,50 +1141,59 @@ mod tests {
     }
 
     #[test]
-    fn all_bar_icons_are_lifted_two_pixels_and_clamped() {
+    fn bar_icons_are_centered_and_clamped() {
         assert_eq!(centered_icon_y(32, STATUS_ICON_BOX), 9);
-        assert_eq!(bar_icon_y(32, STATUS_ICON_BOX), 7);
-        assert_eq!(clock_icon_y(32, CLOCK_ICON_SIZE), 7);
+        assert_eq!(bar_icon_y(32, STATUS_ICON_BOX), 9);
+        assert_eq!(clock_icon_y(32, CLOCK_ICON_SIZE), 9);
         assert_eq!(centered_icon_y(35, STATUS_ICON_BOX), 10);
-        assert_eq!(bar_icon_y(35, STATUS_ICON_BOX), 8);
-        assert_eq!(clock_icon_y(35, CLOCK_ICON_SIZE), 8);
-        assert_eq!(bar_icon_y(33, STATUS_ICON_BOX), 7);
-        assert_eq!(bar_icon_y(31, STATUS_ICON_BOX), 6);
+        assert_eq!(bar_icon_y(35, STATUS_ICON_BOX), 10);
+        assert_eq!(clock_icon_y(35, CLOCK_ICON_SIZE), 10);
+        assert_eq!(bar_icon_y(33, STATUS_ICON_BOX), 9);
+        assert_eq!(bar_icon_y(31, STATUS_ICON_BOX), 8);
         assert_eq!(bar_icon_y(8, 8), 0);
         assert_eq!(bar_icon_y(1, 1), 0);
         assert_eq!(bar_icon_y(0, 1), 0);
     }
 
     #[test]
+    fn fitted_icon_size_respects_font_and_bar_height() {
+        assert_eq!(fit_icon_size(14, 16, 32, 6), 14);
+        assert_eq!(fit_icon_size(14, 12, 32, 6), 12);
+        assert_eq!(fit_icon_size(14, 16, 16, 6), 10);
+        assert_eq!(fit_icon_size(14, 16, 4, 6), 1);
+    }
+
+    #[test]
     fn status_icon_geometry_matches_compact_bar_spec() {
         assert_eq!(STATUS_ICON_BOX, 14);
-        assert_eq!(STATUS_ICON_GAP, 20);
+        assert_eq!(STATUS_ICON_GAP, 8);
         assert_eq!(STATUS_ICON_LEFT_PAD, 2);
-        assert_eq!(STATUS_ICON_RIGHT_PAD, 15);
+        assert_eq!(STATUS_ICON_RIGHT_PAD, 8);
     }
 
     #[test]
     fn clock_gaps_are_exact_at_96_dpi() {
-        assert_eq!(CLOCK_ICON_GAP, 10);
-        assert_eq!(clock_overline_width_scaled(40, 14, 10), 14 + 10 + 40);
+        assert_eq!(CLOCK_ICON_GAP, 7);
+        assert_eq!(clock_overline_width_scaled(40, 14, 7), 14 + 7 + 40);
         assert_eq!(CAPS_ICON.chars().count(), 1);
         assert_eq!(CAPS_UNLOCK_ICON.chars().count(), 1);
     }
 
     #[test]
-    fn launcher_sits_right_of_caps_with_twenty_pixel_gaps() {
+    fn launcher_sits_right_of_caps_with_compact_gaps() {
         assert_eq!(LAUNCHER_ICON.chars().count(), 1);
         assert_eq!(LAUNCHER_ICON, "\u{f0349}");
-        assert_eq!(LAUNCHER_GAP, 20);
-        assert_eq!(LAUNCHER_NETWORK_GAP, 20);
+        assert_eq!(LAUNCHER_GAP, 12);
+        assert_eq!(LAUNCHER_NETWORK_GAP, 12);
         assert_eq!(LAUNCHER_ICON_SIZE, 14);
         assert_eq!(CAPS_ICON_SIZE, 14);
 
         // Network cluster box at 1700; its first icon starts 2 px in. Caps is
-        // 20 px left of the launcher, which is 20 px left of that first icon.
-        let (caps, launcher) = status_icon_prefix_spans_for(Some(1700), 1900, 2, 20, 20, 14, 14);
-        assert_eq!(caps, (1634, 14));
-        assert_eq!(launcher, (1668, 14));
+        // 12 px left of the launcher, which is 12 px left of that first icon.
+        let (caps, launcher) =
+            status_icon_prefix_spans_for(Some(1700), 1900, 2, 12, 12, 14, 14);
+        assert_eq!(caps, (1650, 14));
+        assert_eq!(launcher, (1676, 14));
         assert_eq!(caps.0 + caps.1 as i32 + LAUNCHER_GAP as i32, launcher.0);
         assert_eq!(
             launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,
@@ -1159,9 +1201,10 @@ mod tests {
         );
 
         // Without a network cluster both gaps are kept to the status area.
-        let (caps, launcher) = status_icon_prefix_spans_for(None, 1900, 2, 20, 20, 14, 14);
-        assert_eq!(caps, (1832, 14));
-        assert_eq!(launcher, (1866, 14));
+        let (caps, launcher) =
+            status_icon_prefix_spans_for(None, 1900, 2, 12, 12, 14, 14);
+        assert_eq!(caps, (1848, 14));
+        assert_eq!(launcher, (1874, 14));
         assert_eq!(
             launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,
             1900
@@ -1180,7 +1223,7 @@ mod tests {
         assert_eq!(caps.0, i32::MIN);
         assert_eq!(launcher.0, i32::MIN);
         // The clock's width still excludes both status icons.
-        assert_eq!(clock_overline_width_scaled(40, 14, 10), 14 + 10 + 40);
+        assert_eq!(clock_overline_width_scaled(40, 14, 7), 14 + 7 + 40);
     }
 
     #[test]
