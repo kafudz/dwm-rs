@@ -30,6 +30,12 @@ pub enum ModuleKind {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub enum ThresholdDirection {
+    HigherIsWorse,
+    LowerIsWorse,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct ModuleSpec {
     /// Whether this module is active and published to the bar.
     pub enabled: bool,
@@ -41,6 +47,14 @@ pub struct ModuleSpec {
     /// RGB foreground and background colors (0xRRGGBB).
     pub foreground: u32,
     pub background: u32,
+    /// Optional metric thresholds for automatic foreground color changes.
+    /// `warning_at` is evaluated before `critical_at`; set both to None to
+    /// keep the static foreground color.
+    pub warning_at: Option<u8>,
+    pub critical_at: Option<u8>,
+    pub warning_foreground: u32,
+    pub critical_foreground: u32,
+    pub threshold_direction: ThresholdDirection,
     /// Optional built-in or external action for this module's mouse binding.
     pub click: Option<ModuleClick>,
 }
@@ -179,13 +193,15 @@ pub fn layout_modules(widths: &[u32], alignments: &[Alignment], left: i32, right
 /// Edit this list to configure the bar's modules, their icons, placement and
 /// refresh intervals. Script examples use absolute executable paths and argv.
 pub const MODULES: &[ModuleSpec] = &[
-    ModuleSpec { enabled: true, name: "cpu", icon: "CPU", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, click: None },
-    ModuleSpec { enabled: true, name: "memory", icon: "MEM", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, click: None },
-    ModuleSpec { enabled: true, name: "battery", icon: "BAT", alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, click: None },
+    ModuleSpec { enabled: true, name: "cpu", icon: "CPU", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, warning_at: Some(70), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "memory", icon: "MEM", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, warning_at: Some(75), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "battery", icon: "BAT", alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, warning_at: Some(30), critical_at: Some(15), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::LowerIsWorse, click: None },
     // Example script module with a custom click action (no shell):
     // ModuleSpec { enabled: true, name: "volume", icon: "VOL", alignment: Alignment::Right, interval: Duration::from_secs(3),
     //     kind: ModuleKind::Script { argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout_ms: 700 },
     //     foreground: 0xffffff, background: 0x303030,
+    //     warning_at: None, critical_at: None, warning_foreground: 0xffd75f,
+    //     critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse,
     //     click: Some(ModuleClick { button: 1, modifiers: 0, action: Action::Volume }) },
     // Built-in actions include Calendar, Network, Volume, Battery, ToggleBar and Menu(...).
     // Use Action::Spawn(&["/path/to/program", "arg"]) for a custom command.
@@ -223,11 +239,12 @@ pub fn decode_modules(wire: &str) -> Option<Vec<ModuleValue>> {
         let text = sanitize_display_value(text);
         if text.is_empty() { continue; }
         seen[index] = true;
+        let metric = parse_percent_metric(&text);
         values.push(ModuleValue {
             name: spec.name,
             text,
             alignment: spec.alignment,
-            foreground: spec.foreground & 0x00ff_ffff,
+            foreground: module_foreground(spec, metric) & 0x00ff_ffff,
             background: spec.background & 0x00ff_ffff,
             click: spec.click,
         });
@@ -240,6 +257,7 @@ pub struct Sampler {
     previous_cpu: Option<(u64, u64)>,
     last_sample: Vec<Option<Instant>>,
     last_values: Vec<String>,
+    last_metrics: Vec<Option<u8>>,
 }
 
 impl Sampler {
@@ -266,23 +284,39 @@ impl Sampler {
         if self.last_sample.len() != MODULES.len() {
             self.last_sample = vec![None; MODULES.len()];
             self.last_values = vec![String::new(); MODULES.len()];
+            self.last_metrics = vec![None; MODULES.len()];
         }
         let now = Instant::now();
         for (index, module) in MODULES.iter().enumerate() {
             if !module.enabled {
                 self.last_values[index].clear();
+                self.last_metrics[index] = None;
                 continue;
             }
             let due = self.last_sample[index]
                 .map(|last| now.saturating_duration_since(last) >= module.interval)
                 .unwrap_or(true);
             if !due { continue; }
-            let value = match module.kind {
-                ModuleKind::Cpu => self.cpu_percent().map(|v| format!("{v:>2}%")),
-                ModuleKind::Memory => memory_percent().map(|v| format!("{v:>2}%")),
-                ModuleKind::Battery => battery_percent().map(|(v, charging)| format!("{v:>2}%{}", if charging { "+" } else { "" })),
-                ModuleKind::Script { argv, timeout_ms } => run_script(argv, timeout_ms),
+            let (value, metric) = match module.kind {
+                ModuleKind::Cpu => {
+                    let metric = self.cpu_percent();
+                    (metric.map(|v| format!("{v:>2}%")), metric)
+                }
+                ModuleKind::Memory => {
+                    let metric = memory_percent();
+                    (metric.map(|v| format!("{v:>2}%")), metric)
+                }
+                ModuleKind::Battery => {
+                    let reading = battery_percent();
+                    (reading.map(|(v, charging)| format!("{v:>2}%{}", if charging { "+" } else { "" })), reading.map(|(v, _)| v))
+                }
+                ModuleKind::Script { argv, timeout_ms } => {
+                    let value = run_script(argv, timeout_ms);
+                    let metric = value.as_deref().and_then(parse_percent_metric);
+                    (value, metric)
+                }
             };
+            self.last_metrics[index] = metric;
             if let Some(value) = value {
                 let value = sanitize_display_value(&value);
                 self.last_values[index] = if value.is_empty() { String::new() } else { format!("{} {value}", module.icon) };
@@ -292,13 +326,13 @@ impl Sampler {
             self.last_sample[index] = Some(now);
         }
 
-        MODULES.iter().zip(self.last_values.iter()).filter_map(|(module, value)| {
+        MODULES.iter().zip(self.last_values.iter()).enumerate().filter_map(|(index, (module, value))| {
             if !module.enabled || value.is_empty() { return None; }
             Some(ModuleValue {
                 name: module.name,
                 text: value.clone(),
                 alignment: module.alignment,
-                foreground: module.foreground & 0x00ff_ffff,
+                foreground: module_foreground(module, self.last_metrics[index]) & 0x00ff_ffff,
                 background: module.background & 0x00ff_ffff,
                 click: module.click,
             })
@@ -329,6 +363,25 @@ impl Sampler {
         self.previous_cpu = Some(current);
         result
     }
+}
+
+fn module_foreground(spec: &ModuleSpec, metric: Option<u8>) -> u32 {
+    let Some(value) = metric else { return spec.foreground };
+    let is_critical = spec.critical_at.is_some_and(|threshold| match spec.threshold_direction {
+        ThresholdDirection::HigherIsWorse => value >= threshold,
+        ThresholdDirection::LowerIsWorse => value <= threshold,
+    });
+    if is_critical { return spec.critical_foreground; }
+    let is_warning = spec.warning_at.is_some_and(|threshold| match spec.threshold_direction {
+        ThresholdDirection::HigherIsWorse => value >= threshold,
+        ThresholdDirection::LowerIsWorse => value <= threshold,
+    });
+    if is_warning { spec.warning_foreground } else { spec.foreground }
+}
+
+/// Extract a bounded percentage metric from script output such as `Volume 42%`.
+fn parse_percent_metric(value: &str) -> Option<u8> {
+    value.split('%').next()?.split_whitespace().last()?.parse::<u8>().ok().filter(|v| *v <= 100)
 }
 
 /// Keep arbitrary script output safe and predictable for a single-line bar.
@@ -432,6 +485,28 @@ fn battery_percent() -> Option<(u8, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn dynamic_colors_follow_high_and_low_threshold_directions() {
+        let cpu = &MODULES[0];
+        assert_eq!(module_foreground(cpu, Some(40)), cpu.foreground);
+        assert_eq!(module_foreground(cpu, Some(75)), cpu.warning_foreground);
+        assert_eq!(module_foreground(cpu, Some(95)), cpu.critical_foreground);
+        let battery = &MODULES[2];
+        assert_eq!(module_foreground(battery, Some(80)), battery.foreground);
+        assert_eq!(module_foreground(battery, Some(25)), battery.warning_foreground);
+        assert_eq!(module_foreground(battery, Some(10)), battery.critical_foreground);
+        assert_eq!(module_foreground(cpu, None), cpu.foreground);
+    }
+
+    #[test]
+    fn script_percentage_metric_parser_is_bounded() {
+        assert_eq!(parse_percent_metric("Volume 42%"), Some(42));
+        assert_eq!(parse_percent_metric("99%"), Some(99));
+        assert_eq!(parse_percent_metric("101%"), None);
+        assert_eq!(parse_percent_metric("no metric"), None);
+    }
 
     #[test]
     fn display_values_are_single_line_and_bounded() {
@@ -587,6 +662,17 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].text, "first");
         assert_eq!(decoded[0].foreground, MODULES[0].foreground & 0x00ff_ffff);
+    }
+
+    #[test]
+    fn structured_wire_applies_configured_dynamic_color_from_bounded_metric() {
+        let cpu = &MODULES[0];
+        let warning = decode_modules(&format!("@dwm-modules-v1\n{}\tCPU 75%\n", cpu.name)).unwrap();
+        assert_eq!(warning[0].foreground, cpu.warning_foreground & 0x00ff_ffff);
+        let critical = decode_modules(&format!("@dwm-modules-v1\n{}\tCPU 95%\n", cpu.name)).unwrap();
+        assert_eq!(critical[0].foreground, cpu.critical_foreground & 0x00ff_ffff);
+        let untrusted = decode_modules(&format!("@dwm-modules-v1\n{}\tCPU 999%\n", cpu.name)).unwrap();
+        assert_eq!(untrusted[0].foreground, cpu.foreground & 0x00ff_ffff);
     }
 
     #[test]

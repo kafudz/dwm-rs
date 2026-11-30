@@ -67,3 +67,17 @@ that group layout rather than generating incorrect hitboxes.
 ### Structured status input hardening
 
 The versioned root-property decoder now accepts each locally configured module at most once and ignores unknown module names. It continues to take colors, alignment, and click actions exclusively from the local compile-time module configuration; the X property supplies display text only. This prevents duplicate records from creating duplicate visual modules or ambiguous click targets.
+
+
+### Dynamic module colors
+
+Modules now support optional warning and critical percentage thresholds. CPU
+and memory use `HigherIsWorse`; battery uses `LowerIsWorse`. The sampler keeps
+the metric alongside the cached display value, and the structured status
+decoder derives colors from the local module configuration and the bounded
+percentage in the displayed value. The root property still cannot supply
+arbitrary RGB colors or actions. Script modules may participate when their
+output includes a parseable percentage such as `42%`.
+
+Default thresholds are CPU 70/90%, memory 75/90%, and battery 30/15% (warning /
+critical). Set both thresholds to `None` for a fixed color.

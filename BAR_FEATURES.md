@@ -16,7 +16,9 @@ not launch Polybar or require a C++ runtime.
 `src/modules.rs` defines CPU, memory and battery collectors plus optional
 script modules. Each module has a name, icon/label, refresh interval, left /
 center / right alignment, RGB foreground/background colors, and an optional
-mouse action. Script commands use a literal executable and argument vector,
+mouse action. Optional warning/critical thresholds can change foreground color
+based on a parsed percentage; CPU/memory use high-is-worse thresholds, while
+battery uses low-is-worse thresholds. Script commands use a literal executable and argument vector,
 run off the X11 event loop, have a bounded timeout, and have their output
 sanitized and capped.
 
@@ -28,7 +30,9 @@ A module click may invoke a built-in DWM action or a custom `Action::Spawn`
 argv vector; button and modifier masks must match.
 
 The existing `xsetroot -name` / `_NET_WM_NAME` status path is preserved and is
-rendered before the module group. Existing tag, layout, clock, network,
+rendered before the module group. Dynamic colors are selected from local
+configuration using bounded percentage values; the X11 property cannot provide
+arbitrary colors or actions. Existing tag, layout, clock, network,
 launcher and systray interactions remain in place.
 
 See `src/BAR_RELEASE_NOTES.md` for configuration examples and validation steps.

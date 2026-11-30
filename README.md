@@ -84,16 +84,24 @@ ModuleSpec {
     },
     foreground: 0xffffff,
     background: 0x303030,
+    warning_at: None,
+    critical_at: None,
+    warning_foreground: 0xffd75f,
+    critical_foreground: 0xff5f5f,
+    threshold_direction: ThresholdDirection::HigherIsWorse,
     click: Some(ModuleClick { button: 1, modifiers: 0, action: Action::Volume }),
 }
 ```
 
-Set `enabled: false` to temporarily disable a module without deleting its configuration; disabled modules are neither sampled nor accepted from the X11 status property. A complete spec also supplies `foreground` and `background` RGB colors and an
-optional `click` binding. For example, add `click: Some(ModuleClick { button: 1,
+Set `enabled: false` to temporarily disable a module without deleting its configuration; disabled modules are neither sampled nor accepted from the X11 status property. A complete spec also supplies `foreground` and `background` RGB colors, warning
+and critical thresholds/colors, a threshold direction, and an optional `click`
+binding. Set both thresholds to `None` to keep a static foreground color. For example, add `click: Some(ModuleClick { button: 1,
 modifiers: 0, action: Action::Volume })` to open the built-in volume popup, or
 use `Action::Spawn(&["/usr/bin/notify-send", "clicked"])` for a custom
 executable. The live X11 bar renders left/center/right groups as independent
 colored segments, and uses the same measured rectangles for click hit-testing.
-Module polling runs in the background ticker; it does not block the X11 event
-loop. The legacy `xsetroot -name` status text remains supported. See
+CPU and memory colors change at their configured high-usage thresholds;
+battery colors change at low-charge thresholds. Script output ending in a
+percentage can use the same threshold coloring. Module polling runs in the
+background ticker; it does not block the X11 event loop. The legacy `xsetroot -name` status text remains supported. See
 `BAR_RELEASE_NOTES.md` for integration details and release validation steps.
