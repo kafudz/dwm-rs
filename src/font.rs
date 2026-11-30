@@ -90,6 +90,11 @@ pub struct FontSet {
     pub height: u32,
     /// Equivalent of Xft's `font->ascent`, used for the baseline.
     pub ascent: i32,
+    /// Height of the primary face's uppercase ink, used to size bar icons to
+    /// the visible text rather than to the larger line box.
+    pub cap_height: u32,
+    /// Vertical offset of the uppercase ink above its baseline (fontdue y-axis).
+    cap_ymin: i32,
     /// Shared glyphs: cache hits must not copy the rasterised bitmap.
     cache: RefCell<GlyphCache>,
     /// Scaled icon bitmaps keyed by glyph and target cell size. Status icons
@@ -234,6 +239,15 @@ impl FontSet {
             .max(px.ceil() as i64)
             .clamp(1, u32::MAX as i64) as u32;
         let ascent_i32 = ascent.max(1).clamp(1, i32::MAX as i64) as i32;
+        // A bar icon should match the visible cap-height of text, not the
+        // line-height (which also includes ascender/descender leading).
+        let cap_metrics = ['H', 'E', 'I', 'T']
+            .into_iter()
+            .map(|c| fonts[0].metrics(c, px))
+            .max_by_key(|metrics| metrics.height)
+            .unwrap_or_else(|| fonts[0].metrics('H', px));
+        let cap_height = cap_metrics.height.max(1).min(u32::MAX as usize) as u32;
+        let cap_ymin = cap_metrics.ymin;
         Ok(Self {
             fonts: RefCell::new(fonts),
             fallbacks: RefCell::new(remaining),
@@ -241,6 +255,8 @@ impl FontSet {
             px,
             height: line_h,
             ascent: ascent_i32,
+            cap_height,
+            cap_ymin,
             cache: RefCell::new(HashMap::new()),
             icon_cache: RefCell::new(HashMap::new()),
         })
@@ -249,6 +265,25 @@ impl FontSet {
     /// Pixel size this font set was rasterised at.
     pub fn size(&self) -> f32 {
         self.px
+    }
+
+    /// Baseline used by [`Self::draw_text`] for a line vertically centred in
+    /// an image of `image_height` pixels.
+    pub fn baseline_y(&self, image_height: u32) -> i32 {
+        let baseline = (image_height as i64 - self.height as i64) / 2
+            + self.ascent as i64;
+        baseline.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    }
+
+    /// Vertical centre of the primary face's uppercase ink in the same
+    /// centred line box used by [`Self::draw_text`]. Useful for image-based
+    /// tray icons, which cannot share a text baseline directly.
+    pub fn cap_center_y(&self, image_height: u32) -> i32 {
+        let top = self.baseline_y(image_height) as i64
+            - self.cap_ymin as i64
+            - self.cap_height as i64;
+        (top + self.cap_height as i64 / 2)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32
     }
 
     /// Index of the first font that has a glyph for `c`. Fallback faces are
@@ -415,7 +450,7 @@ impl FontSet {
         let x64 = x as i64;
         let right = x64 + width as i64;
         let mut cx = x64 + lpad as i64;
-        let baseline = y as i64 + ((img_h as i64 - self.height as i64) / 2) + self.ascent as i64;
+        let baseline = y as i64 + self.baseline_y(img_h) as i64;
         let fg = fg & 0x00ff_ffff;
         for c in text.chars() {
             let advance = self.advance(c) as i64;
@@ -437,9 +472,49 @@ impl FontSet {
         right.clamp(i32::MIN as i64, i32::MAX as i64) as i32
     }
 
-    /// Draw a single glyph scaled to fit inside a `box_w` x `box_h` cell and
-    /// centred in it. Used for the compact status icons so every icon has the
-    /// same visual size regardless of its natural ink bounds.
+    /// Return a cached glyph raster scaled to fit a target cell. The one-pixel
+    /// safety margin prevents rasterisation rounding from spilling into
+    /// adjacent cells.
+    fn fitted_icon_glyph(&self, c: char, box_w: u32, box_h: u32) -> Option<Rc<Glyph>> {
+        if box_w == 0 || box_h == 0 {
+            return None;
+        }
+        let key = (c, box_w, box_h);
+        if let Some(cached) = self.icon_cache.borrow().get(&key).cloned() {
+            return cached;
+        }
+
+        let found = self.font_index_for(c).and_then(|index| {
+            let fonts = self.fonts.borrow();
+            let font = &fonts[index];
+            // Probe at a large size: small-size metrics are too coarse for a
+            // stable fit and can leave icons visibly undersized.
+            let probe = 100.0f32;
+            let base = font.metrics(c, probe);
+            if base.width == 0 || base.height == 0 {
+                return None;
+            }
+            let target_w = box_w.saturating_sub(1).max(1) as f32;
+            let target_h = box_h.saturating_sub(1).max(1) as f32;
+            let scale = (target_w / base.width as f32)
+                .min(target_h / base.height as f32)
+                .max(0.01);
+            let px = (probe * scale).max(1.0);
+            let (metrics, pixels) = font.rasterize(c, px);
+            (metrics.width > 0 && metrics.height > 0)
+                .then(|| Rc::new(Glyph { metrics, pixels }))
+        });
+
+        let mut cache = self.icon_cache.borrow_mut();
+        if cache.len() >= MAX_CACHED_GLYPHS {
+            cache.clear();
+        }
+        cache.insert(key, found.clone());
+        found
+    }
+
+    /// Draw a single glyph scaled to fit inside a cell and centred in it.
+    /// Appropriate for popup controls and standalone icons.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_icon_fitted(
         &self,
@@ -453,52 +528,51 @@ impl FontSet {
         c: char,
         fg: u32,
     ) {
-        if box_w == 0 || box_h == 0 {
+        let Some(glyph) = self.fitted_icon_glyph(c, box_w, box_h) else {
             return;
-        }
-        let key = (c, box_w, box_h);
-        let cached = self.icon_cache.borrow().get(&key).cloned();
-        let scaled = match cached {
-            Some(glyph) => glyph,
-            None => {
-                let found = self.font_index_for(c).and_then(|index| {
-                    let fonts = self.fonts.borrow();
-                    let font = &fonts[index];
-                    // Probe at a large size: fontdue rounds metrics to whole
-                    // pixels, so measuring at the small display size makes the
-                    // scale estimate coarse and the final icon a pixel or two
-                    // short of the cell.
-                    let probe = 100.0f32;
-                    let base = font.metrics(c, probe);
-                    if base.width == 0 || base.height == 0 {
-                        return None;
-                    }
-                    // Scale the ink box, not the advance, so icons with a
-                    // smaller natural height still fill the same cell. Leave a
-                    // one-pixel margin so rasterisation rounding cannot make a
-                    // glyph spill into its neighbour.
-                    let target_w = box_w.saturating_sub(1).max(1) as f32;
-                    let target_h = box_h.saturating_sub(1).max(1) as f32;
-                    let scale = (target_w / base.width as f32)
-                        .min(target_h / base.height as f32)
-                        .max(0.01);
-                    let px = (probe * scale).max(1.0);
-                    let (metrics, pixels) = font.rasterize(c, px);
-                    (metrics.width > 0 && metrics.height > 0)
-                        .then(|| Rc::new(Glyph { metrics, pixels }))
-                });
-                let mut cache = self.icon_cache.borrow_mut();
-                if cache.len() >= MAX_CACHED_GLYPHS {
-                    cache.clear();
-                }
-                cache.insert(key, found.clone());
-                found
-            }
         };
-        let Some(glyph) = scaled else { return };
         let m = &glyph.metrics;
         let left = x as i64 + (box_w as i64 - m.width as i64) / 2;
         let top = y as i64 + (box_h as i64 - m.height as i64) / 2;
+        Self::blit_bitmap(
+            buf,
+            img_w,
+            img_h,
+            left,
+            top,
+            m.width,
+            m.height,
+            &glyph.pixels,
+            fg,
+        );
+    }
+
+    /// Draw a fitted bar icon with its visible bottom edge on the same cap
+    /// baseline as text rendered by [`Self::draw_text`]. `baseline` must come
+    /// from [`Self::baseline_y`]. This removes the line-height-vs-cap-height offset
+    /// that made centred icon cells look too low or too high beside text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_icon_at_baseline(
+        &self,
+        buf: &mut [u32],
+        img_w: u32,
+        img_h: u32,
+        x: i32,
+        baseline: i32,
+        box_w: u32,
+        box_h: u32,
+        c: char,
+        fg: u32,
+    ) {
+        let Some(glyph) = self.fitted_icon_glyph(c, box_w, box_h) else {
+            return;
+        };
+        let m = &glyph.metrics;
+        let left = x as i64 + (box_w as i64 - m.width as i64) / 2;
+        // Match the visible bottom edge of uppercase text. fontdue's `ymin`
+        // is the lower bearing of the cap glyph and is normally zero, but
+        // accounting for it keeps less common faces aligned as well.
+        let top = baseline as i64 - self.cap_ymin as i64 - m.height as i64;
         Self::blit_bitmap(
             buf,
             img_w,
@@ -616,6 +690,18 @@ mod tests {
             ("JetBrainsMono Nerd Font".to_string(), 12.0)
         );
         assert_eq!(parse_pattern("fixed"), ("fixed".to_string(), 12.0));
+    }
+
+    #[test]
+    fn cap_center_uses_the_same_baseline_as_bar_text() {
+        let Ok(font) = FontSet::load("DejaVu Sans:size=14") else {
+            // Font availability varies across minimal CI images.
+            return;
+        };
+        let baseline = font.baseline_y(32) as i64;
+        let top = baseline - font.cap_ymin as i64 - font.cap_height as i64;
+        assert_eq!(font.cap_center_y(32) as i64, top + font.cap_height as i64 / 2);
+        assert!(font.cap_height > 0);
     }
 
     #[test]

@@ -363,7 +363,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     systray_before_network: true,
     systray_spacing: 8,
     systray_network_gap: 8,
-    systray_icon_size: 14,
+    systray_icon_size: 12,
     systray_pinning_fail_first: true,
     keys: &ALL_KEYS,
     buttons: &[
@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.workspace_font, "Iosevka Nerd Font:size=14");
         assert_eq!(DEFAULT_CONFIG.workspace_font_size, None);
         assert_eq!(DEFAULT_CONFIG.layout_font, "Iosevka Nerd Font:size=14");
-        assert_eq!(DEFAULT_CONFIG.systray_icon_size, 14);
+        assert_eq!(DEFAULT_CONFIG.systray_icon_size, 12);
         assert_eq!(DEFAULT_CONFIG.systray_spacing, 8);
         assert_eq!(DEFAULT_CONFIG.systray_network_gap, 8);
         assert_eq!(DEFAULT_CONFIG.rules.len(), 2);

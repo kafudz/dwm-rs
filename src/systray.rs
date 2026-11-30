@@ -107,7 +107,7 @@ pub struct Icon {
     last_unmap: Option<Instant>,
 }
 
-type AppliedLayout = (usize, Rect, u32, Option<i32>, Vec<(Window, u32, u32, bool)>);
+type AppliedLayout = (usize, Rect, u32, Option<i32>, i32, Vec<(Window, u32, u32, bool)>);
 
 #[derive(Debug)]
 pub struct Systray {
@@ -180,10 +180,13 @@ fn compute_icon_size(geom_w: u16, geom_h: u16, max_size: u32) -> (u32, u32) {
     (w, h)
 }
 
-/// Centre an embedded tray icon vertically, matching the text and glyph
-/// baselines used by the main bar renderer.
-fn tray_icon_y(bar_height: u32, icon_height: u32) -> i32 {
-    (bar_height.saturating_sub(icon_height) / 2).min(i32::MAX as u32) as i32
+/// Position an embedded tray icon around the main font's visible cap-height
+/// centre. This aligns image-based tray symbols with the actual text ink rather
+/// than the larger font line box.
+fn tray_icon_y(bar_height: u32, icon_height: u32, text_center_y: i32) -> i32 {
+    let max_y = bar_height.saturating_sub(icon_height) as i64;
+    let desired = text_center_y as i64 - (icon_height as i64 / 2);
+    desired.clamp(0, max_y).min(i32::MAX as i64) as i32
 }
 
 impl Systray {
@@ -560,6 +563,7 @@ impl Systray {
         focused: usize,
         config: &Config,
         bar_height: u32,
+        text_center_y: i32,
         status_width: u32,
         network_left: Option<i32>,
     ) -> Result<()> {
@@ -603,6 +607,7 @@ impl Systray {
             mon,
             status_width,
             network_left,
+            text_center_y,
             self.icons
                 .iter()
                 .map(|i| (i.window, i.width, i.height, i.active))
@@ -638,7 +643,7 @@ impl Systray {
                 icon.window,
                 &ConfigureWindowAux::new()
                     .x(cursor.saturating_sub(x))
-                    .y(tray_icon_y(mon.h, h))
+                    .y(tray_icon_y(mon.h, h, text_center_y))
                     .width(w)
                     .height(h),
             ) {
@@ -741,10 +746,10 @@ mod tests {
     #[test]
     fn tray_metrics_scale_with_dpi_and_respect_bar_height() {
         let mut config = crate::config::DEFAULT_CONFIG;
-        assert_eq!(tray_icon_limit(&config), 14);
+        assert_eq!(tray_icon_limit(&config), 12);
         assert_eq!(tray_spacing(&config), 8);
         config.dpi = 144.0;
-        assert_eq!(tray_icon_limit(&config), 21);
+        assert_eq!(tray_icon_limit(&config), 18);
         assert_eq!(tray_spacing(&config), 12);
         config.dpi = 96.0;
         config.bar_height = 16;
@@ -776,13 +781,15 @@ mod tests {
     }
 
     #[test]
-    fn tray_icons_are_centered_and_clamped() {
-        assert_eq!(tray_icon_y(32, 14), 9);
-        assert_eq!(tray_icon_y(33, 14), 9);
-        assert_eq!(tray_icon_y(31, 14), 8);
-        assert_eq!(tray_icon_y(8, 8), 0);
-        assert_eq!(tray_icon_y(1, 1), 0);
-        assert_eq!(tray_icon_y(0, 1), 0);
+    fn tray_icons_follow_the_text_cap_line_and_stay_clamped() {
+        // Align image-based tray icons with the visible uppercase text ink,
+        // which sits above the geometric centre of the full line box.
+        assert_eq!(tray_icon_y(32, 12, 14), 8);
+        assert_eq!(tray_icon_y(33, 12, 14), 8);
+        assert_eq!(tray_icon_y(31, 12, 14), 8);
+        assert_eq!(tray_icon_y(8, 8, 4), 0);
+        assert_eq!(tray_icon_y(1, 1, 0), 0);
+        assert_eq!(tray_icon_y(0, 1, 0), 0);
     }
 
     #[test]

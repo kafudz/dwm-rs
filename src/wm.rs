@@ -2860,6 +2860,7 @@ impl Wm {
                 self.focused_monitor,
                 self.config,
                 self.bar.height,
+                self.bar.font.cap_center_y(self.bar.height),
                 status_width,
                 network_left,
             )?;
