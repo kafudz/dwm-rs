@@ -118,12 +118,12 @@ pub enum Action {
     Calendar,
     /// Open the network popup (status, Wi-Fi, connection editor).
     Network,
-    /// Open the network popup at the Bluetooth status icon.
-    Bluetooth,
     /// Open the volume slider popup.
     Volume,
     /// Open the battery popup.
     Battery,
+    /// Open the Bluetooth section of the network popup.
+    Bluetooth,
     ToggleBar,
     FocusStack(i32),
     IncNmMaster(i32),

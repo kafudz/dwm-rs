@@ -303,6 +303,64 @@ pub const ICON_VOL_MID: &str = "\u{f0580}";
 pub const ICON_VOL_HIGH: &str = "\u{f057e}";
 pub const ICON_BRIGHT: &str = "\u{f05a8}";
 pub const ICON_POWER: &str = "\u{f0425}";
+
+/// Compile-time customization for one compact status icon. Set `glyph` to a
+/// single Nerd Font/private-use character to override the built-in glyph; use
+/// `None` to retain the state-specific default glyph. Keep custom glyphs
+/// unique so mouse hit-testing can identify the correct popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusIconOptions {
+    pub enabled: bool,
+    pub glyph: Option<&'static str>,
+    pub foreground: u32,
+    pub warning_foreground: u32,
+    pub critical_foreground: u32,
+    pub healthy_foreground: u32,
+    pub muted_foreground: u32,
+}
+
+/// Customize the compact status cluster here. Click actions remain in
+/// `config.rs` (`DEFAULT_CONFIG.buttons`), so appearance never changes the
+/// established mouse-binding behavior.
+pub const STATUS_ICON_CONFIG: [StatusIconOptions; 4] = [
+    // Network
+    StatusIconOptions { enabled: true, glyph: None, foreground: 0x5fafff, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
+    // Volume
+    StatusIconOptions { enabled: true, glyph: None, foreground: 0xd7d7d7, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
+    // Battery
+    StatusIconOptions { enabled: true, glyph: None, foreground: 0xd7af5f, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
+    // Bluetooth
+    StatusIconOptions { enabled: true, glyph: None, foreground: 0x87afff, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
+];
+
+const fn status_icon_config(kind: StatusIcon) -> &'static StatusIconOptions {
+    &STATUS_ICON_CONFIG[kind as usize]
+}
+
+fn single_glyph(value: Option<&str>) -> Option<char> {
+    let mut chars = value?.chars();
+    let glyph = chars.next()?;
+    if chars.next().is_some() { None } else { Some(glyph) }
+}
+
+fn configured_glyph(kind: StatusIcon) -> Option<char> {
+    single_glyph(status_icon_config(kind).glyph)
+}
+
+fn push_status_icon(text: &mut String, kind: StatusIcon, default_glyph: &str) {
+    let options = status_icon_config(kind);
+    if !options.enabled {
+        return;
+    }
+    if !text.is_empty() {
+        text.push_str("  ");
+    }
+    text.push_str(if configured_glyph(kind).is_some() {
+        options.glyph.unwrap_or(default_glyph)
+    } else {
+        default_glyph
+    });
+}
 const BATTERY_LEVELS: [&str; 10] = [
     "\u{f008e}",
     "\u{f007a}",
@@ -813,18 +871,15 @@ pub fn status_text() -> String {
         None => sysfs_summary(),
     };
     let mut text = String::new();
-    text.push_str(icon);
+    push_status_icon(&mut text, StatusIcon::Network, icon);
     if let Some(volume) = read_volume() {
-        text.push_str("  ");
-        text.push_str(volume_icon(volume));
+        push_status_icon(&mut text, StatusIcon::Volume, volume_icon(volume));
     }
     if let Some(battery) = read_battery() {
-        text.push_str("  ");
-        text.push_str(battery_icon(battery));
+        push_status_icon(&mut text, StatusIcon::Battery, battery_icon(battery));
     }
-    if let Some(bluetooth) = bluetooth::status_icon() {
-        text.push_str("  ");
-        text.push_str(bluetooth);
+    if let Some(bluetooth) = bluetooth::read_bar_status() {
+        push_status_icon(&mut text, StatusIcon::Bluetooth, bluetooth.icon());
     }
     text
 }
@@ -855,6 +910,7 @@ enum Kind {
     BluetoothHeader,
     BtDevice,
     BtDeviceActive,
+    BtDeviceLowBattery,
     BluetoothScan,
 }
 
@@ -1661,6 +1717,7 @@ fn build_popup(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
 pub enum StatusIcon {
     Network,
     Volume,
@@ -1672,44 +1729,35 @@ pub enum StatusIcon {
 /// intentionally communicate state without changing the icon's click target or
 /// layout: offline/connecting network, muted audio, and low battery stand out.
 pub fn status_icon_foreground(c: char, default: u32) -> u32 {
+    let kind = status_icon_kind(c);
+    let Some(kind) = kind else { return default; };
+    let options = status_icon_config(kind);
     let is = |icon: &str| icon.starts_with(c);
-    if is(bluetooth::ICON_BT_OFF) {
-        0xff5f5f
-    } else if is(bluetooth::ICON_BT_CONNECTED) {
-        0x00d7af
-    } else if is(ICON_OFFLINE) {
-        0xff5f5f
-    } else if is(ICON_CONNECTING) {
-        0xffd75f
-    } else if is(ICON_VOL_OFF) {
-        0x808080
-    } else if is(ICON_VOL_LOW) {
-        0xffd75f
-    } else if BATTERY_LEVELS[..3].iter().any(|icon| is(icon)) {
-        0xff5f5f
-    } else if BATTERY_LEVELS[3..5].iter().any(|icon| is(icon)) {
-        0xffd75f
-    } else if BATTERY_CHARGING.iter().any(|icon| is(icon)) || is(BATTERY_CHARGING_FULL) {
-        0x00d7af
-    } else if is(BATTERY_FULL) {
-        0x00d7af
-    } else {
-        default
-    }
+    let state_color = match kind {
+        StatusIcon::Network if is(ICON_OFFLINE) => Some(options.critical_foreground),
+        StatusIcon::Network if is(ICON_CONNECTING) => Some(options.warning_foreground),
+        StatusIcon::Network if is(ICON_WIFI) || is(ICON_WIRED) => Some(options.healthy_foreground),
+        StatusIcon::Volume if is(ICON_VOL_OFF) => Some(options.muted_foreground),
+        StatusIcon::Volume if is(ICON_VOL_LOW) => Some(options.warning_foreground),
+        StatusIcon::Battery if BATTERY_LEVELS[..3].iter().any(|icon| is(icon)) => Some(options.critical_foreground),
+        StatusIcon::Battery if BATTERY_LEVELS[3..5].iter().any(|icon| is(icon)) => Some(options.warning_foreground),
+        StatusIcon::Battery if BATTERY_CHARGING.iter().any(|icon| is(icon)) || is(BATTERY_CHARGING_FULL) || is(BATTERY_FULL) => Some(options.healthy_foreground),
+        StatusIcon::Bluetooth if is(bluetooth::ICON_BT_OFF) => Some(options.critical_foreground),
+        StatusIcon::Bluetooth if is(bluetooth::ICON_BT_CONNECTED) => Some(options.healthy_foreground),
+        _ => None,
+    };
+    state_color.unwrap_or(options.foreground)
 }
 
 pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
+    // Configured glyphs are checked first. They must be unique across kinds.
+    for kind in [StatusIcon::Network, StatusIcon::Volume, StatusIcon::Battery, StatusIcon::Bluetooth] {
+        if configured_glyph(kind) == Some(c) {
+            return Some(kind);
+        }
+    }
     let is = |icon: &str| icon.starts_with(c);
-    if [
-        bluetooth::ICON_BT,
-        bluetooth::ICON_BT_CONNECTED,
-        bluetooth::ICON_BT_OFF,
-    ]
-    .iter()
-    .any(|i| is(i))
-    {
-        Some(StatusIcon::Bluetooth)
-    } else if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE]
+    if [ICON_WIFI, ICON_WIRED, ICON_CONNECTING, ICON_OFFLINE]
         .iter()
         .any(|i| is(i))
     {
@@ -1719,6 +1767,11 @@ pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
         .any(|i| is(i))
     {
         Some(StatusIcon::Volume)
+    } else if [bluetooth::ICON_BT, bluetooth::ICON_BT_CONNECTED, bluetooth::ICON_BT_OFF]
+        .iter()
+        .any(|i| is(i))
+    {
+        Some(StatusIcon::Bluetooth)
     } else if BATTERY_LEVELS
         .iter()
         .chain(BATTERY_CHARGING.iter())
@@ -2108,6 +2161,7 @@ fn draw(
             | Kind::BluetoothHeader
             | Kind::BtDeviceActive
             | Kind::Active => colors.sel_fg,
+            Kind::BtDeviceLowBattery => 0xff5f5f,
             Kind::Dim | Kind::BatteryEstimate => dim,
             Kind::Action | Kind::BluetoothScan => colors.sel_fg,
             _ => colors.norm_fg,
@@ -2234,6 +2288,7 @@ fn draw(
                 | Kind::WifiAccessPoint
                 | Kind::Output
                 | Kind::BtDevice
+                | Kind::BtDeviceLowBattery
         ) {
             let row_w = w - 2 * (pad / 2);
             let rh = row_h.saturating_sub(6);
@@ -2477,7 +2532,7 @@ fn popup_loop(
                                 .is_some_and(|line| line.detail == "On");
                             return Ok(Some(PopupAction::BluetoothToggle(!on)));
                         }
-                        Some(Kind::BtDevice | Kind::BtDeviceActive) => {
+                        Some(Kind::BtDevice | Kind::BtDeviceActive | Kind::BtDeviceLowBattery) => {
                             if let Some(line) = row_index.and_then(|row| lines.get(row)) {
                                 return Ok(Some(PopupAction::BluetoothDevice(line.id.clone())));
                             }
@@ -2534,7 +2589,7 @@ fn popup_loop(
                     },
                     3 => {
                         pending_power = None;
-                        if matches!(kind, Some(Kind::BtDevice | Kind::BtDeviceActive)) {
+                        if matches!(kind, Some(Kind::BtDevice | Kind::BtDeviceActive | Kind::BtDeviceLowBattery)) {
                             if let Some(line) = row_index.and_then(|row| lines.get(row)) {
                                 return Ok(Some(PopupAction::BluetoothForget(line.id.clone())));
                             }
@@ -3001,20 +3056,30 @@ fn bt_device_icon(d: &BtDevice) -> &'static str {
     }
 }
 
+const BT_LOW_BATTERY_PERCENT: u8 = 20;
+
+fn bt_battery_is_low(battery: Option<u8>) -> bool {
+    battery.is_some_and(|percent| percent <= BT_LOW_BATTERY_PERCENT)
+}
+
 fn push_bt_device(lines: &mut Vec<Line>, d: &BtDevice, pending: Option<&PendingOp>) {
-    let detail = if let Some(op) = pending.filter(|op| op.addr == d.addr) {
+    let action = if let Some(op) = pending.filter(|op| op.addr == d.addr) {
         op.label.to_owned()
     } else if d.connected {
-        match d.battery {
-            Some(b) => format!("Disconnect \u{b7} {b}%"),
-            None => "Disconnect".to_owned(),
-        }
+        "Disconnect".to_owned()
     } else if d.paired {
         "Connect".to_owned()
     } else {
         "Pair".to_owned()
     };
-    let kind = if d.connected {
+    let detail = match d.battery {
+        Some(b) if bt_battery_is_low(Some(b)) => format!("LOW \u{b7} {b}% \u{b7} {action}"),
+        Some(b) if d.connected => format!("{action} \u{b7} {b}%"),
+        _ => action,
+    };
+    let kind = if bt_battery_is_low(d.battery) {
+        Kind::BtDeviceLowBattery
+    } else if d.connected {
         Kind::BtDeviceActive
     } else {
         Kind::BtDevice
@@ -3602,30 +3667,40 @@ mod process_tests {
         assert_eq!(super::status_icon_foreground(super::ICON_CONNECTING.chars().next().unwrap(), 0xffffff), 0xffd75f);
         assert_eq!(super::status_icon_foreground(super::ICON_VOL_OFF.chars().next().unwrap(), 0xffffff), 0x808080);
         assert_eq!(super::status_icon_foreground(super::ICON_VOL_LOW.chars().next().unwrap(), 0xffffff), 0xffd75f);
-        assert_eq!(super::status_icon_foreground(super::ICON_WIFI.chars().next().unwrap(), 0x123456), 0x123456);
-        assert_eq!(
-            super::status_icon_foreground(
-                crate::bluetooth::ICON_BT_OFF.chars().next().unwrap(),
-                0xffffff,
-            ),
-            0xff5f5f
-        );
-        assert_eq!(
-            super::status_icon_foreground(
-                crate::bluetooth::ICON_BT_CONNECTED.chars().next().unwrap(),
-                0xffffff,
-            ),
-            0x00d7af
-        );
-        assert_eq!(
-            super::status_icon_kind(
-                crate::bluetooth::ICON_BT_CONNECTED.chars().next().unwrap()
-            ),
-            Some(super::StatusIcon::Bluetooth)
-        );
+        assert_eq!(super::status_icon_foreground(super::ICON_WIFI.chars().next().unwrap(), 0x123456), super::STATUS_ICON_CONFIG[0].healthy_foreground);
         assert_eq!(super::status_icon_foreground(super::BATTERY_LEVELS[0].chars().next().unwrap(), 0xffffff), 0xff5f5f);
         assert_eq!(super::status_icon_foreground(super::BATTERY_LEVELS[4].chars().next().unwrap(), 0xffffff), 0xffd75f);
         assert_eq!(super::status_icon_foreground(super::BATTERY_CHARGING_FULL.chars().next().unwrap(), 0xffffff), 0x00d7af);
+        assert_eq!(super::status_icon_foreground(super::bluetooth::ICON_BT_OFF.chars().next().unwrap(), 0xffffff), 0xff5f5f);
+        assert_eq!(super::status_icon_foreground(super::bluetooth::ICON_BT_CONNECTED.chars().next().unwrap(), 0xffffff), 0x00d7af);
+        assert_eq!(super::status_icon_kind(super::bluetooth::ICON_BT.chars().next().unwrap()), Some(super::StatusIcon::Bluetooth));
+    }
+
+    #[test]
+    fn configured_status_glyph_must_be_one_character() {
+        assert_eq!(super::single_glyph(Some("X")), Some('X'));
+        assert_eq!(super::single_glyph(Some("XY")), None);
+        assert_eq!(super::single_glyph(Some("")), None);
+        assert_eq!(super::single_glyph(None), None);
+    }
+
+    #[test]
+    fn status_icon_configuration_keeps_builtin_click_identity() {
+        use super::{status_icon_kind, StatusIcon};
+
+        assert_eq!(status_icon_kind(super::ICON_WIFI.chars().next().unwrap()), Some(StatusIcon::Network));
+        assert_eq!(status_icon_kind(super::ICON_VOL_MID.chars().next().unwrap()), Some(StatusIcon::Volume));
+        assert_eq!(status_icon_kind(super::BATTERY_LEVELS[5].chars().next().unwrap()), Some(StatusIcon::Battery));
+        assert_eq!(status_icon_kind(super::bluetooth::ICON_BT.chars().next().unwrap()), Some(StatusIcon::Bluetooth));
+        assert!(super::STATUS_ICON_CONFIG.iter().all(|options| options.enabled));
+    }
+
+    #[test]
+    fn bluetooth_device_battery_warning_uses_twenty_percent_threshold() {
+        assert!(super::bt_battery_is_low(Some(0)));
+        assert!(super::bt_battery_is_low(Some(20)));
+        assert!(!super::bt_battery_is_low(Some(21)));
+        assert!(!super::bt_battery_is_low(None));
     }
 
     #[test]

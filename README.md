@@ -32,7 +32,7 @@ Start your session with `startx` or via your display manager.
 * **Multi-monitor:** RandR hotplug and per-monitor tags.
 * **Systray:** Native XEmbed system tray.
 * **Menu:** Built-in application/command launcher (no `dmenu` required).
-* **Status bar:** Built-in clock, calendar, network and volume popups, and a battery popup that also holds brightness and the power/session buttons. The network popup has a Bluetooth section below Wi-Fi that switches the adapter on and off, scans, pairs, connects and forgets devices (needs `bluetoothctl` from BlueZ); the root window name (`xsetroot -name`) is still drawn at the right edge.
+* **Status bar:** Built-in clock, calendar, network and volume popups, and a battery popup that also holds brightness and the power/session buttons. A Bluetooth status icon distinguishes powered-off, idle and connected states; clicking it opens the Bluetooth section in the network popup. That section lists device names and reported battery levels, warns in red at 20% or below, and can power the adapter, scan, pair, connect, disconnect and forget devices (needs `bluetoothctl` from BlueZ). The root window name (`xsetroot -name`) is still drawn at the right edge.
 * **Input load control:** Interactive move/resize coalesces pointer events and caps X11 geometry updates at `Config::refresh_rate` (default 60 Hz, maximum 240 Hz).
 
 ## Default Keybindings
@@ -106,7 +106,14 @@ percentage can use the same threshold coloring. Module polling runs in the
 background ticker; it does not block the X11 event loop. The legacy `xsetroot -name` status text remains supported. See
 `BAR_RELEASE_NOTES.md` for integration details and release validation steps.
 
-The native status bar includes configurable CPU, memory, battery, and network-rate modules. The network module aggregates non-loopback interfaces by default; set `ModuleKind::Network { interface: Some("wlan0") }` to pin it to one interface. `ModuleKind::WifiSignal { interface: None }` reads Linux `/proc/net/wireless`, selects the strongest detected Wi-Fi interface, and displays a five-level signal meter plus dBm when available; set `Some("wlan0")` to pin it. `ModuleKind::EthernetLink { interface: None }` detects physical wired interfaces through sysfs and displays link state and negotiated Mbps; it shows `DOWN` in the critical color when a detected wired interface has no carrier. These collectors only read procfs/sysfs and run on the background sampler. Existing network, volume, and battery status icons also use state colors (offline/connecting, muted audio, low battery, and charging/full).
+The native status bar includes configurable CPU, memory, battery, and network-rate modules. The network module aggregates non-loopback interfaces by default; set `ModuleKind::Network { interface: Some("wlan0") }` to pin it to one interface. Existing network, volume, battery, and Bluetooth status icons also use state colors (offline/connecting, muted audio, low battery, charging/full, Bluetooth off, and connected). The Bluetooth bar probe is deliberately lightweight; full per-device names and battery readings are loaded by the popup, not by the bar heartbeat.
 
+#### Customizing compact status icons
 
-The compact status cluster also includes a Bluetooth indicator when a BlueZ controller is available. It distinguishes powered-off, idle and connected states; clicking it opens the existing Bluetooth device controls, including per-device battery readings when supported.
+Edit `STATUS_ICON_CONFIG` in `src/network.rs` to hide an icon, replace its
+single-character glyph, or change its normal/warning/critical/healthy/muted
+colors. Keep custom glyphs unique across Network, Volume, Battery and Bluetooth.
+Mouse actions are configured separately in `DEFAULT_CONFIG.buttons` in
+`src/config.rs`, so the icon's popup behavior remains stable when its appearance
+changes. The compact cluster is intentionally icon-only; use the configurable
+text status modules when you want labels alongside values.

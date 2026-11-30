@@ -8,7 +8,10 @@ not launch Polybar or require a C++ runtime.
 - Workspaces/tags and layout indicator.
 - Centered clock and calendar popup.
 - XEmbed system tray.
-- Network, audio, battery status icons and popup controls.
+- Network, audio, battery, and Bluetooth status icons and popup controls.
+- Bluetooth icon states for powered-off, idle, and connected; click opens the
+  existing Bluetooth device controls. Device names appear in the popup, with
+  a red low-battery warning for reported peripheral batteries at or below 20%.
 - Caps Lock indicator and application launcher.
 
 ## Structured status modules
@@ -36,8 +39,4 @@ arbitrary colors or actions. Existing tag, layout, clock, network,
 launcher and systray interactions remain in place.
 
 See `src/BAR_RELEASE_NOTES.md` for configuration examples and validation steps.
-
-
-### Bluetooth status indicator
-
-When a BlueZ controller is available, the compact bar status cluster shows Bluetooth off, powered-idle, or connected state. The connected icon uses the healthy accent and the powered-off icon uses the critical accent. Clicking it opens the existing Bluetooth section in the network popup; connected devices show battery percentage when their firmware and BlueZ expose it.
+- Compile-time configurable status icon visibility, custom single-glyph overrides, state palettes, and independent popup click bindings.

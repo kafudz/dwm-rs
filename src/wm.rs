@@ -2472,11 +2472,6 @@ impl Wm {
         self.spawn_status_popup(PopupKind::Network, "--network", StatusIcon::Network);
     }
 
-    /// Bluetooth device controls, anchored to the Bluetooth status icon.
-    pub fn spawn_bluetooth(&mut self) {
-        self.spawn_status_popup(PopupKind::Network, "--network", StatusIcon::Bluetooth);
-    }
-
     /// Volume slider.
     pub fn spawn_volume(&mut self) {
         self.spawn_status_popup(PopupKind::Volume, "--volume", StatusIcon::Volume);
@@ -2485,6 +2480,11 @@ impl Wm {
     /// Brightness and battery level, below the battery icon.
     pub fn spawn_battery(&mut self) {
         self.spawn_status_popup(PopupKind::System, "--system", StatusIcon::Battery);
+    }
+
+    /// Bluetooth controls and connected-device details, below its status icon.
+    pub fn spawn_bluetooth(&mut self) {
+        self.spawn_status_popup(PopupKind::Network, "--network", StatusIcon::Bluetooth);
     }
 
     /// Start `dwm-rs <flag> --geometry <work area> [--bottom]` as a child.
@@ -2593,9 +2593,9 @@ impl Wm {
             Action::Menu(mode) => self.spawn_menu(mode),
             Action::Calendar => self.spawn_calendar(),
             Action::Network => self.spawn_network(),
-            Action::Bluetooth => self.spawn_bluetooth(),
             Action::Volume => self.spawn_volume(),
             Action::Battery => self.spawn_battery(),
+            Action::Bluetooth => self.spawn_bluetooth(),
             Action::ToggleBar => self.toggle_bar(),
             Action::FocusStack(dir) => self.focus_stack(dir),
             Action::IncNmMaster(d) => self.inc_nmaster(d),

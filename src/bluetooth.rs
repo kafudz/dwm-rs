@@ -26,6 +26,25 @@ pub const ICON_BT: &str = "\u{f00af}";
 pub const ICON_BT_CONNECTED: &str = "\u{f00b1}";
 pub const ICON_BT_OFF: &str = "\u{f00b2}";
 
+/// Lightweight adapter state used by the bar ticker. Unlike `read_state`,
+/// this deliberately avoids querying every paired/nearby device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarStatus {
+    PoweredOff,
+    Idle,
+    Connected,
+}
+
+impl BarStatus {
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::PoweredOff => ICON_BT_OFF,
+            Self::Idle => ICON_BT,
+            Self::Connected => ICON_BT_CONNECTED,
+        }
+    }
+}
+
 /// Reads are cheap local D-Bus round trips, but never let a wedged `bluetoothd`
 /// freeze the bar or a popup.
 const READ_TIMEOUT: Duration = Duration::from_millis(1800);
@@ -207,26 +226,22 @@ fn bluetoothctl(args: &[&str]) -> Option<String> {
         .and_then(|out| String::from_utf8(out.stdout).ok())
 }
 
-/// Compact bar state. `None` means no usable BlueZ controller is available.
-pub fn status_icon() -> Option<&'static str> {
+/// Cheap status probe for the always-on bar. `devices Connected` avoids the
+/// per-device `info` calls used by the full popup and therefore keeps the
+/// five-second status refresh bounded to two short BlueZ commands.
+pub fn read_bar_status() -> Option<BarStatus> {
     let (powered, _) = parse_show(&bluetoothctl(&["show"])?)?;
-    let connected = powered
-        && !parse_device_list(
-            &bluetoothctl(&["devices", "Connected"]).unwrap_or_default(),
-        )
-        .is_empty();
-    Some(status_icon_for(powered, connected))
-}
-
-/// Pure state-to-icon mapping, kept separate so all radio states are testable.
-pub fn status_icon_for(powered: bool, connected: bool) -> &'static str {
     if !powered {
-        ICON_BT_OFF
-    } else if connected {
-        ICON_BT_CONNECTED
-    } else {
-        ICON_BT
+        return Some(BarStatus::PoweredOff);
     }
+    let connected = bluetoothctl(&["devices", "Connected"])
+        .map(|text| !parse_device_list(&text).is_empty())
+        .unwrap_or(false);
+    Some(if connected {
+        BarStatus::Connected
+    } else {
+        BarStatus::Idle
+    })
 }
 
 /// Adapter and device state. `None` when there is no adapter or no
@@ -612,6 +627,21 @@ mod tests {
     }
 
     #[test]
+    fn bar_status_uses_distinct_icons_for_adapter_states() {
+        assert_ne!(BarStatus::PoweredOff.icon(), BarStatus::Idle.icon());
+        assert_ne!(BarStatus::Idle.icon(), BarStatus::Connected.icon());
+        assert_eq!(BarStatus::PoweredOff.icon(), ICON_BT_OFF);
+        assert_eq!(BarStatus::Connected.icon(), ICON_BT_CONNECTED);
+    }
+
+    #[test]
+    fn connected_device_filter_output_uses_the_existing_device_parser() {
+        let text = "Device AA:BB:CC:DD:EE:01 Headphones\n";
+        assert_eq!(parse_device_list(text).len(), 1);
+        assert!(parse_device_list("\n").is_empty());
+    }
+
+    #[test]
     fn device_list_parser_keeps_names_with_spaces() {
         let text = "Device AA:BB:CC:DD:EE:01 WH-1000XM4\nDevice 11:22:33:44:55:66 My Phone 2\nbogus\nDevice zz Not a mac\n";
         assert_eq!(
@@ -730,13 +760,4 @@ mod tests {
         }
         panic!("operation never finished");
     }
-
-    #[test]
-    fn status_icon_reflects_power_and_connection_state() {
-        assert_eq!(status_icon_for(false, false), ICON_BT_OFF);
-        assert_eq!(status_icon_for(false, true), ICON_BT_OFF);
-        assert_eq!(status_icon_for(true, false), ICON_BT);
-        assert_eq!(status_icon_for(true, true), ICON_BT_CONNECTED);
-    }
-
 }

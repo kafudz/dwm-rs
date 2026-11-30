@@ -398,12 +398,6 @@ pub const DEFAULT_CONFIG: Config = Config {
             action: Action::Network,
         },
         ButtonBinding {
-            click: Click::Bluetooth,
-            mods: 0,
-            button: 1,
-            action: Action::Bluetooth,
-        },
-        ButtonBinding {
             click: Click::Volume,
             mods: 0,
             button: 1,
@@ -414,6 +408,12 @@ pub const DEFAULT_CONFIG: Config = Config {
             mods: 0,
             button: 1,
             action: Action::Battery,
+        },
+        ButtonBinding {
+            click: Click::Bluetooth,
+            mods: 0,
+            button: 1,
+            action: Action::Bluetooth,
         },
         ButtonBinding {
             click: Click::WinTitle,
