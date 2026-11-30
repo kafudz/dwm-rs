@@ -121,3 +121,36 @@ so they cannot be reintroduced by an external X11 property writer.
 Validation: ZIP integrity is checked after packaging. This environment does not
 provide Cargo, rustc, or rustfmt, so Rust formatting, compilation, and tests
 remain to be run on a Rust build host.
+
+## Configurable bar profiles
+
+- Added three built-in presets selected at DWM startup with `DWM_BAR_PROFILE`:
+  `compact`, `balanced` (default), and `dashboard` (`full` is an alias).
+- Compact keeps battery and network visible, hides CPU and memory, and uses
+  slower refresh intervals to reduce visual noise and sampling work.
+- Balanced preserves the per-module settings in `MODULES` and remains the
+  default for backwards-compatible behavior.
+- Dashboard distributes CPU to the left, memory to the center, and battery plus
+  network to the right, with faster refresh intervals for live metrics.
+- Profile overrides apply to enabled state, alignment, order, overflow priority,
+  and sampling cadence without duplicating collector, color, formatting, or
+  click-action definitions.
+- Locally disabled modules remain disabled in every profile. Unknown profile
+  names safely fall back to balanced.
+- The selected profile is resolved once per process, ensuring the sampler,
+  renderer, and click dispatcher use a consistent configuration. Switching
+  profiles requires restarting DWM with a different environment variable.
+- Added regression tests for profile parsing, compact visibility, balanced
+  defaults, dashboard placement, and local disable precedence.
+
+Example launch commands:
+
+```sh
+DWM_BAR_PROFILE=compact dwm-rs
+DWM_BAR_PROFILE=balanced dwm-rs
+DWM_BAR_PROFILE=dashboard dwm-rs
+```
+
+Validation: ZIP integrity is checked after packaging. Cargo, rustc, and rustfmt
+are not installed in this environment, so formatting, compilation, and Rust
+tests still need to be run on a Rust build host.

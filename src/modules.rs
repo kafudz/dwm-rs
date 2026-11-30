@@ -10,6 +10,7 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::sync::OnceLock;
 
 use crate::keys::Action;
 
@@ -18,6 +19,118 @@ pub enum Alignment {
     Left,
     Center,
     Right,
+}
+
+/// Built-in module presets. Select one with `DWM_BAR_PROFILE` at startup:
+/// `compact`, `balanced` (default), or `dashboard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarProfile {
+    Compact,
+    Balanced,
+    Dashboard,
+}
+
+impl BarProfile {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "compact" => Some(Self::Compact),
+            "balanced" => Some(Self::Balanced),
+            "dashboard" | "full" => Some(Self::Dashboard),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Balanced => "balanced",
+            Self::Dashboard => "dashboard",
+        }
+    }
+}
+
+static ACTIVE_PROFILE: OnceLock<BarProfile> = OnceLock::new();
+
+/// Resolve the profile once per process so the sampler and X11 renderer use
+/// exactly the same settings for the lifetime of DWM. Invalid values safely
+/// fall back to the balanced preset.
+pub fn active_profile() -> BarProfile {
+    *ACTIVE_PROFILE.get_or_init(|| {
+        std::env::var("DWM_BAR_PROFILE")
+            .ok()
+            .and_then(|value| BarProfile::parse(&value))
+            .unwrap_or(BarProfile::Balanced)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveModuleSettings {
+    pub enabled: bool,
+    pub alignment: Alignment,
+    pub order: u16,
+    pub priority: u8,
+    pub interval: Duration,
+}
+
+/// Apply a profile without duplicating the module collector or renderer
+/// configuration. User-defined modules not named by a preset retain their
+/// normal `ModuleSpec` settings.
+pub fn settings_for_profile(profile: BarProfile, spec: &ModuleSpec) -> EffectiveModuleSettings {
+    let mut settings = EffectiveModuleSettings {
+        enabled: spec.enabled,
+        alignment: spec.alignment,
+        order: spec.order,
+        priority: spec.priority,
+        interval: spec.interval,
+    };
+
+    match (profile, spec.name) {
+        (BarProfile::Compact, "cpu" | "memory") => settings.enabled = false,
+        (BarProfile::Compact, "battery") => {
+            settings.alignment = Alignment::Right;
+            settings.order = 10;
+            settings.priority = 100;
+            settings.interval = Duration::from_secs(15);
+        }
+        (BarProfile::Compact, "network") => {
+            settings.alignment = Alignment::Right;
+            settings.order = 20;
+            settings.priority = 90;
+            settings.interval = Duration::from_secs(3);
+        }
+        (BarProfile::Dashboard, "cpu") => {
+            settings.alignment = Alignment::Left;
+            settings.order = 10;
+            settings.priority = 80;
+            settings.interval = Duration::from_secs(1);
+        }
+        (BarProfile::Dashboard, "memory") => {
+            settings.alignment = Alignment::Center;
+            settings.order = 10;
+            settings.priority = 60;
+            settings.interval = Duration::from_secs(2);
+        }
+        (BarProfile::Dashboard, "battery") => {
+            settings.alignment = Alignment::Right;
+            settings.order = 10;
+            settings.priority = 100;
+            settings.interval = Duration::from_secs(10);
+        }
+        (BarProfile::Dashboard, "network") => {
+            settings.alignment = Alignment::Right;
+            settings.order = 20;
+            settings.priority = 90;
+            settings.interval = Duration::from_secs(1);
+        }
+        _ => {}
+    }
+
+    settings.enabled &= spec.enabled;
+    settings
+}
+
+fn effective_settings(spec: &ModuleSpec) -> EffectiveModuleSettings {
+    settings_for_profile(active_profile(), spec)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -84,6 +197,8 @@ pub struct ModuleClick {
 pub struct ModuleValue {
     pub name: &'static str,
     pub text: String,
+    /// Explicit ordering within the selected alignment group.
+    pub order: u16,
     /// Retention priority used by responsive overflow layout.
     pub priority: u8,
     pub alignment: Alignment,
@@ -300,8 +415,9 @@ pub fn decode_modules(wire: &str) -> Option<Vec<ModuleValue>> {
     let mut seen = vec![false; MODULES.len()];
     for line in body.lines().take(MODULES.len().saturating_mul(2)) {
         let Some((name, text)) = line.split_once('\t') else { continue };
-        let Some((index, spec)) = MODULES.iter().enumerate().find(|(_, spec)| spec.name == name && spec.enabled) else { continue };
-        if seen[index] { continue; }
+        let Some((index, spec)) = MODULES.iter().enumerate().find(|(_, spec)| spec.name == name) else { continue };
+        let settings = effective_settings(spec);
+        if !settings.enabled || seen[index] { continue; }
         let text = sanitize_display_value(text);
         if text.is_empty() { continue; }
         seen[index] = true;
@@ -309,8 +425,9 @@ pub fn decode_modules(wire: &str) -> Option<Vec<ModuleValue>> {
         values.push(ModuleValue {
             name: spec.name,
             text,
-            priority: spec.priority,
-            alignment: spec.alignment,
+            order: settings.order,
+            priority: settings.priority,
+            alignment: settings.alignment,
             foreground: module_foreground(spec, metric) & 0x00ff_ffff,
             background: spec.background & 0x00ff_ffff,
             click: spec.click,
@@ -338,12 +455,7 @@ impl Sampler {
     /// Sample due modules and return their current display string. Modules are
     /// grouped in left/center/right order; groups are separated by a small gap.
     pub fn sample(&mut self) -> String {
-        let mut modules = self.sample_modules();
-        modules.sort_by_key(|module| match module.alignment {
-            Alignment::Left => 0,
-            Alignment::Center => 1,
-            Alignment::Right => 2,
-        });
+        let modules = self.sample_modules();
         modules.iter().map(|module| module.text.as_str()).collect::<Vec<_>>().join("  ")
     }
 
@@ -358,13 +470,14 @@ impl Sampler {
         }
         let now = Instant::now();
         for (index, module) in MODULES.iter().enumerate() {
-            if !module.enabled {
+            let settings = effective_settings(module);
+            if !settings.enabled {
                 self.last_values[index].clear();
                 self.last_metrics[index] = None;
                 continue;
             }
             let due = self.last_sample[index]
-                .map(|last| now.saturating_duration_since(last) >= module.interval)
+                .map(|last| now.saturating_duration_since(last) >= settings.interval)
                 .unwrap_or(true);
             if !due { continue; }
             let (value, metric) = match module.kind {
@@ -405,12 +518,14 @@ impl Sampler {
         }
 
         let mut values: Vec<ModuleValue> = MODULES.iter().zip(self.last_values.iter()).enumerate().filter_map(|(index, (module, value))| {
-            if !module.enabled || value.is_empty() { return None; }
+            let settings = effective_settings(module);
+            if !settings.enabled || value.is_empty() { return None; }
             Some(ModuleValue {
                 name: module.name,
                 text: value.clone(),
-                priority: module.priority,
-                alignment: module.alignment,
+                order: settings.order,
+                priority: settings.priority,
+                alignment: settings.alignment,
                 foreground: module_foreground(module, self.last_metrics[index]) & 0x00ff_ffff,
                 background: module.background & 0x00ff_ffff,
                 click: module.click,
@@ -472,9 +587,7 @@ fn alignment_rank(alignment: Alignment) -> u8 {
 /// retain the order in which modules were declared in `MODULES`.
 fn sort_configured_modules(values: &mut [ModuleValue]) {
     values.sort_by_key(|value| {
-        MODULES.iter().find(|spec| spec.name == value.name)
-            .map(|spec| (alignment_rank(spec.alignment), spec.order))
-            .unwrap_or((alignment_rank(value.alignment), u16::MAX))
+        (alignment_rank(value.alignment), value.order)
     });
 }
 
@@ -630,6 +743,63 @@ fn battery_percent() -> Option<(u8, bool)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn profile_names_parse_and_invalid_names_are_rejected() {
+        assert_eq!(BarProfile::parse("compact"), Some(BarProfile::Compact));
+        assert_eq!(BarProfile::parse("BALANCED"), Some(BarProfile::Balanced));
+        assert_eq!(BarProfile::parse("dashboard"), Some(BarProfile::Dashboard));
+        assert_eq!(BarProfile::parse("full"), Some(BarProfile::Dashboard));
+        assert_eq!(BarProfile::parse("unknown"), None);
+    }
+
+    #[test]
+    fn compact_profile_keeps_battery_and_network_only() {
+        let cpu = settings_for_profile(BarProfile::Compact, &MODULES[0]);
+        let memory = settings_for_profile(BarProfile::Compact, &MODULES[1]);
+        let battery = settings_for_profile(BarProfile::Compact, &MODULES[2]);
+        let network = settings_for_profile(BarProfile::Compact, &MODULES[3]);
+        assert!(!cpu.enabled);
+        assert!(!memory.enabled);
+        assert!(battery.enabled && network.enabled);
+        assert_eq!(battery.priority, 100);
+        assert_eq!(network.priority, 90);
+        assert_eq!(battery.interval, Duration::from_secs(15));
+        assert_eq!(network.interval, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn balanced_profile_preserves_module_defaults() {
+        for spec in MODULES {
+            let settings = settings_for_profile(BarProfile::Balanced, spec);
+            assert_eq!(settings.enabled, spec.enabled);
+            assert_eq!(settings.alignment, spec.alignment);
+            assert_eq!(settings.order, spec.order);
+            assert_eq!(settings.priority, spec.priority);
+            assert_eq!(settings.interval, spec.interval);
+        }
+    }
+
+    #[test]
+    fn dashboard_profile_distributes_modules_across_three_groups() {
+        let cpu = settings_for_profile(BarProfile::Dashboard, &MODULES[0]);
+        let memory = settings_for_profile(BarProfile::Dashboard, &MODULES[1]);
+        let battery = settings_for_profile(BarProfile::Dashboard, &MODULES[2]);
+        let network = settings_for_profile(BarProfile::Dashboard, &MODULES[3]);
+        assert_eq!(cpu.alignment, Alignment::Left);
+        assert_eq!(memory.alignment, Alignment::Center);
+        assert_eq!(battery.alignment, Alignment::Right);
+        assert_eq!(network.alignment, Alignment::Right);
+        assert_eq!(cpu.interval, Duration::from_secs(1));
+        assert_eq!(network.interval, Duration::from_secs(1));
+        assert_eq!(battery.priority, 100);
+    }
+
+    #[test]
+    fn profile_cannot_reenable_a_module_disabled_in_local_config() {
+        let disabled = ModuleSpec { enabled: false, ..MODULES[2] };
+        assert!(!settings_for_profile(BarProfile::Dashboard, &disabled).enabled);
+        assert!(!settings_for_profile(BarProfile::Balanced, &disabled).enabled);
+    }
 
     #[test]
     fn module_templates_support_name_icon_and_value_tokens() {
@@ -649,9 +819,9 @@ mod tests {
     #[test]
     fn configured_module_sort_uses_alignment_then_order() {
         let mut values = vec![
-            ModuleValue { name: "network", text: "NET".into(), priority: 70, alignment: Alignment::Right, foreground: 0, background: 0, click: None },
-            ModuleValue { name: "battery", text: "BAT".into(), priority: 100, alignment: Alignment::Right, foreground: 0, background: 0, click: None },
-            ModuleValue { name: "cpu", text: "CPU".into(), priority: 20, alignment: Alignment::Right, foreground: 0, background: 0, click: None },
+            ModuleValue { name: "network", text: "NET".into(), order: 40, priority: 70, alignment: Alignment::Right, foreground: 0, background: 0, click: None },
+            ModuleValue { name: "battery", text: "BAT".into(), order: 30, priority: 100, alignment: Alignment::Right, foreground: 0, background: 0, click: None },
+            ModuleValue { name: "cpu", text: "CPU".into(), order: 10, priority: 20, alignment: Alignment::Right, foreground: 0, background: 0, click: None },
         ];
         sort_configured_modules(&mut values);
         assert_eq!(values.iter().map(|value| value.name).collect::<Vec<_>>(), vec!["cpu", "battery", "network"]);
@@ -713,8 +883,8 @@ mod tests {
         let cpu_click = ModuleClick { button: 1, modifiers: 0, action: Action::Volume };
         let battery_click = ModuleClick { button: 1, modifiers: 0, action: Action::Battery };
         let modules = [
-            ModuleValue { name: "cpu", text: "CPU".into(), priority: 10, alignment: Alignment::Right, foreground: 0, background: 0, click: Some(cpu_click) },
-            ModuleValue { name: "battery", text: "BAT".into(), priority: 100, alignment: Alignment::Right, foreground: 0, background: 0, click: Some(battery_click) },
+            ModuleValue { name: "cpu", text: "CPU".into(), order: 10, priority: 10, alignment: Alignment::Right, foreground: 0, background: 0, click: Some(cpu_click) },
+            ModuleValue { name: "battery", text: "BAT".into(), order: 30, priority: 100, alignment: Alignment::Right, foreground: 0, background: 0, click: Some(battery_click) },
         ];
         let widths = [60, 60];
         let alignments = [Alignment::Right, Alignment::Right];
@@ -795,7 +965,7 @@ mod tests {
         let module = ModuleValue {
             name: "test",
             text: "TEST".into(),
-            priority: 50,
+            order: 10, priority: 50,
             alignment: Alignment::Left,
             foreground: 0xffffff,
             background: 0,
@@ -831,7 +1001,7 @@ mod tests {
     fn module_click_dispatch_requires_exact_button_and_modifiers() {
         let click = ModuleClick { button: 1, modifiers: 4, action: Action::Spawn(&["/usr/bin/true"]) };
         let modules = [ModuleValue {
-            name: "test", text: "test".into(), priority: 50, alignment: Alignment::Left,
+            name: "test", text: "test".into(), order: 10, priority: 50, alignment: Alignment::Left,
             foreground: 0xffffff, background: 0, click: Some(click),
         }];
         let placements = [ModulePlacement { index: 0, x: 20, width: 30 }];
@@ -845,7 +1015,7 @@ mod tests {
     #[test]
     fn module_click_dispatch_rejects_stale_or_out_of_range_indices() {
         let modules = [ModuleValue {
-            name: "test", text: "test".into(), priority: 50, alignment: Alignment::Left,
+            name: "test", text: "test".into(), order: 10, priority: 50, alignment: Alignment::Left,
             foreground: 0xffffff, background: 0,
             click: Some(ModuleClick { button: 1, modifiers: 0, action: Action::Spawn(&["/usr/bin/true"]) }),
         }];
@@ -856,7 +1026,7 @@ mod tests {
     #[test]
     fn structured_wire_round_trips_configured_module_style() {
         let source = ModuleValue {
-            name: MODULES[0].name, text: "CPU 42%".into(), priority: MODULES[0].priority,
+            name: MODULES[0].name, text: "CPU 42%".into(), order: 10, priority: MODULES[0].priority,
             alignment: MODULES[0].alignment, foreground: MODULES[0].foreground,
             background: MODULES[0].background, click: MODULES[0].click,
         };

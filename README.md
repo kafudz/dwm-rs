@@ -135,3 +135,29 @@ so changing order, alignment, or formatted text also updates click hitboxes.
 Example placement: set a module to `Alignment::Left` with `order: 10`, and
 another to `Alignment::Center` with `order: 10`; they are laid out in their
 respective groups without modifying bar rendering code.
+
+### Bar profiles
+
+Choose a complete module preset at DWM startup with the `DWM_BAR_PROFILE`
+environment variable:
+
+```sh
+DWM_BAR_PROFILE=compact dwm-rs
+DWM_BAR_PROFILE=balanced dwm-rs
+DWM_BAR_PROFILE=dashboard dwm-rs
+```
+
+- **compact**: keeps battery and network, hides CPU and memory, and slows the
+  remaining refresh intervals to reduce clutter and sampling work.
+- **balanced**: default; preserves the individual settings in `MODULES`.
+- **dashboard**: places CPU on the left, memory in the center, and battery plus
+  network on the right, with faster refresh for live metrics. `full` is an
+  accepted alias for `dashboard`.
+
+Profiles override module visibility, alignment, ordering, overflow priority,
+and sampling cadence. They reuse the existing module collectors, formatting,
+colors, and click actions. A module explicitly disabled in `MODULES` stays
+disabled in every profile. Unknown profile names fall back to `balanced`.
+The selected profile is read once at startup; restart DWM with a different
+`DWM_BAR_PROFILE` value to switch profiles. Put the desired command in your
+`.xinitrc` or display-manager session startup entry.
