@@ -6,8 +6,8 @@
 //! the clock/network ticker thread polls it and publishes the label on the
 //! root window. Each status icon opens its own popup, a short-lived child like
 //! the menu and the calendar: `dwm-rs --network` (status, Wi-Fi, connection
-//! editor), `--volume`, `--bluetooth`, `--system` (brightness and
-//! battery) and `--power` (power and session buttons).
+//! editor, Bluetooth), `--volume` and `--system` (brightness, battery and the
+//! power and session buttons).
 
 use std::borrow::Cow;
 use std::fs;
@@ -822,8 +822,6 @@ pub fn status_text() -> String {
         text.push_str("  ");
         text.push_str(battery_icon(battery));
     }
-    text.push_str("  ");
-    text.push_str(ICON_POWER);
     text
 }
 
@@ -1250,10 +1248,8 @@ fn short_state(state: &str) -> &str {
 pub enum PopupMode {
     Network,
     Volume,
-    /// Brightness and battery.
+    /// Brightness, battery and the power/session buttons.
     System,
-    /// Power and session buttons.
-    Power,
 }
 
 fn push_volume(lines: &mut Vec<Line>, panel: Panel) {
@@ -1654,8 +1650,8 @@ fn build_popup(
             if lines.len() == before_battery {
                 lines.push(line(Kind::Dim, "", "No battery found"));
             }
+            push_power(&mut lines);
         }
-        PopupMode::Power => push_power(&mut lines),
     }
     lines
 }
@@ -1665,7 +1661,6 @@ pub enum StatusIcon {
     Network,
     Volume,
     Battery,
-    Power,
 }
 
 pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
@@ -1687,8 +1682,6 @@ pub fn status_icon_kind(c: char) -> Option<StatusIcon> {
         .any(|i| is(i))
     {
         Some(StatusIcon::Battery)
-    } else if is(ICON_POWER) {
-        Some(StatusIcon::Power)
     } else {
         None
     }
@@ -3050,7 +3043,6 @@ pub fn parse_cli(args: &[String]) -> Option<Result<(PopupMode, CalendarInvocatio
         "--network" => PopupMode::Network,
         "--volume" => PopupMode::Volume,
         "--system" => PopupMode::System,
-        "--power" => PopupMode::Power,
         _ => return None,
     };
     Some(parse_args(&args[1..]).map(|invocation| (mode, invocation)))

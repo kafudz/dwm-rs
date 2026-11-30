@@ -133,10 +133,8 @@ enum PopupKind {
     Calendar,
     Network,
     Volume,
-    /// Brightness and battery.
+    /// Brightness, battery and the power/session buttons.
     System,
-    /// Power/session buttons.
-    Power,
 }
 
 pub struct Wm {
@@ -2255,13 +2253,6 @@ impl Wm {
             .and_then(status_icon_kind)
     }
 
-    /// Box `(x, width)` of the power/session button: the last icon in the
-    /// status cluster.
-    pub fn power_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
-        let span = self.network_span(mon_idx)?;
-        self.bar.power_span(span, &self.network_text)
-    }
-
     /// Read the root window name, falling back to a fixed label.
     fn read_status_text(&self) -> String {
         let wm_name = self
@@ -2398,11 +2389,6 @@ impl Wm {
         self.spawn_status_popup(PopupKind::System, "--system", StatusIcon::Battery);
     }
 
-    /// Power/session actions, below the power button.
-    pub fn spawn_power(&mut self) {
-        self.spawn_status_popup(PopupKind::Power, "--power", StatusIcon::Power);
-    }
-
     /// Start `dwm-rs <flag> --geometry <work area> [--bottom]` as a child.
     fn spawn_popup(
         &mut self,
@@ -2511,7 +2497,6 @@ impl Wm {
             Action::Network => self.spawn_network(),
             Action::Volume => self.spawn_volume(),
             Action::Battery => self.spawn_battery(),
-            Action::Power => self.spawn_power(),
             Action::ToggleBar => self.toggle_bar(),
             Action::FocusStack(dir) => self.focus_stack(dir),
             Action::IncNmMaster(d) => self.inc_nmaster(d),

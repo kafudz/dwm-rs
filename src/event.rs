@@ -367,7 +367,6 @@ fn handle_button(
                     region = match wm.status_icon_at(idx, x) {
                         Some(StatusIcon::Volume) => Click::Volume,
                         Some(StatusIcon::Battery) => Click::Battery,
-                        Some(StatusIcon::Power) => Click::Power,
                         _ => Click::Network,
                     };
                 } else if let Some((cx, cw)) = wm

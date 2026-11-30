@@ -47,8 +47,8 @@ const STATUS_ICON_BOX: u32 = 14;
 const STATUS_ICON_GAP: u32 = 20;
 /// Small leading inset before the status/system icon cluster at 96 DPI.
 const STATUS_ICON_LEFT_PAD: u32 = 2;
-/// Right inset after the power button, the last icon in the cluster, at 96 DPI.
-const STATUS_ICON_RIGHT_PAD: u32 = 10;
+/// Right inset after the last icon in the cluster (the bar's right padding), at 96 DPI.
+const STATUS_ICON_RIGHT_PAD: u32 = 15;
 /// Accent line drawn at the top of the bar above the active popup icon.
 const POPUP_OVERLINE_HEIGHT: u32 = 2;
 /// Vertical inset of that accent line; it hugs the bar's top edge.
@@ -62,7 +62,6 @@ pub enum PopupAnchor {
 }
 
 /// Tint of the power/session button, the last icon in the status cluster.
-const POWER_FG: u32 = 0x00d0_5050;
 
 /// Top edge of a square icon cell centred vertically in the bar.
 /// If the bar is shorter than the icon, clamp to its top edge rather than
@@ -102,29 +101,6 @@ fn status_icon_index_for(text: &str, icon: StatusIcon) -> Option<usize> {
     text.chars()
         .filter(|c| !c.is_whitespace())
         .position(|c| status_icon_kind(c) == Some(icon))
-}
-
-/// Box `(x, width)` of the last icon in a right-aligned cluster span. Used for
-/// the power/session button, which is always appended last to the cluster text.
-fn power_span_for(
-    span: (i32, u32),
-    text: &str,
-    box_w: u32,
-    gap: u32,
-    pad: u32,
-) -> Option<(i32, u32)> {
-    let count = text.chars().filter(|c| !c.is_whitespace()).count() as u32;
-    if count == 0 {
-        return None;
-    }
-    let offset = (count - 1)
-        .saturating_mul(box_w.saturating_add(gap))
-        .min(i32::MAX as u32);
-    let x = span
-        .0
-        .saturating_add(pad as i32)
-        .saturating_add(offset as i32);
-    Some((x, box_w))
 }
 
 /// Box `(x, width)` of the `index`-th icon (0-based, whitespace ignored) in a
@@ -452,19 +428,6 @@ impl Bar {
         (x >= 0).then_some((x, w))
     }
 
-    /// Box `(x, width)` of the last icon in the cluster, i.e. the power/session
-    /// button. The cluster layout is deterministic, so the click target is
-    /// derived from the cluster span without extra state.
-    pub fn power_span(&self, span: (i32, u32), text: &str) -> Option<(i32, u32)> {
-        power_span_for(
-            span,
-            text,
-            self.status_icon_box(),
-            self.status_icon_gap(),
-            self.status_icon_left_pad(),
-        )
-    }
-
     /// Box `(x, width)` of the `index`-th icon of the status cluster.
     pub fn status_icon_span(
         &self,
@@ -494,8 +457,7 @@ impl Bar {
         )
     }
 
-    /// Draw the compact status icons in uniform cells, raised 2 px and clamped. The
-    /// final icon (power) is tinted with `power_fg`.
+    /// Draw the compact status icons in uniform cells, raised 2 px and clamped.
     #[allow(clippy::too_many_arguments)]
     fn draw_status_icons(
         &self,
@@ -505,15 +467,12 @@ impl Bar {
         x: i32,
         text: &str,
         fg: u32,
-        power_fg: u32,
     ) {
         let box_w = self.status_icon_box();
         let gap = self.status_icon_gap();
-        let count = text.chars().filter(|c| !c.is_whitespace()).count();
         let y = bar_icon_y(height, box_w);
         let mut cx = x.saturating_add(self.status_icon_left_pad() as i32);
         let mut first = true;
-        let mut index = 0usize;
         for c in text.chars() {
             if c.is_whitespace() {
                 continue;
@@ -521,12 +480,10 @@ impl Bar {
             if !first {
                 cx = cx.saturating_add(gap as i32);
             }
-            let color = if index + 1 == count { power_fg } else { fg };
             self.workspace_font()
-                .draw_icon_fitted(pixels, width, height, cx, y, box_w, box_w, c, color);
+                .draw_icon_fitted(pixels, width, height, cx, y, box_w, box_w, c, fg);
             cx = cx.saturating_add(box_w as i32);
             first = false;
-            index += 1;
         }
     }
 
@@ -784,15 +741,7 @@ impl Bar {
         let mut overline: Option<(i32, u32)> = None;
         let network_left = network_span.filter(|&(nx, _)| nx >= x).map(|(nx, nw)| {
             FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
-            self.draw_status_icons(
-                &mut pixels,
-                width,
-                height,
-                nx,
-                network_text,
-                c.norm_fg,
-                POWER_FG,
-            );
+            self.draw_status_icons(&mut pixels, width, height, nx, network_text, c.norm_fg);
             if let Some(PopupAnchor::Status(icon)) = active_popup {
                 if let Some(index) = status_icon_index_for(network_text, icon) {
                     overline = self.status_icon_span((nx, nw), network_text, index);
@@ -1124,7 +1073,7 @@ mod tests {
         assert_eq!(STATUS_ICON_BOX, 14);
         assert_eq!(STATUS_ICON_GAP, 20);
         assert_eq!(STATUS_ICON_LEFT_PAD, 2);
-        assert_eq!(STATUS_ICON_RIGHT_PAD, 10);
+        assert_eq!(STATUS_ICON_RIGHT_PAD, 15);
     }
 
     #[test]
@@ -1186,19 +1135,6 @@ mod tests {
     }
 
     #[test]
-    fn power_button_is_the_last_cell() {
-        let content = status_icons_width_for("A B C D", 16, 16);
-        let span = (100, content + 2 + STATUS_ICON_RIGHT_PAD);
-        let (x, w) = power_span_for(span, "A B C D", 16, 16, 2).expect("power span");
-        assert_eq!((x, w), (100 + 2 + 3 * 32, 16));
-        assert_eq!(
-            x + w as i32,
-            span.0 + (span.1 - STATUS_ICON_RIGHT_PAD) as i32
-        );
-        assert!(power_span_for((100, 0), "   ", 16, 16, 2).is_none());
-    }
-
-    #[test]
     fn popup_overline_finds_the_clicked_status_icon() {
         use crate::network::{ICON_VOL_MID, ICON_WIFI};
 
@@ -1218,10 +1154,6 @@ mod tests {
             );
         }
         assert_eq!(icon_span_for(span, "A B C D", 4, 16, 16, 2), None);
-        assert_eq!(
-            icon_span_for(span, "A B C D", 3, 16, 16, 2),
-            power_span_for(span, "A B C D", 16, 16, 2)
-        );
         assert_eq!(icon_span_for((0, 0), "  ", 0, 16, 16, 2), None);
     }
 

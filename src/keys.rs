@@ -122,8 +122,6 @@ pub enum Action {
     Volume,
     /// Open the battery popup.
     Battery,
-    /// Open the system popup with power/session actions.
-    Power,
     ToggleBar,
     FocusStack(i32),
     IncNmMaster(i32),
@@ -170,8 +168,6 @@ pub enum Click {
     Volume,
     /// The battery icon in the status cluster.
     Battery,
-    /// The power/session button at the right of the status icon cluster.
-    Power,
     WinTitle,
     ClientWin,
     RootWin,

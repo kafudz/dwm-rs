@@ -360,7 +360,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     show_systray: true,
     systray_pinning: None,
     systray_before_network: true,
-    systray_spacing: 16,
+    systray_spacing: 20,
     systray_network_gap: 10,
     systray_icon_size: 16,
     systray_pinning_fail_first: true,
@@ -407,12 +407,6 @@ pub const DEFAULT_CONFIG: Config = Config {
             mods: 0,
             button: 1,
             action: Action::Battery,
-        },
-        ButtonBinding {
-            click: Click::Power,
-            mods: 0,
-            button: 1,
-            action: Action::Power,
         },
         ButtonBinding {
             click: Click::WinTitle,
@@ -521,13 +515,6 @@ mod tests {
                 .iter()
                 .any(|b| b.click == click && b.button == 1 && b.mods == 0 && b.action == action));
         }
-    }
-
-    #[test]
-    fn clicking_the_power_button_opens_the_system_popup() {
-        assert!(DEFAULT_CONFIG.buttons.iter().any(|b| {
-            b.click == Click::Power && b.button == 1 && b.mods == 0 && b.action == Action::Power
-        }));
     }
 
     #[test]
