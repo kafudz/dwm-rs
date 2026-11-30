@@ -81,11 +81,18 @@ ModuleSpec {
         argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
         timeout_ms: 700,
     },
+    foreground: 0xffffff,
+    background: 0x303030,
+    click: Some(ModuleClick { button: 1, modifiers: 0, action: Action::Volume }),
 }
 ```
 
-Uncomment/add the spec in `MODULES` to enable it. Module polling runs in the
-existing background ticker; it does not block the X11 event loop. Alignment
-groups are currently emitted in left/center/right order in the status text;
-per-module foreground/background styling and clickable action dispatch are
-not yet wired into the bar renderer/event handler.
+A complete spec also supplies `foreground` and `background` RGB colors and an
+optional `click` binding. For example, add `click: Some(ModuleClick { button: 1,
+modifiers: 0, action: Action::Volume })` to open the built-in volume popup, or
+use `Action::Spawn(&["/usr/bin/notify-send", "clicked"])` for a custom
+executable. The live X11 bar renders left/center/right groups as independent
+colored segments, and uses the same measured rectangles for click hit-testing.
+Module polling runs in the background ticker; it does not block the X11 event
+loop. The legacy `xsetroot -name` status text remains supported. See
+`BAR_RELEASE_NOTES.md` for integration details and release validation steps.

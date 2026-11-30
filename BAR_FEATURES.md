@@ -1,26 +1,34 @@
-# Polybar-inspired dwm-rs bar modules
+# Polybar-inspired native dwm-rs bar
 
-The bar remains part of dwm-rs and uses its existing Rust/X11 renderer. No
-Polybar executable, C++ runtime, shell polling loop, or new crate dependency
-is required.
+The bar remains part of dwm-rs and uses its existing Rust/X11 renderer. It does
+not launch Polybar or require a C++ runtime.
 
-## Current built-in modules
+## Existing DWM bar features
 
-- **Workspaces and layout**: the existing dwm tag and layout indicators.
-- **Clock/date**: the existing centred clock and calendar interaction.
-- **System tray**: the existing XEmbed tray implementation.
-- **Network and audio**: the existing status icon cluster and popup controls.
-- **CPU**: utilization sampled from `/proc/stat` using deltas between samples.
-- **Memory**: used memory calculated from `MemTotal` and `MemAvailable` in
-  `/proc/meminfo`.
-- **Battery**: percentage and charging state read from
-  `/sys/class/power_supply` when battery hardware is present.
+- Workspaces/tags and layout indicator.
+- Centered clock and calendar popup.
+- XEmbed system tray.
+- Network, audio, battery status icons and popup controls.
+- Caps Lock indicator and application launcher.
 
-CPU, memory, and battery text is appended to the normal root-window status
-string. Existing `xsetroot -name` and `_NET_WM_NAME` status scripts continue to
-work. Module snapshots are sampled by the background ticker every two seconds
-and published through `_DWM_RS_SYSTEM_STATUS`; X11 property notifications
-cause the bar to redraw only when the snapshot changes.
+## Structured status modules
 
-Missing procfs/sysfs data omits the corresponding module. Sampling performs no
-external command execution and never runs in the X11 event loop.
+`src/modules.rs` defines CPU, memory and battery collectors plus optional
+script modules. Each module has a name, icon/label, refresh interval, left /
+center / right alignment, RGB foreground/background colors, and an optional
+mouse action. Script commands use a literal executable and argument vector,
+run off the X11 event loop, have a bounded timeout, and have their output
+sanitized and capped.
+
+The live bar renderer draws each module as a separate colored segment.
+Left-aligned modules start at the module area's left edge, center-aligned
+modules are centered as a group, and right-aligned modules are anchored to the
+right edge. The exact same measured rectangles are used for click hit-testing.
+A module click may invoke a built-in DWM action or a custom `Action::Spawn`
+argv vector; button and modifier masks must match.
+
+The existing `xsetroot -name` / `_NET_WM_NAME` status path is preserved and is
+rendered before the module group. Existing tag, layout, clock, network,
+launcher and systray interactions remain in place.
+
+See `src/BAR_RELEASE_NOTES.md` for configuration examples and validation steps.

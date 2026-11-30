@@ -29,6 +29,7 @@ use crate::event;
 use crate::keys::{Action, KeyMap, MenuMode, CLEANMASK, LOCK, MOD2};
 use crate::layout::{self, LayoutKind};
 use crate::monitor::Monitor;
+use crate::modules::{decode_modules, ModuleValue};
 use crate::network::{status_icon_kind, StatusIcon};
 use crate::rules;
 use crate::systray::Systray;
@@ -185,8 +186,10 @@ pub struct Wm {
     /// right of the systray and left of the status area; published by the ticker
     /// thread, empty until the first poll.
     pub network_text: String,
-    /// Polybar-inspired CPU, memory and battery modules published by ticker.
+    /// Raw ticker property, retained to detect updates and support older WMs.
     system_text: String,
+    /// Structured module values used by the native bar renderer and hit tester.
+    system_modules: Vec<ModuleValue>,
 }
 
 impl Wm {
@@ -358,6 +361,7 @@ impl Wm {
             caps_lock,
             clock_text: crate::clock::clock_text(caps_lock),
             network_text: initial_network_text,
+            system_modules: decode_modules(&initial_system_text).unwrap_or_default(),
             system_text: initial_system_text,
         };
         let _clock_ticker = crate::clock::spawn_ticker(
@@ -1940,6 +1944,7 @@ impl Wm {
             focused_tags,
             systray_width,
             status_width,
+            &self.system_modules,
             is_selected,
             &self.clock_text,
             &self.network_text,
@@ -2193,15 +2198,55 @@ impl Wm {
 
     /// Space reserved for the root-window status text before the systray.
     pub fn status_width(&self, mon_idx: usize) -> u32 {
-        let text = self
-            .monitors
-            .get(mon_idx)
-            .map(|m| m.status_text.as_str())
-            .unwrap_or("");
-        if text.trim().is_empty() {
-            return 0;
+        let text = self.monitors.get(mon_idx).map(|m| m.status_text.as_str()).unwrap_or("");
+        let external = if text.trim().is_empty() { 0 } else {
+            effective_status_width(self.bar.text_width(text), self.bar.lrpad())
+        };
+        let modules = if mon_idx == self.focused_monitor { &self.system_modules[..] } else { &[] };
+        let module_width = modules.iter().fold(0u32, |sum, module| {
+            sum.saturating_add(self.bar.text_width(&module.text).saturating_add(self.bar.lrpad()))
+        });
+        let module_gaps = (modules.len().saturating_sub(1) as u32)
+            .saturating_mul(crate::bar::MODULE_GAP);
+        let between = if external > 0 && module_width > 0 { crate::bar::MODULE_GAP } else { 0 };
+        external.saturating_add(module_width).saturating_add(module_gaps).saturating_add(between)
+    }
+
+    /// Resolve a configured module click using the same rectangles as the
+    /// renderer. Coordinates are relative to the bar window.
+    pub fn module_click_action(
+        &self, mon_idx: usize, x: i32, button: u8, modifiers: u16,
+    ) -> Option<Action> {
+        let monitor = self.monitors.get(mon_idx)?;
+        if mon_idx != self.focused_monitor || self.system_modules.is_empty() || self.status_width(mon_idx) == 0 { return None; }
+        let tray = if self.config.systray_before_network { 0 } else { self.systray_width_for(mon_idx) };
+        let bar_width = monitor.bar_width.saturating_sub(tray) as i32;
+        let status_width = self.status_width(mon_idx).min(bar_width.max(0) as u32) as i32;
+        let gap = self.bar.scaled_px(self.config.status_gap).min(bar_width.max(0) as u32) as i32;
+        // Match the renderer's tag + layout prefix when the status slot is
+        // wider than the remaining free area. This keeps hitboxes pixel-exact
+        // even on narrow monitors.
+        let mut content_left = 0i32;
+        for label in self.config.tags.iter() {
+            content_left = content_left.saturating_add(
+                (self.bar.workspace_text_width(label) + self.bar.workspace_lrpad()) as i32,
+            );
         }
-        effective_status_width(self.bar.text_width(text), self.bar.lrpad())
+        let symbol = monitor.layout().symbol();
+        content_left = content_left.saturating_add(
+            (self.bar.layout_text_width(symbol) + self.bar.layout_lrpad()) as i32,
+        );
+        let status_left = (bar_width - status_width - gap).max(content_left);
+        let external_width = if monitor.status_text.trim().is_empty() { 0 } else {
+            effective_status_width(self.bar.text_width(&monitor.status_text), self.bar.lrpad()) as i32
+        };
+        let module_left = status_left + external_width
+            + if external_width > 0 { crate::bar::MODULE_GAP as i32 } else { 0 };
+        let module_right = (bar_width - gap).max(module_left);
+        let placements = self.bar.status_module_placements(&self.system_modules, module_left, module_right)?;
+        crate::modules::module_click_at(
+            &self.system_modules, &placements, x, button, modifiers,
+        ).map(|click| click.action)
     }
 
     /// Box `(x, width)` of the network icon on monitor `mon_idx`: right-aligned
@@ -2292,11 +2337,16 @@ impl Wm {
         // No built-in "dwm-rs <version>" label: with nothing set on the root
         // window the right-hand status area stays empty.
         let external = resolve_status_text(wm_name.as_deref(), net_wm_name.as_deref());
-        match (external.is_empty(), self.system_text.is_empty()) {
+        let legacy_modules = if self.system_text.starts_with("@dwm-modules-v1\n") {
+            ""
+        } else {
+            self.system_text.as_str()
+        };
+        match (external.is_empty(), legacy_modules.is_empty()) {
             (true, true) => String::new(),
             (false, true) => external,
-            (true, false) => self.system_text.clone(),
-            (false, false) => format!("{external}  |  {}", self.system_text),
+            (true, false) => legacy_modules.to_owned(),
+            (false, false) => format!("{external}  |  {legacy_modules}"),
         }
     }
 
@@ -2348,6 +2398,7 @@ impl Wm {
     pub fn update_system_status(&mut self) {
         let text = self.atoms.get_text_opt(&self.conn, self.root, self.atoms.system_status).unwrap_or_default();
         if text == self.system_text { return; }
+        self.system_modules = decode_modules(&text).unwrap_or_default();
         self.system_text = text;
         self.update_status();
     }

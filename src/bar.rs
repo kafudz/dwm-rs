@@ -33,6 +33,7 @@ use crate::clock::{
 use crate::config::Config;
 use crate::font::{dpi_scale, FontSet};
 use crate::monitor::Monitor;
+use crate::modules::{layout_modules, Alignment, ModulePlacement, ModuleValue};
 use crate::network::{status_icon_kind, StatusIcon};
 
 /// `WM_CLASS` advertised by every bar window, identical to upstream's so
@@ -40,6 +41,8 @@ use crate::network::{status_icon_kind, StatusIcon};
 pub const BAR_WM_CLASS: &[u8] = b"dwm\0dwm\0";
 /// Upstream `STATUSGAP` from `dwm.c`.
 pub const STATUS_GAP: u32 = 6;
+/// Horizontal gap between independently rendered status modules.
+pub const MODULE_GAP: u32 = 4;
 
 /// Side length of one compact status icon cell at 96 DPI, in pixels.
 const STATUS_ICON_BOX: u32 = 14;
@@ -285,7 +288,7 @@ impl Bar {
     }
 
     /// Scale a 96-DPI pixel dimension to the active DPI, rounded to integer pixels.
-    fn scaled_px(&self, base_px: u32) -> u32 {
+    pub(crate) fn scaled_px(&self, base_px: u32) -> u32 {
         if base_px == 0 {
             return 0;
         }
@@ -312,6 +315,22 @@ impl Bar {
             return 0;
         }
         self.font.text_width(text)
+    }
+
+    /// Compute the exact module rectangles used by both drawing and X11
+    /// button dispatch. Widths include the same horizontal padding as the
+    /// renderer, preventing visual/hitbox drift.
+    pub fn status_module_placements(
+        &self,
+        modules: &[ModuleValue],
+        left: i32,
+        right: i32,
+    ) -> Option<Vec<ModulePlacement>> {
+        let widths: Vec<u32> = modules.iter()
+            .map(|module| self.text_width(&module.text).saturating_add(self.lrpad()))
+            .collect();
+        let alignments: Vec<Alignment> = modules.iter().map(|module| module.alignment).collect();
+        layout_modules(&widths, &alignments, left, right, MODULE_GAP)
     }
 
     /// Width of workspace/tag text, honouring the workspace font size.
@@ -587,6 +606,7 @@ impl Bar {
         focused_tags: u32,
         systray_width: u32,
         status_width: u32,
+        modules: &[ModuleValue],
         is_selected: bool,
         clock_text: &str,
         network_text: &str,
@@ -733,19 +753,34 @@ impl Bar {
                 c.norm_bg,
             );
         }
-        if is_selected && status_reserved > 0 && !monitor.status_text.is_empty() {
-            let lpad = (lrpad / 2).saturating_sub(2);
-            self.font.draw_text(
-                &mut pixels,
-                width,
-                height,
-                status_x,
-                0,
-                status_reserved,
-                lpad,
-                &monitor.status_text,
-                c.norm_fg,
-            );
+        if is_selected && status_reserved > 0 {
+            let external_width = if monitor.status_text.trim().is_empty() {
+                0
+            } else {
+                crate::util::effective_status_width(
+                    self.text_width(&monitor.status_text), lrpad,
+                )
+            };
+            if external_width > 0 {
+                let lpad = (lrpad / 2).saturating_sub(2);
+                self.font.draw_text(
+                    &mut pixels, width, height, status_x, 0, external_width,
+                    lpad, &monitor.status_text, c.norm_fg,
+                );
+            }
+            let module_left = status_x.saturating_add(external_width as i32)
+                .saturating_add(if external_width > 0 && !modules.is_empty() { MODULE_GAP as i32 } else { 0 });
+            let module_right = (width as i32 - gap).max(module_left);
+            if let Some(placements) = self.status_module_placements(modules, module_left, module_right) {
+                for placement in placements {
+                    if let Some(module) = modules.get(placement.index) {
+                        text_box(
+                            &mut pixels, placement.x, placement.width, &module.text,
+                            module.foreground, module.background, false, &self.font, lrpad,
+                        );
+                    }
+                }
+            }
         }
 
         // Compact status icons: right-aligned immediately to the right of the

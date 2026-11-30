@@ -11,6 +11,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::keys::Action;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Alignment {
     Left,
@@ -37,21 +39,21 @@ pub struct ModuleSpec {
     /// RGB foreground and background colors (0xRRGGBB).
     pub foreground: u32,
     pub background: u32,
-    /// Optional argv executed for this module's mouse binding. No shell.
+    /// Optional built-in or external action for this module's mouse binding.
     pub click: Option<ModuleClick>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModuleClick {
     /// X11 button number: 1=left, 2=middle, 3=right.
     pub button: u8,
     /// X11 modifier mask (for example ShiftMask=1, ControlMask=4).
     pub modifiers: u16,
-    pub argv: &'static [&'static str],
+    pub action: Action,
 }
 
 /// One independently styled status item produced by the sampler.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModuleValue {
     pub name: &'static str,
     pub text: String,
@@ -108,18 +110,16 @@ pub fn module_at_x(placements: &[ModulePlacement], x: i32) -> Option<usize> {
     })
 }
 
-/// Resolve a module's click binding for an X11 button and modifier mask.
-///
-/// Returning argv rather than a shell command keeps dispatch compatible with
-/// `Command::new(...).args(...)` and prevents shell interpretation.
-pub fn module_click_argv<'a>(
-    module: &'a ModuleValue,
+/// Resolve a module's built-in or external action for an X11 button and
+/// modifier mask. External commands are represented as argv, never shell text.
+pub fn module_click_action(
+    module: &ModuleValue,
     button: u8,
     modifiers: u16,
-) -> Option<&'a [&'static str]> {
+) -> Option<Action> {
     module.click
         .filter(|binding| binding.button == button && binding.modifiers == modifiers)
-        .map(|binding| binding.argv)
+        .map(|binding| binding.action)
 }
 
 /// Lay out three independent groups inside `[left, right)`. Center modules are
@@ -180,9 +180,51 @@ pub const MODULES: &[ModuleSpec] = &[
     ModuleSpec { name: "cpu", icon: "CPU", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, click: None },
     ModuleSpec { name: "memory", icon: "MEM", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, click: None },
     ModuleSpec { name: "battery", icon: "BAT", alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, click: None },
-    // Example custom module; uncomment and edit to enable:
-    // ModuleSpec { name: "volume", icon: "VOL", alignment: Alignment::Right, interval: Duration::from_secs(3), kind: ModuleKind::Script { argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout_ms: 700 } },
+    // Example script module with a custom click action (no shell):
+    // ModuleSpec { name: "volume", icon: "VOL", alignment: Alignment::Right, interval: Duration::from_secs(3),
+    //     kind: ModuleKind::Script { argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout_ms: 700 },
+    //     foreground: 0xffffff, background: 0x303030,
+    //     click: Some(ModuleClick { button: 1, modifiers: 0, action: Action::Volume }) },
+    // Built-in actions include Calendar, Network, Volume, Battery, ToggleBar and Menu(...).
+    // Use Action::Spawn(&["/path/to/program", "arg"]) for a custom command.
 ];
+
+/// Encode a structured module snapshot for the existing root-window property
+/// transport. Module names select immutable local configuration; only display
+/// text crosses the X property boundary. Control characters are removed by
+/// the sampler, so each record is one tab-delimited line.
+pub fn encode_modules(modules: &[ModuleValue]) -> String {
+    let mut wire = String::from("@dwm-modules-v1\n");
+    for module in modules {
+        wire.push_str(module.name);
+        wire.push('\t');
+        wire.push_str(&module.text);
+        wire.push('\n');
+    }
+    wire
+}
+
+/// Decode a module snapshot using the local static configuration. Unknown
+/// module names and malformed records are ignored rather than trusted.
+pub fn decode_modules(wire: &str) -> Option<Vec<ModuleValue>> {
+    let body = wire.strip_prefix("@dwm-modules-v1\n")?;
+    let mut values = Vec::new();
+    for line in body.lines() {
+        let Some((name, text)) = line.split_once('\t') else { continue };
+        let Some(spec) = MODULES.iter().find(|spec| spec.name == name) else { continue };
+        let text = sanitize_display_value(text);
+        if text.is_empty() { continue; }
+        values.push(ModuleValue {
+            name: spec.name,
+            text,
+            alignment: spec.alignment,
+            foreground: spec.foreground & 0x00ff_ffff,
+            background: spec.background & 0x00ff_ffff,
+            click: spec.click,
+        });
+    }
+    Some(values)
+}
 
 #[derive(Default)]
 pub struct Sampler {
@@ -192,6 +234,11 @@ pub struct Sampler {
 }
 
 impl Sampler {
+    /// Sample due modules and return a versioned structured snapshot for X11.
+    pub fn sample_wire(&mut self) -> String {
+        encode_modules(&self.sample_modules())
+    }
+
     /// Sample due modules and return their current display string. Modules are
     /// grouped in left/center/right order; groups are separated by a small gap.
     pub fn sample(&mut self) -> String {
@@ -447,12 +494,17 @@ mod tests {
             alignment: Alignment::Left,
             foreground: 0xffffff,
             background: 0,
-            click: Some(ModuleClick { button: 1, modifiers: 4, argv: CLICK_ARGV }),
+            click: Some(ModuleClick { button: 1, modifiers: 4, action: Action::Spawn(CLICK_ARGV) }),
         };
-        assert_eq!(module_click_argv(&module, 1, 4), Some(CLICK_ARGV));
-        assert_eq!(module_click_argv(&module, 1, 0), None);
-        assert_eq!(module_click_argv(&module, 3, 4), None);
-        assert_eq!(module_click_argv(&module, 3, 0), None);
+        assert_eq!(module_click_action(&module, 1, 4), Some(Action::Spawn(CLICK_ARGV)));
+        assert_eq!(module_click_action(&module, 1, 0), None);
+        assert_eq!(module_click_action(&module, 3, 4), None);
+        assert_eq!(module_click_action(&module, 3, 0), None);
+        let builtin = ModuleValue {
+            click: Some(ModuleClick { button: 1, modifiers: 0, action: Action::Volume }),
+            ..module.clone()
+        };
+        assert_eq!(module_click_action(&builtin, 1, 0), Some(Action::Volume));
     }
 
     #[test]
@@ -472,7 +524,7 @@ mod tests {
 
     #[test]
     fn module_click_dispatch_requires_exact_button_and_modifiers() {
-        let click = ModuleClick { button: 1, modifiers: 4, argv: &["/usr/bin/true"] };
+        let click = ModuleClick { button: 1, modifiers: 4, action: Action::Spawn(&["/usr/bin/true"]) };
         let modules = [ModuleValue {
             name: "test", text: "test".into(), alignment: Alignment::Left,
             foreground: 0xffffff, background: 0, click: Some(click),
@@ -490,10 +542,26 @@ mod tests {
         let modules = [ModuleValue {
             name: "test", text: "test".into(), alignment: Alignment::Left,
             foreground: 0xffffff, background: 0,
-            click: Some(ModuleClick { button: 1, modifiers: 0, argv: &["/usr/bin/true"] }),
+            click: Some(ModuleClick { button: 1, modifiers: 0, action: Action::Spawn(&["/usr/bin/true"]) }),
         }];
         let placements = [ModulePlacement { index: 5, x: 0, width: 10 }];
         assert_eq!(module_click_at(&modules, &placements, 1, 1, 0), None);
+    }
+
+    #[test]
+    fn structured_wire_round_trips_configured_module_style() {
+        let source = ModuleValue {
+            name: MODULES[0].name, text: "CPU 42%".into(),
+            alignment: MODULES[0].alignment, foreground: MODULES[0].foreground,
+            background: MODULES[0].background, click: MODULES[0].click,
+        };
+        let wire = encode_modules(&[source]);
+        let decoded = decode_modules(&wire).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].name, MODULES[0].name);
+        assert_eq!(decoded[0].text, "CPU 42%");
+        assert_eq!(decoded[0].foreground, MODULES[0].foreground & 0x00ff_ffff);
+        assert_eq!(decode_modules("legacy status"), None);
     }
 
     #[test]

@@ -248,7 +248,7 @@ pub fn spawn_ticker(
                 .spawn(move || {
                     let mut sampler = crate::modules::Sampler::default();
                     loop {
-                        let snapshot = sampler.sample();
+                        let snapshot = sampler.sample_wire();
                         match module_tx.try_send(snapshot) {
                             Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
                             Err(mpsc::TrySendError::Disconnected(_)) => break,

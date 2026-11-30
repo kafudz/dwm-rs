@@ -319,7 +319,17 @@ fn handle_button(
     let mods = state & CLEANMASK;
     let bar_idx = wm.monitors.iter().position(|m| m.bar_window == window);
     if let Some(idx) = bar_idx {
+        let bar_was_selected = wm.focused_monitor == idx;
         wm.focused_monitor = idx;
+        // Module segments are displayed only on the selected monitor. Do not
+        // treat the previously empty status area of another bar as a module.
+        // For visible modules, use the renderer's exact measured rectangles.
+        if bar_was_selected {
+            if let Some(action) = wm.module_click_action(idx, x, button, mods) {
+                wm.execute(action);
+                return;
+            }
+        }
         let lrpad = wm.bar.workspace_lrpad();
         let mut cursor = 0i32;
         let mut tag_mask = 0u32;
