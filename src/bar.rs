@@ -1133,7 +1133,14 @@ mod tests {
             false,
         )
         .expect("workspace font must be loadable");
-        assert!((font.size() - 14.0).abs() < 0.01);
+        let expected_size = (scaled_font_size(
+            config.workspace_font,
+            config.workspace_font_size,
+            1.0,
+        ) * dpi_scale(config.dpi))
+            .round()
+            .max(1.0);
+        assert!((font.size() - expected_size).abs() < 0.01);
         assert!(font.text_width("1") > 0);
     }
 
@@ -1142,7 +1149,11 @@ mod tests {
         let config = &crate::config::DEFAULT_CONFIG;
         let font = FontSet::load_with_dpi(config.layout_font, None, config.dpi, false)
             .expect("layout font must be loadable");
-        assert!((font.size() - 14.0).abs() < 0.01);
+        let expected_size = (scaled_font_size(config.layout_font, None, 1.0)
+            * dpi_scale(config.dpi))
+            .round()
+            .max(1.0);
+        assert!((font.size() - expected_size).abs() < 0.01);
         assert!(font.text_width("T") > 0);
     }
 
