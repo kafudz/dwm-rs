@@ -63,3 +63,7 @@ module clicks with and without modifiers, status-script compatibility,
 systray overlap, multi-monitor focus changes, and narrow-screen overflow.
 If a module group cannot fit without overlap, the renderer deliberately omits
 that group layout rather than generating incorrect hitboxes.
+
+### Structured status input hardening
+
+The versioned root-property decoder now accepts each locally configured module at most once and ignores unknown module names. It continues to take colors, alignment, and click actions exclusively from the local compile-time module configuration; the X property supplies display text only. This prevents duplicate records from creating duplicate visual modules or ambiguous click targets.

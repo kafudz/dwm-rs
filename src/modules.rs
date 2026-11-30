@@ -208,12 +208,19 @@ pub fn encode_modules(modules: &[ModuleValue]) -> String {
 /// module names and malformed records are ignored rather than trusted.
 pub fn decode_modules(wire: &str) -> Option<Vec<ModuleValue>> {
     let body = wire.strip_prefix("@dwm-modules-v1\n")?;
-    let mut values = Vec::new();
-    for line in body.lines() {
+    let mut values = Vec::with_capacity(MODULES.len());
+    // The root-window property is readable and writable by other X clients.
+    // Treat it as untrusted input: accept each locally configured module at
+    // most once, ignore unknown names, and never let the property redefine
+    // colors, placement, or click actions.
+    let mut seen = vec![false; MODULES.len()];
+    for line in body.lines().take(MODULES.len().saturating_mul(2)) {
         let Some((name, text)) = line.split_once('\t') else { continue };
-        let Some(spec) = MODULES.iter().find(|spec| spec.name == name) else { continue };
+        let Some((index, spec)) = MODULES.iter().enumerate().find(|(_, spec)| spec.name == name) else { continue };
+        if seen[index] { continue; }
         let text = sanitize_display_value(text);
         if text.is_empty() { continue; }
+        seen[index] = true;
         values.push(ModuleValue {
             name: spec.name,
             text,
@@ -562,6 +569,18 @@ mod tests {
         assert_eq!(decoded[0].text, "CPU 42%");
         assert_eq!(decoded[0].foreground, MODULES[0].foreground & 0x00ff_ffff);
         assert_eq!(decode_modules("legacy status"), None);
+    }
+
+    #[test]
+    fn structured_wire_ignores_duplicate_and_unconfigured_module_records() {
+        let name = MODULES[0].name;
+        let wire = format!(
+            "@dwm-modules-v1\n{name}\tfirst\n{name}\tsecond\nnot-configured\tignored\n"
+        );
+        let decoded = decode_modules(&wire).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].text, "first");
+        assert_eq!(decoded[0].foreground, MODULES[0].foreground & 0x00ff_ffff);
     }
 
     #[test]
