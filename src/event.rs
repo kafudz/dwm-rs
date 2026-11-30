@@ -370,12 +370,13 @@ fn handle_button(
                         Some(StatusIcon::Battery) => Click::Battery,
                         _ => Click::Network,
                     };
-                } else if let Some((lx, lw)) = wm.launcher_span(idx) {
-                    // The launcher sits right of Caps Lock, under the same
-                    // left bound as the other centred bar labels.
-                    if lx >= left_end && x >= lx && x < lx + lw as i32 {
-                        region = Click::Launcher;
-                    }
+                } else if wm.launcher_span(idx).is_some_and(|(lx, lw)| {
+                    // A boolean hit test, not `else if let Some(..)`: the span
+                    // exists even when the click is elsewhere, and must not
+                    // swallow the clock's calendar click.
+                    lx >= left_end && x >= lx && x < lx + lw as i32
+                }) {
+                    region = Click::Launcher;
                 } else if let Some((cx, cw)) = wm
                     .bar
                     .clock_span(wm.monitors[idx].bar_width, &wm.clock_text)
