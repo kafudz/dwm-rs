@@ -65,8 +65,9 @@ MIT — see [LICENSE](LICENSE).
 ### Configurable status modules
 
 The Polybar-inspired status collector is configured in `src/modules.rs` via
-`MODULES`. Each `ModuleSpec` has an `enabled` switch, stable name, display icon/label, alignment
-group (`Left`, `Center`, or `Right`), refresh interval, and module kind. Built-in
+`MODULES`. Each `ModuleSpec` has an `enabled` switch, stable name, display icon/label, explicit
+`order`, a formatting `format` template, an alignment group (`Left`, `Center`, or
+`Right`), refresh interval, empty-state policy, and module kind. Built-in
 CPU, memory, and battery collectors read `/proc` and `/sys` directly. `Script`
 modules accept an executable plus a literal argv list (no shell expansion), a
 bounded timeout, and a 4 KiB stdout cap. For example:
@@ -76,6 +77,9 @@ ModuleSpec {
     enabled: true,
     name: "volume",
     icon: "VOL",
+    order: 50, // Lower values appear first within the alignment group.
+    format: "{icon} {value}", // Also supports {name}.
+    hide_when_empty: true,
     alignment: Alignment::Right,
     interval: Duration::from_secs(3),
     kind: ModuleKind::Script {
@@ -108,19 +112,23 @@ background ticker; it does not block the X11 event loop. The legacy `xsetroot -n
 
 The native status bar includes configurable CPU, memory, battery, and network-rate modules. The network module aggregates non-loopback interfaces by default; set `ModuleKind::Network { interface: Some("wlan0") }` to pin it to one interface. Existing network, volume, battery, and Bluetooth status icons also use state colors (offline/connecting, muted audio, low battery, charging/full, Bluetooth off, and connected). The Bluetooth bar probe is deliberately lightweight; full per-device names and battery readings are loaded by the popup, not by the bar heartbeat.
 
-#### Customizing compact status icons
+### Status module layout and formatting
 
-Edit `STATUS_ICON_CONFIG` in `src/network.rs` to hide an icon, replace its
-single-character glyph, or change its normal/warning/critical/healthy/muted
-colors, and add or remove short labels. The defaults are `NET`, `VOL`, `BAT`,
-and `BT`; set `label: None` for an icon-only cell or replace the label with a
-short string. Keep custom glyphs unique across Network, Volume, Battery and
-Bluetooth. Mouse actions are configured separately in `DEFAULT_CONFIG.buttons`
-in `src/config.rs`, so popup behavior remains stable when appearance changes.
-Label widths are measured by the same font renderer used to draw them, and each
-label shares its icon's popup hitbox.
+All layout and sampling options live in the `MODULES` array in `src/modules.rs`;
+no renderer edits are needed to rearrange modules. `alignment` chooses the left,
+center, or right group. `order` sorts modules within that group (lower values
+first; equal values retain declaration order). Each module keeps its own
+`interval`, so fast-changing metrics can refresh more often than battery or
+Bluetooth data.
 
-Status icons also support live values. In `STATUS_ICON_CONFIG`, set
-`show_value: false` for any icon to hide its live value while retaining its
-icon and optional label. The cluster automatically falls back to icon/label
-mode on narrow bars.
+`format` is a compile-time template supporting `{name}`, `{icon}`, and `{value}`.
+For example, `"{icon}: {value}"`, `"{value} ({name})"`, or `"{icon} {value}"`.
+`hide_when_empty: true` removes a module when its collector has no value; set it
+to `false` to display the configured template with `--` as the value instead.
+Disabled modules (`enabled: false`) are never sampled or displayed. The
+renderer and mouse dispatcher continue to share the same measured placements,
+so changing order, alignment, or formatted text also updates click hitboxes.
+
+Example placement: set a module to `Alignment::Left` with `order: 10`, and
+another to `Alignment::Center` with `order: 10`; they are laid out in their
+respective groups without modifying bar rendering code.

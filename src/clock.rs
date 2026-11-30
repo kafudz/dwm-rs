@@ -11,7 +11,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::font::dpi_scale;
-use crate::network::{output_with_timeout, status_snapshot_text};
+use crate::network::{output_with_timeout, status_text};
 
 pub const CLOCK_ICON: &str = "\u{f0150}";
 pub const CAPS_ICON: &str = "\u{f141e}";
@@ -227,7 +227,7 @@ pub fn spawn_ticker(
             let _status_worker = match thread::Builder::new()
                 .name("dwm-rs-status-poller".into())
                 .spawn(move || loop {
-                    if status_tx.send(status_snapshot_text()).is_err() {
+                    if status_tx.send(status_text()).is_err() {
                         break;
                     }
                     thread::sleep(STATUS_REFRESH_INTERVAL);

@@ -39,17 +39,13 @@ arbitrary colors or actions. Existing tag, layout, clock, network,
 launcher and systray interactions remain in place.
 
 See `src/BAR_RELEASE_NOTES.md` for configuration examples and validation steps.
-- Compile-time configurable status icon visibility, custom single-glyph overrides, optional short labels, state palettes, and independent popup click bindings. Label widths are measured and included in the same hitboxes used for mouse dispatch.
 
-### Live status values
 
-The compact status cluster can show live values beside its Network, Volume,
-Battery, and Bluetooth icons. Network receive/transmit rates are sampled from
-`/proc/net/dev`; volume is read from PulseAudio/PipeWire's `pactl` interface;
-battery percentage comes from Linux power-supply sysfs; Bluetooth shows the
-first connected device name when BlueZ exposes one. Values are collected by
-the background status worker and published through a private root-window
-property, never queried from the X11 event loop. When the full value-bearing
-cluster would collide with left-hand bar content, the renderer automatically
-hides values while preserving icons, configured short labels, and matching
-click targets.
+## Configurable status module manager
+
+Status modules are configured centrally in `src/modules.rs`. Each module has
+left/center/right alignment, explicit order within its group, its own refresh
+interval, a `{name}` / `{icon}` / `{value}` display template, an enable switch,
+and a `hide_when_empty` policy. Lower order values appear first. Unavailable
+modules are hidden by default, or can show `--` when configured otherwise.
+The bar renderer and click dispatcher share the same measured module placements.

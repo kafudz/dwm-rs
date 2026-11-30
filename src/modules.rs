@@ -44,6 +44,12 @@ pub struct ModuleSpec {
     pub enabled: bool,
     pub name: &'static str,
     pub icon: &'static str,
+    /// Explicit order within the selected alignment group (lower comes first).
+    pub order: u16,
+    /// Display template. Supported tokens: `{name}`, `{icon}`, and `{value}`.
+    pub format: &'static str,
+    /// If false, render `--` when the collector has no current value.
+    pub hide_when_empty: bool,
     pub alignment: Alignment,
     pub interval: Duration,
     pub kind: ModuleKind,
@@ -196,12 +202,12 @@ pub fn layout_modules(widths: &[u32], alignments: &[Alignment], left: i32, right
 /// Edit this list to configure the bar's modules, their icons, placement and
 /// refresh intervals. Script examples use absolute executable paths and argv.
 pub const MODULES: &[ModuleSpec] = &[
-    ModuleSpec { enabled: true, name: "cpu", icon: "CPU", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, warning_at: Some(70), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
-    ModuleSpec { enabled: true, name: "memory", icon: "MEM", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, warning_at: Some(75), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
-    ModuleSpec { enabled: true, name: "battery", icon: "BAT", alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, warning_at: Some(30), critical_at: Some(15), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::LowerIsWorse, click: None },
-    ModuleSpec { enabled: true, name: "network", icon: "NET", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Network { interface: None }, foreground: 0x5fafff, background: 0x202020, warning_at: None, critical_at: None, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "cpu", icon: "CPU", order: 10, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, warning_at: Some(70), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "memory", icon: "MEM", order: 20, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, warning_at: Some(75), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "battery", icon: "BAT", order: 30, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, warning_at: Some(30), critical_at: Some(15), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::LowerIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "network", icon: "NET", order: 40, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Network { interface: None }, foreground: 0x5fafff, background: 0x202020, warning_at: None, critical_at: None, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
     // Example script module with a custom click action (no shell):
-    // ModuleSpec { enabled: true, name: "volume", icon: "VOL", alignment: Alignment::Right, interval: Duration::from_secs(3),
+    // ModuleSpec { enabled: true, name: "volume", icon: "VOL", order: 50, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(3),
     //     kind: ModuleKind::Script { argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout_ms: 700 },
     //     foreground: 0xffffff, background: 0x303030,
     //     warning_at: None, critical_at: None, warning_foreground: 0xffd75f,
@@ -253,6 +259,7 @@ pub fn decode_modules(wire: &str) -> Option<Vec<ModuleValue>> {
             click: spec.click,
         });
     }
+    sort_configured_modules(&mut values);
     Some(values)
 }
 
@@ -335,16 +342,12 @@ impl Sampler {
                 }
             };
             self.last_metrics[index] = metric;
-            if let Some(value) = value {
-                let value = sanitize_display_value(&value);
-                self.last_values[index] = if value.is_empty() { String::new() } else { format!("{} {value}", module.icon) };
-            } else {
-                self.last_values[index].clear();
-            }
+            let value = value.map(|value| sanitize_display_value(&value));
+            self.last_values[index] = render_module_value(module, value.as_deref()).unwrap_or_default();
             self.last_sample[index] = Some(now);
         }
 
-        MODULES.iter().zip(self.last_values.iter()).enumerate().filter_map(|(index, (module, value))| {
+        let mut values: Vec<ModuleValue> = MODULES.iter().zip(self.last_values.iter()).enumerate().filter_map(|(index, (module, value))| {
             if !module.enabled || value.is_empty() { return None; }
             Some(ModuleValue {
                 name: module.name,
@@ -354,7 +357,9 @@ impl Sampler {
                 background: module.background & 0x00ff_ffff,
                 click: module.click,
             })
-        }).collect()
+        }).collect();
+        sort_configured_modules(&mut values);
+        values
     }
 
     fn cpu_percent(&mut self) -> Option<u8> {
@@ -381,6 +386,38 @@ impl Sampler {
         self.previous_cpu = Some(current);
         result
     }
+}
+
+/// Apply a local formatting template. The template is trusted compile-time
+/// configuration; collector output is sanitized before interpolation.
+fn format_module_text(spec: &ModuleSpec, value: &str) -> String {
+    let rendered = spec.format
+        .replace("{name}", spec.name)
+        .replace("{icon}", spec.icon)
+        .replace("{value}", value);
+    sanitize_display_value(&rendered)
+}
+
+fn render_module_value(spec: &ModuleSpec, value: Option<&str>) -> Option<String> {
+    match value.filter(|value| !value.is_empty()) {
+        Some(value) => Some(format_module_text(spec, value)),
+        None if spec.hide_when_empty => None,
+        None => Some(format_module_text(spec, "--")),
+    }
+}
+
+fn alignment_rank(alignment: Alignment) -> u8 {
+    match alignment { Alignment::Left => 0, Alignment::Center => 1, Alignment::Right => 2 }
+}
+
+/// Stable sort by alignment group, then explicit user-configured order. Ties
+/// retain the order in which modules were declared in `MODULES`.
+fn sort_configured_modules(values: &mut [ModuleValue]) {
+    values.sort_by_key(|value| {
+        MODULES.iter().find(|spec| spec.name == value.name)
+            .map(|spec| (alignment_rank(spec.alignment), spec.order))
+            .unwrap_or((alignment_rank(value.alignment), u16::MAX))
+    });
 }
 
 fn module_foreground(spec: &ModuleSpec, metric: Option<u8>) -> u32 {
@@ -535,6 +572,32 @@ fn battery_percent() -> Option<(u8, bool)> {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn module_templates_support_name_icon_and_value_tokens() {
+        let spec = ModuleSpec { format: "[{name}] {icon}={value}", ..MODULES[0] };
+        assert_eq!(format_module_text(&spec, "42%"), "[cpu] CPU=42%");
+    }
+
+    #[test]
+    fn unavailable_module_is_hidden_or_shows_configured_placeholder() {
+        let hidden = MODULES[0];
+        assert_eq!(render_module_value(&hidden, None), None);
+        let visible = ModuleSpec { hide_when_empty: false, ..hidden };
+        assert_eq!(render_module_value(&visible, None).as_deref(), Some("CPU --"));
+        assert_eq!(render_module_value(&visible, Some("42%")).as_deref(), Some("CPU 42%"));
+    }
+
+    #[test]
+    fn configured_module_sort_uses_alignment_then_order() {
+        let mut values = vec![
+            ModuleValue { name: "network", text: "NET".into(), alignment: Alignment::Right, foreground: 0, background: 0, click: None },
+            ModuleValue { name: "battery", text: "BAT".into(), alignment: Alignment::Right, foreground: 0, background: 0, click: None },
+            ModuleValue { name: "cpu", text: "CPU".into(), alignment: Alignment::Right, foreground: 0, background: 0, click: None },
+        ];
+        sort_configured_modules(&mut values);
+        assert_eq!(values.iter().map(|value| value.name).collect::<Vec<_>>(), vec!["cpu", "battery", "network"]);
+    }
 
     #[test]
     fn dynamic_colors_follow_high_and_low_threshold_directions() {

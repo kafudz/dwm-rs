@@ -87,34 +87,17 @@ so they cannot be reintroduced by an external X11 property writer.
 - Added tests for rate formatting and status-icon color selection.
 
 
-## Optional status-icon labels
+## Configurable module layout and visibility
 
-- Added an optional `label` to each `StatusIconOptions` entry in
-  `src/network.rs`; defaults are `NET`, `VOL`, `BAT`, and `BT`. Set a label to
-  `None` for an icon-only cell or replace it with a shorter/custom label.
-- The renderer measures labels with the active bar font and draws them in the
-  same state color as their icon.
-- Cluster width, right alignment, per-icon spans, popup overlines, and mouse
-  hit-testing all include the measured label width. Clicking either the glyph
-  or its label opens the same existing popup.
-- The inner icon-to-label gap is DPI-scaled; inter-icon spacing and right-side
-  padding retain their existing behavior.
-- Added regression coverage for variable-width cells and labelled hitboxes.
-
-## Live status values
-
-- Added dynamic network throughput (`↓` receive / `↑` transmit), volume
-  percentage, battery percentage/charging indicator, and connected Bluetooth
-  device name beside the existing status icons.
-- Added a versioned private X11 status snapshot format while retaining support
-  for legacy icon-only root-property values.
-- Values are sampled on the background status worker, not the X11 event loop.
-- Rendering, right alignment, popup overlines, and click hitboxes share the
-  same measured variable-width cells.
-- Added automatic compact mode: live values are hidden as a group when the full
-  cluster would overlap the bar's left-hand content.
-- Added tests for `/proc/net/dev` counter parsing, status-value sanitization,
-  wire round-trips, and legacy snapshot compatibility.
-
-Validation: ZIP integrity can be checked locally; Rust compilation and tests
-must be run with the project's pinned toolchain.
+- Added an explicit `order` value to each module; modules sort by left/center/right
+  alignment, then by ascending order. Ties preserve declaration order.
+- Added compile-time formatting templates with `{name}`, `{icon}`, and `{value}`
+  substitutions. Collector output is sanitized before it is inserted.
+- Added `hide_when_empty`: the default hides modules whose collector has no
+  reading; disabling it displays `--` in the configured template.
+- Retained per-module `enabled` and `interval` settings, so visibility and refresh
+  cadence are controlled in the same `MODULES` table.
+- Sorting is applied to both sampled snapshots and decoded X11 module snapshots.
+  Rendering and click dispatch continue to consume the same measured placements.
+- Added tests for formatting tokens, deterministic ordering, and unavailable-module
+  placeholder behavior.
