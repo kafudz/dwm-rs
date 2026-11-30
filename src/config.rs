@@ -362,7 +362,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     systray_pinning: None,
     systray_before_network: true,
     systray_spacing: 20,
-    systray_network_gap: 15,
+    systray_network_gap: 10,
     systray_icon_size: 16,
     systray_pinning_fail_first: true,
     keys: &ALL_KEYS,

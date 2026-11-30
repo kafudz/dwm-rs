@@ -160,7 +160,7 @@ pub enum Click {
     StatusText,
     /// The clock drawn in the centre of the bar.
     Clock,
-    /// The application launcher button, just left of the clock.
+    /// The application launcher button, just right of the Caps Lock icon.
     Launcher,
     /// The network status icon at the right of the bar.
     Network,

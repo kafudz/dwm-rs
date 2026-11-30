@@ -370,6 +370,12 @@ fn handle_button(
                         Some(StatusIcon::Battery) => Click::Battery,
                         _ => Click::Network,
                     };
+                } else if let Some((lx, lw)) = wm.launcher_span(idx) {
+                    // The launcher sits right of Caps Lock, under the same
+                    // left bound as the other centred bar labels.
+                    if lx >= left_end && x >= lx && x < lx + lw as i32 {
+                        region = Click::Launcher;
+                    }
                 } else if let Some((cx, cw)) = wm
                     .bar
                     .clock_span(wm.monitors[idx].bar_width, &wm.clock_text)
@@ -395,15 +401,6 @@ fn handle_button(
                     };
                     if fits(cx, cw) && x >= cx && x < cx_end {
                         region = Click::Clock;
-                    } else if let Some((lx, lw)) = wm
-                        .bar
-                        .launcher_span(wm.monitors[idx].bar_width, &wm.clock_text)
-                    {
-                        // The launcher button left of the clock, under the
-                        // same free-space rule as the drawing code.
-                        if fits(lx, lw) && x >= lx && x < lx + lw as i32 {
-                            region = Click::Launcher;
-                        }
                     }
                 }
             }

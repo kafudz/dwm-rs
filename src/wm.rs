@@ -2208,12 +2208,20 @@ impl Wm {
         self.bar.network_span(status_x, &self.network_text)
     }
 
-    /// Box `(x, width)` of the Caps Lock icon on monitor `mon_idx`: just left of
-    /// the network icons. The system tray is placed before it, and the clock
-    /// stays clear of it. Mirrors `Bar::draw`.
+    /// Box `(x, width)` of the Caps Lock icon on monitor `mon_idx`: leftmost of
+    /// the status icons before the network cluster. The system tray is placed
+    /// before it, and the clock stays clear of it. Mirrors `Bar::draw`.
     pub fn caps_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
         let status_x = self.status_x(mon_idx)?;
         Some(self.bar.caps_span(self.network_span(mon_idx), status_x))
+    }
+
+    /// Box `(x, width)` of the launcher icon on monitor `mon_idx`: right of
+    /// Caps Lock, immediately left of the network cluster. Mirrors `Bar::draw`.
+    pub fn launcher_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
+        let status_x = self.status_x(mon_idx)?;
+        self.bar
+            .launcher_span_for_status(self.network_span(mon_idx), status_x)
     }
 
     /// Left edge of the status text area: where right-aligned bar content ends.
