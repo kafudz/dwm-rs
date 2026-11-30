@@ -20,14 +20,15 @@ pub const CAPS_UNLOCK_ICON: &str = "\u{f09c}";
 pub const CLOCK_ICON_SIZE: u32 = 14;
 pub const CLOCK_ICON_GAP: u32 = 10;
 pub const CAPS_ICON_SIZE: u32 = 14;
-pub const CAPS_ICON_GAP: u32 = 10;
+/// Space between the end of the time text and the Caps Lock icon.
+pub const CAPS_ICON_GAP: u32 = 15;
 
 /// Application launcher button (nf-md-magnify, a search icon), just left of
 /// the clock.
 pub const LAUNCHER_ICON: &str = "\u{f0349}";
 pub const LAUNCHER_ICON_SIZE: u32 = 14;
 /// Visible space between the launcher icon and the clock icon.
-pub const LAUNCHER_GAP: u32 = 10;
+pub const LAUNCHER_GAP: u32 = 15;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// Network, audio, Bluetooth and battery icons do not need process-spawning

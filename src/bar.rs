@@ -27,7 +27,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
 use crate::clock::{
-    clock_text_parts, CAPS_ICON, CAPS_ICON_SIZE, CAPS_UNLOCK_ICON, CLOCK_ICON, CLOCK_ICON_GAP,
+    clock_text_parts, CAPS_ICON, CAPS_ICON_GAP, CAPS_ICON_SIZE, CAPS_UNLOCK_ICON, CLOCK_ICON, CLOCK_ICON_GAP,
     CLOCK_ICON_SIZE, LAUNCHER_GAP, LAUNCHER_ICON, LAUNCHER_ICON_SIZE,
 };
 use crate::config::Config;
@@ -188,15 +188,22 @@ fn launcher_span_for(clock: (i32, u32), gap: u32, icon: u32, lrpad: u32) -> (i32
     (x, icon.saturating_add(lrpad))
 }
 
-/// Width of the Caps Lock cell at the left of the bar: the icon plus the same
-/// horizontal padding every other bar label has.
-fn caps_cell_width_scaled(caps_icon_size: u32, lrpad: u32) -> u32 {
-    caps_icon_size.saturating_add(lrpad)
+/// Width of the clock's rendered content: the clock icon, its gap, the time,
+/// then the Caps Lock icon `caps_icon_gap` pixels after the time.
+fn clock_content_width_scaled(
+    text_width: u32,
+    clock_icon_size: u32,
+    clock_icon_gap: u32,
+    caps_icon_gap: u32,
+    caps_icon_size: u32,
+) -> u32 {
+    clock_overline_width_scaled(text_width, clock_icon_size, clock_icon_gap)
+        .saturating_add(caps_icon_gap)
+        .saturating_add(caps_icon_size)
 }
 
-/// Width of the clock's rendered content (the clock icon, its gap and the
-/// time), which is also the popup overline. The Caps Lock indicator lives at
-/// the left of the bar, beside the layout symbol, not in the clock.
+/// Width of the popup overline: the clock icon, its gap, and the time. The
+/// Caps Lock icon is deliberately outside the accent.
 fn clock_overline_width_scaled(text_width: u32, clock_icon_size: u32, clock_icon_gap: u32) -> u32 {
     clock_icon_size
         .saturating_add(clock_icon_gap)
@@ -412,13 +419,8 @@ impl Bar {
         self.scaled_px(CAPS_ICON_SIZE).min(self.height.max(1))
     }
 
-    /// Width of the Caps Lock indicator cell between the tags and the layout
-    /// symbol. Click hit-testing uses the same width.
-    pub fn caps_cell_width(&self) -> u32 {
-        if !cfg!(feature = "text") {
-            return 0;
-        }
-        caps_cell_width_scaled(self.caps_icon_size(), self.workspace_lrpad())
+    fn caps_icon_gap(&self) -> u32 {
+        self.scaled_px(CAPS_ICON_GAP)
     }
 
     /// Width of the compact status icon cluster. Whitespace in `text` only
@@ -536,10 +538,12 @@ impl Bar {
             return None;
         }
         let content_width = match clock_text_parts(text) {
-            Some((tail, _)) => clock_overline_width_scaled(
+            Some((tail, _)) => clock_content_width_scaled(
                 self.workspace_text_width(tail),
                 self.clock_icon_size(),
                 self.clock_icon_gap(),
+                self.caps_icon_gap(),
+                self.caps_icon_size(),
             ),
             None => self.workspace_text_width(text),
         };
@@ -716,33 +720,6 @@ impl Bar {
             x += w as i32;
         }
 
-        // Caps Lock indicator, just left of the layout symbol. Locked uses the
-        // accent; unlocked stays dimmer but is always drawn so the state is
-        // visible. The state travels in the clock text.
-        if cfg!(feature = "text") {
-            let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
-            let caps_sz = self.caps_icon_size();
-            let (glyph, glyph_color) = if caps_lock {
-                (CAPS_ICON.chars().next(), c.sel_bg)
-            } else {
-                (CAPS_UNLOCK_ICON.chars().next(), c.norm_fg)
-            };
-            if let Some(glyph) = glyph {
-                wfont.draw_icon_fitted(
-                    &mut pixels,
-                    width,
-                    height,
-                    x.saturating_add((wlrpad / 2) as i32),
-                    clock_icon_y(height, caps_sz),
-                    caps_sz,
-                    caps_sz,
-                    glyph,
-                    glyph_color,
-                );
-            }
-            x += self.caps_cell_width() as i32;
-        }
-
         let symbol = monitor.layout().symbol();
         let sw = self.layout_text_width(symbol) + llrpad;
         text_box(
@@ -849,7 +826,9 @@ impl Bar {
                 let left_pad = wlrpad / 2;
                 let clock_sz = self.clock_icon_size();
                 let clock_gap = self.clock_icon_gap();
-                if let Some((tail, _)) = clock_text_parts(clock_text) {
+                let caps_sz = self.caps_icon_size();
+                let caps_gap = self.caps_icon_gap();
+                if let Some((tail, caps_lock)) = clock_text_parts(clock_text) {
                     let icon_x = cx.saturating_add(left_pad as i32);
                     let icon_y = clock_icon_y(height, clock_sz);
                     if let Some(icon) = CLOCK_ICON.chars().next() {
@@ -886,6 +865,30 @@ impl Bar {
                         tail,
                         c.sel_fg,
                     );
+                    // Caps Lock icon, `caps_gap` pixels right of the time.
+                    // Locked uses the accent; unlocked stays dimmer but is
+                    // always drawn so the state is visible.
+                    let caps_x = text_x
+                        .saturating_add(tail_width as i32)
+                        .saturating_add(caps_gap as i32);
+                    let (glyph, glyph_color) = if caps_lock {
+                        (CAPS_ICON.chars().next(), c.sel_bg)
+                    } else {
+                        (CAPS_UNLOCK_ICON.chars().next(), c.norm_fg)
+                    };
+                    if let Some(glyph) = glyph {
+                        wfont.draw_icon_fitted(
+                            &mut pixels,
+                            width,
+                            height,
+                            caps_x,
+                            icon_y,
+                            caps_sz,
+                            caps_sz,
+                            glyph,
+                            glyph_color,
+                        );
+                    }
                 } else {
                     wfont.draw_text(
                         &mut pixels,
@@ -1134,21 +1137,21 @@ mod tests {
 
     #[test]
     fn launcher_sits_a_fixed_gap_left_of_the_clock() {
-        // Clock box starts at 900, 14 px icon, 16 px label padding, 10 px gap.
-        let (x, w) = launcher_span_for((900, 120), 10, 14, 16);
-        assert_eq!((x, w), (876, 30));
+        // Clock box starts at 900, 14 px icon, 16 px label padding, 15 px gap.
+        let (x, w) = launcher_span_for((900, 120), 15, 14, 16);
+        assert_eq!((x, w), (871, 30));
         // The icon is drawn half the padding into its box; the clock's icon
         // is drawn half the padding into the clock box. The space between
         // the two icons is exactly the gap, whatever the padding is.
         for pad in [0u32, 8, 16, 24, 31] {
-            let (x, _) = launcher_span_for((900, 120), 10, 14, pad);
+            let (x, _) = launcher_span_for((900, 120), 15, 14, pad);
             let launcher_icon_right = x + (pad / 2) as i32 + 14;
             let clock_icon_left = 900 + (pad / 2) as i32;
-            assert_eq!(clock_icon_left - launcher_icon_right, 10, "pad {pad}");
+            assert_eq!(clock_icon_left - launcher_icon_right, 15, "pad {pad}");
         }
         assert_eq!(LAUNCHER_ICON.chars().count(), 1);
         assert_eq!(LAUNCHER_ICON, "\u{f0349}");
-        assert_eq!(LAUNCHER_GAP, 10);
+        assert_eq!(LAUNCHER_GAP, 15);
         assert_eq!(LAUNCHER_ICON_SIZE, 14);
         // Never overflows.
         let far = launcher_span_for((i32::MIN, 0), u32::MAX, u32::MAX, u32::MAX);
@@ -1156,10 +1159,20 @@ mod tests {
     }
 
     #[test]
-    fn caps_indicator_cell_is_icon_plus_label_padding() {
-        // 14 px icon with the usual 16 px label padding.
-        assert_eq!(caps_cell_width_scaled(14, 16), 30);
-        assert_eq!(caps_cell_width_scaled(u32::MAX, 16), u32::MAX);
+    fn caps_icon_sits_a_fixed_gap_after_the_clock_text() {
+        assert_eq!(CAPS_ICON_GAP, 15);
+        assert_eq!(CAPS_ICON_SIZE, 14);
+        // icon 14 + gap 10 + text 40, then 15 + 14 for the Caps Lock icon.
+        assert_eq!(
+            clock_content_width_scaled(40, 14, 10, 15, 14),
+            14 + 10 + 40 + 15 + 14
+        );
+        // The popup overline stops before the Caps Lock icon.
+        assert_eq!(clock_overline_width_scaled(40, 14, 10), 14 + 10 + 40);
+        assert_eq!(
+            clock_content_width_scaled(u32::MAX, 14, 10, 15, 14),
+            u32::MAX
+        );
     }
 
     #[test]

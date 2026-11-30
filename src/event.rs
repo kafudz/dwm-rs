@@ -335,9 +335,7 @@ fn handle_button(
             cursor += w as i32;
         }
         if region == Click::WinTitle {
-            // The Caps Lock indicator sits between the tags and the layout
-            // symbol; clicking it does nothing.
-            let layout_x = cursor + wm.bar.caps_cell_width() as i32;
+            let layout_x = cursor;
             let symbol = wm.monitors[idx].layout().symbol();
             let sw = wm.bar.layout_text_width(symbol) + wm.bar.layout_lrpad();
             let left_end = layout_x + sw as i32;
