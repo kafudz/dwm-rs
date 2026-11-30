@@ -2204,6 +2204,20 @@ impl Wm {
         if self.network_text.is_empty() {
             return None;
         }
+        let status_x = self.status_x(mon_idx)?;
+        self.bar.network_span(status_x, &self.network_text)
+    }
+
+    /// Box `(x, width)` of the Caps Lock icon on monitor `mon_idx`: just left of
+    /// the network icons. The system tray is placed before it, and the clock
+    /// stays clear of it. Mirrors `Bar::draw`.
+    pub fn caps_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
+        let status_x = self.status_x(mon_idx)?;
+        Some(self.bar.caps_span(self.network_span(mon_idx), status_x))
+    }
+
+    /// Left edge of the status text area: where right-aligned bar content ends.
+    fn status_x(&self, mon_idx: usize) -> Option<i32> {
         let full = self.monitors.get(mon_idx)?.bar_width;
         let tray = self.systray_width_for(mon_idx).min(full);
         let is_selected = mon_idx == self.focused_monitor;
@@ -2225,8 +2239,7 @@ impl Wm {
         } else {
             full.saturating_sub(tray)
         };
-        let status_x = width as i32 - reserved as i32 - gap;
-        self.bar.network_span(status_x, &self.network_text)
+        Some(width as i32 - reserved as i32 - gap)
     }
 
     /// Box `(x, width)` of the first status icon of `kind` on monitor
@@ -2749,7 +2762,8 @@ impl Wm {
         let (status_width, network_left) = match target {
             Some(idx) => (
                 self.status_width(idx),
-                self.network_span(idx).map(|(x, _)| x),
+                // The tray sits before the Caps Lock icon.
+                self.caps_span(idx).map(|(x, _)| x),
             ),
             None => (self.status_width(self.focused_monitor), None),
         };

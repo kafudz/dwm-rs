@@ -20,8 +20,9 @@ pub const CAPS_UNLOCK_ICON: &str = "\u{f09c}";
 pub const CLOCK_ICON_SIZE: u32 = 14;
 pub const CLOCK_ICON_GAP: u32 = 10;
 pub const CAPS_ICON_SIZE: u32 = 14;
-/// Space between the end of the time text and the Caps Lock icon.
-pub const CAPS_ICON_GAP: u32 = 15;
+/// Visible space between the Caps Lock icon and the first network icon, which
+/// is drawn to its right.
+pub const CAPS_NETWORK_GAP: u32 = 20;
 
 /// Application launcher button (nf-md-magnify, a search icon), just left of
 /// the clock.

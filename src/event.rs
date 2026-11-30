@@ -359,6 +359,7 @@ fn handle_button(
                     0
                 };
                 let network = wm.network_span(idx).filter(|&(nx, _)| nx >= left_end);
+                let caps = wm.caps_span(idx);
                 if x > barw - statusw - gap && x < barw - gap {
                     region = Click::StatusText;
                 } else if network.is_some_and(|(nx, nw)| x >= nx && x < nx + nw as i32) {
@@ -378,7 +379,7 @@ fn handle_button(
                     let cx_end = cx + cw as i32;
                     let tray_width = wm.systray_width_for(idx) as i32;
                     let tray_left = if wm.config.systray_before_network && tray_width > 0 {
-                        let anchor = network.map(|(nx, _)| nx).unwrap_or(barw - statusw - gap);
+                        let anchor = caps.map(|(cx, _)| cx).unwrap_or(barw - statusw - gap);
                         anchor - tray_width - wm.config.systray_network_gap as i32
                     } else {
                         barw - statusw - gap
@@ -389,6 +390,7 @@ fn handle_button(
                         sx >= left_end
                             && end <= free_right
                             && network.is_none_or(|(nx, _)| end <= nx)
+                            && caps.is_none_or(|(cx, _)| end <= cx)
                             && end <= tray_left
                     };
                     if fits(cx, cw) && x >= cx && x < cx_end {

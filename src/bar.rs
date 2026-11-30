@@ -27,7 +27,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
 use crate::clock::{
-    clock_text_parts, CAPS_ICON, CAPS_ICON_GAP, CAPS_ICON_SIZE, CAPS_UNLOCK_ICON, CLOCK_ICON,
+    clock_text_parts, CAPS_ICON, CAPS_ICON_SIZE, CAPS_NETWORK_GAP, CAPS_UNLOCK_ICON, CLOCK_ICON,
     CLOCK_ICON_GAP, CLOCK_ICON_SIZE, LAUNCHER_GAP, LAUNCHER_ICON, LAUNCHER_ICON_SIZE,
 };
 use crate::config::Config;
@@ -164,22 +164,31 @@ fn launcher_span_for(clock: (i32, u32), gap: u32, icon: u32, lrpad: u32) -> (i32
     (x, icon.saturating_add(lrpad))
 }
 
-/// Width of the clock's rendered content: the clock icon, its gap, the time,
-/// then the Caps Lock icon `caps_icon_gap` pixels after the time.
-fn clock_content_width_scaled(
-    text_width: u32,
-    clock_icon_size: u32,
-    clock_icon_gap: u32,
-    caps_icon_gap: u32,
-    caps_icon_size: u32,
-) -> u32 {
-    clock_overline_width_scaled(text_width, clock_icon_size, clock_icon_gap)
-        .saturating_add(caps_icon_gap)
-        .saturating_add(caps_icon_size)
+/// Box `(x, width)` of the Caps Lock icon, placed so the *visible* space between
+/// it and the first network icon is exactly `gap` pixels.
+///
+/// `network_x` is the left edge of the network cluster; its first icon is drawn
+/// `left_pad` pixels into that box. Without a network cluster the icon sits
+/// `gap` pixels left of `status_x`, the left edge of the status text area.
+fn caps_span_for(
+    network_x: Option<i32>,
+    status_x: i32,
+    left_pad: u32,
+    gap: u32,
+    size: u32,
+) -> (i32, u32) {
+    let clamp = |v: u32| v.min(i32::MAX as u32) as i32;
+    let right = match network_x {
+        Some(nx) => nx.saturating_add(clamp(left_pad)),
+        None => status_x,
+    }
+    .saturating_sub(clamp(gap));
+    (right.saturating_sub(clamp(size)), size)
 }
 
-/// Width of the popup overline: the clock icon, its gap, and the time. The
-/// Caps Lock icon is deliberately outside the accent.
+/// Width of the clock's rendered content (the clock icon, its gap and the
+/// time), which is also the popup overline. The Caps Lock icon is no longer
+/// part of the clock: it sits left of the network icons.
 fn clock_overline_width_scaled(text_width: u32, clock_icon_size: u32, clock_icon_gap: u32) -> u32 {
     clock_icon_size
         .saturating_add(clock_icon_gap)
@@ -395,8 +404,18 @@ impl Bar {
         self.scaled_px(CAPS_ICON_SIZE).min(self.height.max(1))
     }
 
-    fn caps_icon_gap(&self) -> u32 {
-        self.scaled_px(CAPS_ICON_GAP)
+    /// Box `(x, width)` of the Caps Lock icon: `CAPS_NETWORK_GAP` visible pixels
+    /// left of the first network icon. `network_span` is the network cluster's
+    /// box when it is shown, `status_x` the left edge of the status text area.
+    /// Drawing, the system tray and the click hit-test all use this.
+    pub fn caps_span(&self, network_span: Option<(i32, u32)>, status_x: i32) -> (i32, u32) {
+        caps_span_for(
+            network_span.map(|(nx, _)| nx),
+            status_x,
+            self.status_icon_left_pad(),
+            self.scaled_px(CAPS_NETWORK_GAP),
+            self.caps_icon_size(),
+        )
     }
 
     /// Width of the compact status icon cluster. Whitespace in `text` only
@@ -495,12 +514,10 @@ impl Bar {
             return None;
         }
         let content_width = match clock_text_parts(text) {
-            Some((tail, _)) => clock_content_width_scaled(
+            Some((tail, _)) => clock_overline_width_scaled(
                 self.workspace_text_width(tail),
                 self.clock_icon_size(),
                 self.clock_icon_gap(),
-                self.caps_icon_gap(),
-                self.caps_icon_size(),
             ),
             None => self.workspace_text_width(text),
         };
@@ -739,7 +756,8 @@ impl Bar {
         // their natural ink bounds.
         let mut right_limit = status_x;
         let mut overline: Option<(i32, u32)> = None;
-        let network_left = network_span.filter(|&(nx, _)| nx >= x).map(|(nx, nw)| {
+        let net = network_span.filter(|&(nx, _)| nx >= x);
+        let network_left = net.map(|(nx, nw)| {
             FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
             self.draw_status_icons(&mut pixels, width, height, nx, network_text, c.norm_fg);
             if let Some(PopupAnchor::Status(icon)) = active_popup {
@@ -751,10 +769,44 @@ impl Bar {
             nx
         });
 
-        // The tray sits immediately before the network cluster. Keep the
-        // centred clock to its left so the tray window cannot cover clock text.
+        // Caps Lock icon, `CAPS_NETWORK_GAP` pixels left of the network icons.
+        // Locked uses the accent; unlocked stays dimmer but is always drawn so
+        // the state is visible. The state travels in the clock text. The
+        // centred clock stays left of it.
+        let caps_left = if cfg!(feature = "text") {
+            let (caps_x, caps_sz) = self.caps_span(net, status_x);
+            if caps_x >= x {
+                let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
+                let (glyph, glyph_color) = if caps_lock {
+                    (CAPS_ICON.chars().next(), c.sel_bg)
+                } else {
+                    (CAPS_UNLOCK_ICON.chars().next(), c.norm_fg)
+                };
+                if let Some(glyph) = glyph {
+                    wfont.draw_icon_fitted(
+                        &mut pixels,
+                        width,
+                        height,
+                        caps_x,
+                        clock_icon_y(height, caps_sz),
+                        caps_sz,
+                        caps_sz,
+                        glyph,
+                        glyph_color,
+                    );
+                }
+            }
+            right_limit = right_limit.min(caps_x.max(0));
+            Some(caps_x)
+        } else {
+            None
+        };
+
+        // The tray sits immediately before the Caps Lock icon (or the network
+        // cluster when there is none). Keep the centred clock to its left so
+        // the tray window cannot cover clock text.
         if config.systray_before_network && tray > 0 {
-            let anchor = network_left.unwrap_or(status_x);
+            let anchor = caps_left.or(network_left).unwrap_or(status_x);
             let tray_left = anchor
                 .saturating_sub(tray.min(i32::MAX as u32) as i32)
                 .saturating_sub(
@@ -775,9 +827,7 @@ impl Bar {
                 let left_pad = wlrpad / 2;
                 let clock_sz = self.clock_icon_size();
                 let clock_gap = self.clock_icon_gap();
-                let caps_sz = self.caps_icon_size();
-                let caps_gap = self.caps_icon_gap();
-                if let Some((tail, caps_lock)) = clock_text_parts(clock_text) {
+                if let Some((tail, _)) = clock_text_parts(clock_text) {
                     let icon_x = cx.saturating_add(left_pad as i32);
                     let icon_y = clock_icon_y(height, clock_sz);
                     if let Some(icon) = CLOCK_ICON.chars().next() {
@@ -814,30 +864,6 @@ impl Bar {
                         tail,
                         c.sel_fg,
                     );
-                    // Caps Lock icon, `caps_gap` pixels right of the time.
-                    // Locked uses the accent; unlocked stays dimmer but is
-                    // always drawn so the state is visible.
-                    let caps_x = text_x
-                        .saturating_add(tail_width as i32)
-                        .saturating_add(caps_gap as i32);
-                    let (glyph, glyph_color) = if caps_lock {
-                        (CAPS_ICON.chars().next(), c.sel_bg)
-                    } else {
-                        (CAPS_UNLOCK_ICON.chars().next(), c.norm_fg)
-                    };
-                    if let Some(glyph) = glyph {
-                        wfont.draw_icon_fitted(
-                            &mut pixels,
-                            width,
-                            height,
-                            caps_x,
-                            icon_y,
-                            caps_sz,
-                            caps_sz,
-                            glyph,
-                            glyph_color,
-                        );
-                    }
                 } else {
                     wfont.draw_text(
                         &mut pixels,
@@ -1108,20 +1134,22 @@ mod tests {
     }
 
     #[test]
-    fn caps_icon_sits_a_fixed_gap_after_the_clock_text() {
-        assert_eq!(CAPS_ICON_GAP, 15);
+    fn caps_icon_sits_a_fixed_gap_left_of_the_network_icons() {
+        assert_eq!(CAPS_NETWORK_GAP, 20);
         assert_eq!(CAPS_ICON_SIZE, 14);
-        // icon 14 + gap 10 + text 40, then 15 + 14 for the Caps Lock icon.
-        assert_eq!(
-            clock_content_width_scaled(40, 14, 10, 15, 14),
-            14 + 10 + 40 + 15 + 14
-        );
-        // The popup overline stops before the Caps Lock icon.
+        // Network cluster box at 1700; its first icon starts 2 px in.
+        // Caps icon: 14 px wide, 20 px visible gap before that icon.
+        let (x, w) = caps_span_for(Some(1700), 1900, 2, 20, 14);
+        assert_eq!((x, w), (1668, 14));
+        assert_eq!(x + w as i32 + 20, 1700 + 2);
+        // Without a network cluster the gap is kept to the status area.
+        let (x, w) = caps_span_for(None, 1900, 2, 20, 14);
+        assert_eq!((x, w), (1866, 14));
+        assert_eq!(x + w as i32 + 20, 1900);
+        // Never overflows.
+        assert_eq!(caps_span_for(Some(i32::MIN), 0, u32::MAX, u32::MAX, u32::MAX).0, i32::MIN);
+        // The clock's width no longer includes the Caps Lock icon.
         assert_eq!(clock_overline_width_scaled(40, 14, 10), 14 + 10 + 40);
-        assert_eq!(
-            clock_content_width_scaled(u32::MAX, 14, 10, 15, 14),
-            u32::MAX
-        );
     }
 
     #[test]

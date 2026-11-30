@@ -38,7 +38,8 @@ const UNMAP_STRIKE_LIMIT: u8 = 3;
 /// Strikes older than this decay, so a legitimate hide much later still works.
 const UNMAP_STRIKE_WINDOW: Duration = Duration::from_secs(2);
 /// Left edge of the tray window in screen coordinates. By default the tray
-/// sits immediately before the right-aligned network icon cluster. When that
+/// sits before the Caps Lock icon, which `network_left` is the left edge of (the
+/// Caps Lock icon is drawn just left of the network icon cluster). When that
 /// placement is disabled, the tray is pinned to the far right of the monitor.
 fn tray_x(
     mon: Rect,
@@ -706,12 +707,12 @@ mod tests {
     #[test]
     fn network_gap_is_independent_of_internal_tray_spacing() {
         let config = &crate::config::DEFAULT_CONFIG;
-        assert_eq!(config.systray_network_gap, 10);
+        assert_eq!(config.systray_network_gap, 15);
         assert_eq!(config.systray_spacing, 20);
     }
 
     #[test]
-    fn tray_sits_before_the_network_cluster_with_configured_gap() {
+    fn tray_sits_before_the_caps_lock_icon_with_configured_gap() {
         let config = &crate::config::DEFAULT_CONFIG;
         let mon = Rect::new(0, 0, 1920, 32);
         let x = tray_x(mon, 64, 40, Some(1200), config);

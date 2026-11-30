@@ -87,7 +87,8 @@ pub struct Config {
     pub systray_before_network: bool,
     /// Internal spacing between tray icons and the tray window edges.
     pub systray_spacing: u32,
-    /// Gap between the systray and the right-side network/system icon cluster.
+    /// Gap between the systray and the Caps Lock icon right of it (which sits
+    /// just left of the network/system icon cluster).
     pub systray_network_gap: u32,
     pub systray_icon_size: u32,
     pub systray_pinning_fail_first: bool,
@@ -361,7 +362,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     systray_pinning: None,
     systray_before_network: true,
     systray_spacing: 20,
-    systray_network_gap: 10,
+    systray_network_gap: 15,
     systray_icon_size: 16,
     systray_pinning_fail_first: true,
     keys: &ALL_KEYS,
