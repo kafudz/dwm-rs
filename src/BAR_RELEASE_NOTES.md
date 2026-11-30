@@ -1,5 +1,14 @@
 # DWM-RS native Polybar-style modules — integration candidate
 
+## Minimal bar defaults
+
+The built-in CPU, memory, battery text, and network throughput modules are
+currently disabled in `src/modules.rs` to keep the status bar uncluttered and
+avoid CPU/memory/network-throughput sampling. They can be restored independently
+by setting the corresponding `ModuleSpec.enabled` field to `true`. The separate
+Wi-Fi connectivity icon, battery glyph, and their existing popups are unchanged;
+the battery glyph continues to use its existing lightweight status poll.
+
 This increment connects structured module snapshots to the real Rust/X11 bar
 renderer and button event dispatcher. It does not run Polybar or add a C++
 runtime. The existing `xsetroot -name` / `_NET_WM_NAME` status path remains
@@ -7,7 +16,7 @@ separate and is drawn before the structured modules.
 
 ## Integrated behavior
 
-- CPU, memory and battery values are sampled off the X11 event loop.
+- When enabled, CPU, memory and battery values are sampled off the X11 event loop.
 - The ticker publishes a versioned module snapshot through the existing
   `_DWM_RS_SYSTEM_STATUS` property. The property contains module names and
   display strings; colors, alignment and actions are resolved from the local
@@ -113,8 +122,8 @@ so they cannot be reintroduced by an external X11 property writer.
 - Modules reappear automatically when the available width grows.
 - Placement indices continue to refer to the original module slice, allowing
   the renderer and X11 click dispatcher to share the exact same visible set.
-- Default retention order favors battery (100), network (70), memory (30),
-  and CPU (20). Configure priorities in `src/modules.rs`.
+- When enabled, the default retention order favors battery (100), network (70),
+  memory (30), and CPU (20). Configure priorities in `src/modules.rs`.
 - Added regression tests for low-priority eviction, restoration at wider sizes,
   deterministic tie-breaking, and invalid input lengths.
 
@@ -126,12 +135,13 @@ remain to be run on a Rust build host.
 
 - Added three built-in presets selected at DWM startup with `DWM_BAR_PROFILE`:
   `compact`, `balanced` (default), and `dashboard` (`full` is an alias).
-- Compact keeps battery and network visible, hides CPU and memory, and uses
-  slower refresh intervals to reduce visual noise and sampling work.
+- Compact applies compact ordering and slower refresh intervals to enabled
+  modules.
 - Balanced preserves the per-module settings in `MODULES` and remains the
-  default for backwards-compatible behavior.
-- Dashboard distributes CPU to the left, memory to the center, and battery plus
-  network to the right, with faster refresh intervals for live metrics.
+  default.
+- Dashboard applies left/center/right placement and faster refresh intervals to
+  enabled modules. The built-in CPU, memory, battery-text, and network-throughput
+  modules are disabled in `MODULES` by default, so no profile re-enables them.
 - Profile overrides apply to enabled state, alignment, order, overflow priority,
   and sampling cadence without duplicating collector, color, formatting, or
   click-action definitions.
@@ -140,8 +150,8 @@ remain to be run on a Rust build host.
 - The selected profile is resolved once per process, ensuring the sampler,
   renderer, and click dispatcher use a consistent configuration. Switching
   profiles requires restarting DWM with a different environment variable.
-- Added regression tests for profile parsing, compact visibility, balanced
-  defaults, dashboard placement, and local disable precedence.
+- Added regression tests for profile parsing, disabled-module visibility,
+  balanced defaults, and local disable precedence.
 
 Example launch commands:
 

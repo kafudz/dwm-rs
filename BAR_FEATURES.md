@@ -8,16 +8,17 @@ not launch Polybar or require a C++ runtime.
 - Workspaces/tags and layout indicator.
 - Centered clock and calendar popup.
 - XEmbed system tray.
-- Network, audio, battery, and Bluetooth status icons and popup controls.
-- Bluetooth icon states for powered-off, idle, and connected; click opens the
-  existing Bluetooth device controls. Device names appear in the popup, with
-  a red low-battery warning for reported peripheral batteries at or below 20%.
+- Network, audio, and battery status glyphs and popup controls.
+- Bluetooth device controls remain available inside the network popup; no
+  Bluetooth status glyph is drawn in the bar.
 - Caps Lock indicator and application launcher.
 
 ## Structured status modules
 
-`src/modules.rs` defines CPU, memory and battery collectors plus optional
-script modules. Each module has a name, icon/label, refresh interval, left /
+`src/modules.rs` retains CPU, memory, battery-text and network-throughput
+collectors plus optional script modules. The built-in metric modules are
+currently disabled by default; set their `enabled` field to `true` to restore
+them. Each module has a name, icon/label, refresh interval, left /
 center / right alignment, RGB foreground/background colors, and an optional
 mouse action. Optional warning/critical thresholds can change foreground color
 based on a parsed percentage; CPU/memory use high-is-worse thresholds, while
@@ -58,5 +59,5 @@ the available bar width is insufficient. The layout drops the lowest-priority
 modules first, and on equal priorities drops later-declared modules first.
 Hidden modules are automatically restored as width becomes available. Drawing
 and click dispatch use the same surviving placements, so hidden modules have
-no stale or invisible hitboxes. The default priorities favor battery (100),
-network (70), memory (30), then CPU (20).
+no stale or invisible hitboxes. When enabled, the configured priorities favor battery (100), network (70),
+memory (30), then CPU (20).

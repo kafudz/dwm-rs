@@ -243,24 +243,31 @@ pub fn spawn_ticker(
             // the clock/X-property heartbeat. Keep only the newest snapshot
             // in a one-slot channel so a slow sampler cannot build a backlog.
             let (module_tx, module_rx) = mpsc::sync_channel(1);
-            let _module_worker = match thread::Builder::new()
-                .name("dwm-rs-module-poller".into())
-                .spawn(move || {
-                    let mut sampler = crate::modules::Sampler::default();
-                    loop {
-                        let snapshot = sampler.sample_wire();
-                        match module_tx.try_send(snapshot) {
-                            Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
-                            Err(mpsc::TrySendError::Disconnected(_)) => break,
+            let _module_worker = if crate::modules::has_enabled_modules() {
+                match thread::Builder::new()
+                    .name("dwm-rs-module-poller".into())
+                    .spawn(move || {
+                        let mut sampler = crate::modules::Sampler::default();
+                        loop {
+                            let snapshot = sampler.sample_wire();
+                            match module_tx.try_send(snapshot) {
+                                Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                                Err(mpsc::TrySendError::Disconnected(_)) => break,
+                            }
+                            thread::sleep(Duration::from_secs(1));
                         }
-                        thread::sleep(Duration::from_secs(1));
+                    }) {
+                    Ok(worker) => Some(worker),
+                    Err(error) => {
+                        tracing::warn!("could not start module poller: {error}");
+                        None
                     }
-                }) {
-                Ok(worker) => Some(worker),
-                Err(error) => {
-                    tracing::warn!("could not start module poller: {error}");
-                    None
                 }
+            } else {
+                // Drop the sender so the receiver is immediately disconnected;
+                // the ticker then skips module updates without waking a sampler.
+                drop(module_tx);
+                None
             };
 
             let mut tick_counter: u32 = 0;

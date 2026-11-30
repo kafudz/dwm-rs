@@ -371,12 +371,15 @@ pub fn layout_modules_with_priority(
 }
 
 /// Edit this list to configure the bar's modules, their icons, placement and
-/// refresh intervals. Script examples use absolute executable paths and argv.
+/// refresh intervals. Built-in CPU, memory, battery and network-throughput
+/// indicators are disabled by default to keep the bar minimal and avoid
+/// unnecessary sampling. Set `enabled: true` for any indicator you want back.
+/// Script examples use absolute executable paths and argv.
 pub const MODULES: &[ModuleSpec] = &[
-    ModuleSpec { enabled: true, name: "cpu", icon: "CPU", order: 10, priority: 20, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, warning_at: Some(70), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
-    ModuleSpec { enabled: true, name: "memory", icon: "MEM", order: 20, priority: 30, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, warning_at: Some(75), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
-    ModuleSpec { enabled: true, name: "battery", icon: "BAT", order: 30, priority: 100, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, warning_at: Some(30), critical_at: Some(15), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::LowerIsWorse, click: None },
-    ModuleSpec { enabled: true, name: "network", icon: "", order: 40, priority: 70, format: "{value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Network { interface: None }, foreground: 0x5fafff, background: 0x202020, warning_at: None, critical_at: None, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec { enabled: false, name: "cpu", icon: "CPU", order: 10, priority: 20, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, warning_at: Some(70), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec { enabled: false, name: "memory", icon: "MEM", order: 20, priority: 30, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, warning_at: Some(75), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec { enabled: false, name: "battery", icon: "BAT", order: 30, priority: 100, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, warning_at: Some(30), critical_at: Some(15), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::LowerIsWorse, click: None },
+    ModuleSpec { enabled: false, name: "network", icon: "", order: 40, priority: 70, format: "{value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Network { interface: None }, foreground: 0x5fafff, background: 0x202020, warning_at: None, critical_at: None, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
     // Example script module with a custom click action (no shell):
     // ModuleSpec { enabled: true, name: "volume", icon: "VOL", order: 50, priority: 50, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(3),
     //     kind: ModuleKind::Script { argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout_ms: 700 },
@@ -387,6 +390,13 @@ pub const MODULES: &[ModuleSpec] = &[
     // Built-in actions include Calendar, Network, Volume, Battery, ToggleBar and Menu(...).
     // Use Action::Spawn(&["/path/to/program", "arg"]) for a custom command.
 ];
+
+/// Whether the configured bar has any active metric/script modules. The clock
+/// ticker uses this to avoid creating an idle sampler thread when all modules
+/// are disabled.
+pub fn has_enabled_modules() -> bool {
+    MODULES.iter().any(|module| effective_settings(module).enabled)
+}
 
 /// Encode a structured module snapshot for the existing root-window property
 /// transport. Module names select immutable local configuration; only display
@@ -753,18 +763,23 @@ mod tests {
     }
 
     #[test]
-    fn compact_profile_keeps_battery_and_network_only() {
-        let cpu = settings_for_profile(BarProfile::Compact, &MODULES[0]);
-        let memory = settings_for_profile(BarProfile::Compact, &MODULES[1]);
-        let battery = settings_for_profile(BarProfile::Compact, &MODULES[2]);
-        let network = settings_for_profile(BarProfile::Compact, &MODULES[3]);
-        assert!(!cpu.enabled);
-        assert!(!memory.enabled);
-        assert!(battery.enabled && network.enabled);
-        assert_eq!(battery.priority, 100);
-        assert_eq!(network.priority, 90);
-        assert_eq!(battery.interval, Duration::from_secs(15));
-        assert_eq!(network.interval, Duration::from_secs(3));
+    fn all_builtin_metric_modules_stay_hidden_in_every_profile() {
+        for profile in [BarProfile::Compact, BarProfile::Balanced, BarProfile::Dashboard] {
+            for spec in MODULES {
+                assert!(
+                    !settings_for_profile(profile, spec).enabled,
+                    "{} must stay disabled in the {} profile",
+                    spec.name,
+                    profile.name(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_builtin_sampler_thread_is_needed_when_all_modules_are_disabled() {
+        assert!(!has_enabled_modules());
+        assert!(Sampler::default().sample_modules().is_empty());
     }
 
     #[test]
@@ -777,21 +792,6 @@ mod tests {
             assert_eq!(settings.priority, spec.priority);
             assert_eq!(settings.interval, spec.interval);
         }
-    }
-
-    #[test]
-    fn dashboard_profile_distributes_modules_across_three_groups() {
-        let cpu = settings_for_profile(BarProfile::Dashboard, &MODULES[0]);
-        let memory = settings_for_profile(BarProfile::Dashboard, &MODULES[1]);
-        let battery = settings_for_profile(BarProfile::Dashboard, &MODULES[2]);
-        let network = settings_for_profile(BarProfile::Dashboard, &MODULES[3]);
-        assert_eq!(cpu.alignment, Alignment::Left);
-        assert_eq!(memory.alignment, Alignment::Center);
-        assert_eq!(battery.alignment, Alignment::Right);
-        assert_eq!(network.alignment, Alignment::Right);
-        assert_eq!(cpu.interval, Duration::from_secs(1));
-        assert_eq!(network.interval, Duration::from_secs(1));
-        assert_eq!(battery.priority, 100);
     }
 
     #[test]
@@ -808,8 +808,9 @@ mod tests {
     }
 
     #[test]
-    fn network_module_shows_rates_without_a_text_label() {
+    fn network_throughput_module_is_disabled_by_default() {
         let network = MODULES.iter().find(|module| module.name == "network").unwrap();
+        assert!(!effective_settings(network).enabled);
         assert_eq!(network.icon, "");
         assert_eq!(
             render_module_value(network, Some("↓10 KiB/s ↑2 KiB/s")).as_deref(),
@@ -1034,42 +1035,33 @@ mod tests {
     }
 
     #[test]
-    fn structured_wire_round_trips_configured_module_style() {
+    fn structured_wire_rejects_disabled_metric_modules() {
         let source = ModuleValue {
             name: MODULES[0].name, text: "CPU 42%".into(), order: 10, priority: MODULES[0].priority,
             alignment: MODULES[0].alignment, foreground: MODULES[0].foreground,
             background: MODULES[0].background, click: MODULES[0].click,
         };
         let wire = encode_modules(&[source]);
-        let decoded = decode_modules(&wire).unwrap();
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].name, MODULES[0].name);
-        assert_eq!(decoded[0].text, "CPU 42%");
-        assert_eq!(decoded[0].foreground, MODULES[0].foreground & 0x00ff_ffff);
+        assert!(decode_modules(&wire).unwrap().is_empty());
         assert_eq!(decode_modules("legacy status"), None);
     }
 
     #[test]
-    fn structured_wire_ignores_duplicate_and_unconfigured_module_records() {
+    fn structured_wire_ignores_disabled_duplicate_and_unconfigured_records() {
         let name = MODULES[0].name;
         let wire = format!(
             "@dwm-modules-v1\n{name}\tfirst\n{name}\tsecond\nnot-configured\tignored\n"
         );
-        let decoded = decode_modules(&wire).unwrap();
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].text, "first");
-        assert_eq!(decoded[0].foreground, MODULES[0].foreground & 0x00ff_ffff);
+        assert!(decode_modules(&wire).unwrap().is_empty());
     }
 
     #[test]
-    fn structured_wire_applies_configured_dynamic_color_from_bounded_metric() {
+    fn structured_wire_does_not_reenable_disabled_metric_modules() {
         let cpu = &MODULES[0];
-        let warning = decode_modules(&format!("@dwm-modules-v1\n{}\tCPU 75%\n", cpu.name)).unwrap();
-        assert_eq!(warning[0].foreground, cpu.warning_foreground & 0x00ff_ffff);
-        let critical = decode_modules(&format!("@dwm-modules-v1\n{}\tCPU 95%\n", cpu.name)).unwrap();
-        assert_eq!(critical[0].foreground, cpu.critical_foreground & 0x00ff_ffff);
-        let untrusted = decode_modules(&format!("@dwm-modules-v1\n{}\tCPU 999%\n", cpu.name)).unwrap();
-        assert_eq!(untrusted[0].foreground, cpu.foreground & 0x00ff_ffff);
+        for value in ["CPU 75%", "CPU 95%", "CPU 999%"] {
+            let wire = format!("@dwm-modules-v1\n{}\t{value}\n", cpu.name);
+            assert!(decode_modules(&wire).unwrap().is_empty());
+        }
     }
 
     #[test]

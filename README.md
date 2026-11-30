@@ -32,7 +32,7 @@ Start your session with `startx` or via your display manager.
 * **Multi-monitor:** RandR hotplug and per-monitor tags.
 * **Systray:** Native XEmbed system tray.
 * **Menu:** Built-in application/command launcher (no `dmenu` required).
-* **Status bar:** Built-in clock, calendar, network and volume popups, and a battery popup that also holds brightness and the power/session buttons. A Bluetooth status icon distinguishes powered-off, idle and connected states; clicking it opens the Bluetooth section in the network popup. That section lists device names and reported battery levels, warns in red at 20% or below, and can power the adapter, scan, pair, connect, disconnect and forget devices (needs `bluetoothctl` from BlueZ). The root window name (`xsetroot -name`) is still drawn at the right edge.
+* **Status bar:** Compact clock, calendar, network and volume controls, and a battery popup that also holds brightness and the power/session buttons. Bluetooth controls are available from the network popup; there is no Bluetooth status glyph in the bar. The root window name (`xsetroot -name`) is still drawn at the right edge.
 * **Input load control:** Interactive move/resize coalesces pointer events and caps X11 geometry updates at `Config::refresh_rate` (default 60 Hz, maximum 240 Hz).
 
 ## Default Keybindings
@@ -69,8 +69,10 @@ The Polybar-inspired status collector is configured in `src/modules.rs` via
 `order`, a responsive `priority`, a formatting `format` template, an alignment
 group (`Left`, `Center`, or `Right`), refresh interval, empty-state policy,
 and module kind. Higher priority values are retained longer when the bar is
-narrow; hidden modules automatically return when space becomes available. Built-in
-CPU, memory, and battery collectors read `/proc` and `/sys` directly. `Script`
+narrow; hidden modules automatically return when space becomes available. Built-in CPU, memory, battery-text, and network-throughput collectors read `/proc`
+and `/sys` directly, but all four are disabled by default to keep the bar minimal.
+Set a module's `enabled` field to `true` to display it. The separate battery glyph
+and connectivity glyph are independent of these text modules. `Script`
 modules accept an executable plus a literal argv list (no shell expansion), a
 bounded timeout, and a 4 KiB stdout cap. For example:
 
@@ -113,7 +115,7 @@ percentage can use the same threshold coloring. Module polling runs in the
 background ticker; it does not block the X11 event loop. The legacy `xsetroot -name` status text remains supported. See
 `BAR_RELEASE_NOTES.md` for integration details and release validation steps.
 
-The native status bar includes configurable CPU, memory, battery, and network-rate modules. The network module aggregates non-loopback interfaces by default; set `ModuleKind::Network { interface: Some("wlan0") }` to pin it to one interface. Existing network, volume, battery, and Bluetooth status icons also use state colors (offline/connecting, muted audio, low battery, charging/full, Bluetooth off, and connected). The Bluetooth bar probe is deliberately lightweight; full per-device names and battery readings are loaded by the popup, not by the bar heartbeat.
+The source retains configurable CPU, memory, battery-text, and network-rate modules, but they are disabled by default. Set the corresponding `ModuleSpec.enabled` field to `true` to restore one. The network module aggregates non-loopback interfaces by default; set `ModuleKind::Network { interface: Some("wlan0") }` to pin it to one interface. Separate network, volume, and battery glyphs remain in the bar; Bluetooth controls remain in the network popup without a Bluetooth bar glyph.
 
 ### Status module layout and formatting
 
@@ -121,8 +123,7 @@ All layout and sampling options live in the `MODULES` array in `src/modules.rs`;
 no renderer edits are needed to rearrange modules. `alignment` chooses the left,
 center, or right group. `order` sorts modules within that group (lower values
 first; equal values retain declaration order). Each module keeps its own
-`interval`, so fast-changing metrics can refresh more often than battery or
-Bluetooth data.
+`interval`, so fast-changing metrics can refresh more often than battery data.
 
 `format` is a compile-time template supporting `{name}`, `{icon}`, and `{value}`.
 For example, `"{icon}: {value}"`, `"{value} ({name})"`, or `"{icon} {value}"`.
@@ -147,12 +148,14 @@ DWM_BAR_PROFILE=balanced dwm-rs
 DWM_BAR_PROFILE=dashboard dwm-rs
 ```
 
-- **compact**: keeps battery and network, hides CPU and memory, and slows the
-  remaining refresh intervals to reduce clutter and sampling work.
+- **compact**: applies compact ordering and slower intervals to enabled modules.
 - **balanced**: default; preserves the individual settings in `MODULES`.
-- **dashboard**: places CPU on the left, memory in the center, and battery plus
-  network on the right, with faster refresh for live metrics. `full` is an
-  accepted alias for `dashboard`.
+- **dashboard**: applies left/center/right placement and faster intervals to
+  enabled modules. `full` is an accepted alias for `dashboard`.
+
+The built-in CPU, memory, battery-text, and network-rate modules are disabled
+in `MODULES` by default, so changing the profile alone does not make them appear.
+Set `enabled: true` on each module you want to display.
 
 Profiles override module visibility, alignment, ordering, overflow priority,
 and sampling cadence. They reuse the existing module collectors, formatting,
