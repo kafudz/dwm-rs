@@ -85,3 +85,14 @@ so they cannot be reintroduced by an external X11 property writer.
 - Existing compact status icons now receive state-aware foreground colors: offline network red, connecting amber, muted audio gray, low battery red, medium battery amber, and charging/full battery green.
 - Icon geometry and click hit-testing are unchanged.
 - Added tests for rate formatting and status-icon color selection.
+
+## Wi-Fi signal and Ethernet link indicators
+
+- Added a Wi-Fi signal module backed by Linux `/proc/net/wireless`; it can auto-select the strongest visible wireless interface or target a configured interface name.
+- Signal quality is normalized to 0–100 and rendered as a compact five-level text meter, with the driver's signal level shown in dBm when available.
+- Added an Ethernet link module backed by `/sys/class/net`; physical wired devices are detected without treating loopback, wireless, or virtual interfaces as Ethernet.
+- Wired link state and negotiated speed are displayed, and a detected disconnected Ethernet link receives the configured critical foreground color.
+- Both collectors are sampled by the existing background ticker and do not perform I/O in the X11 event loop.
+- Added regression checks for signal-meter levels and interface filtering.
+
+The Wi-Fi and Ethernet modules are enabled in the default `MODULES` list. On systems without a corresponding interface, the module is simply omitted. To pin either collector to one device, edit its `interface` field in `src/modules.rs`.

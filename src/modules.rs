@@ -28,6 +28,12 @@ pub enum ModuleKind {
     /// Read receive/transmit byte counters from /proc/net/dev. `None` aggregates
     /// all non-loopback interfaces; `Some(name)` selects one interface.
     Network { interface: Option<&'static str> },
+    /// Read Wi-Fi link quality from Linux `/proc/net/wireless`. `None` selects
+    /// the strongest detected wireless interface; `Some(name)` pins one.
+    WifiSignal { interface: Option<&'static str> },
+    /// Read Ethernet carrier, operational state and negotiated speed from
+    /// `/sys/class/net`. `None` selects the first active wired interface.
+    EthernetLink { interface: Option<&'static str> },
     /// Run a program without a shell. Arguments are passed literally.
     Script { argv: &'static [&'static str], timeout_ms: u64 },
 }
@@ -200,6 +206,8 @@ pub const MODULES: &[ModuleSpec] = &[
     ModuleSpec { enabled: true, name: "memory", icon: "MEM", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, warning_at: Some(75), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
     ModuleSpec { enabled: true, name: "battery", icon: "BAT", alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, warning_at: Some(30), critical_at: Some(15), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::LowerIsWorse, click: None },
     ModuleSpec { enabled: true, name: "network", icon: "NET", alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Network { interface: None }, foreground: 0x5fafff, background: 0x202020, warning_at: None, critical_at: None, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "wifi", icon: "WIFI", alignment: Alignment::Right, interval: Duration::from_secs(3), kind: ModuleKind::WifiSignal { interface: None }, foreground: 0x00d7af, background: 0x202020, warning_at: Some(45), critical_at: Some(20), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::LowerIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "ethernet", icon: "ETH", alignment: Alignment::Right, interval: Duration::from_secs(5), kind: ModuleKind::EthernetLink { interface: None }, foreground: 0x00d7af, background: 0x202020, warning_at: Some(1), critical_at: Some(50), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
     // Example script module with a custom click action (no shell):
     // ModuleSpec { enabled: true, name: "volume", icon: "VOL", alignment: Alignment::Right, interval: Duration::from_secs(3),
     //     kind: ModuleKind::Script { argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout_ms: 700 },
@@ -243,7 +251,10 @@ pub fn decode_modules(wire: &str) -> Option<Vec<ModuleValue>> {
         let text = sanitize_display_value(text);
         if text.is_empty() { continue; }
         seen[index] = true;
-        let metric = parse_percent_metric(&text);
+        let metric = match spec.kind {
+            ModuleKind::EthernetLink { .. } => Some(if text.contains(" DOWN") { 100 } else { 0 }),
+            _ => parse_percent_metric(&text),
+        };
         values.push(ModuleValue {
             name: spec.name,
             text,
@@ -327,6 +338,20 @@ impl Sampler {
                         })
                     });
                     (formatted, None)
+                }
+                ModuleKind::WifiSignal { interface } => {
+                    let reading = wifi_signal(interface);
+                    (reading.as_ref().map(|(name, quality, level)| {
+                        let bars = signal_bars(*quality);
+                        match level { Some(dbm) => format!("{name} {bars} {quality}% {dbm}dBm"), None => format!("{name} {bars} {quality}%") }
+                    }), reading.map(|(_, quality, _)| quality))
+                }
+                ModuleKind::EthernetLink { interface } => {
+                    let reading = ethernet_link(interface);
+                    (reading.as_ref().map(|(name, speed, is_up)| {
+                        if !*is_up { format!("{name} DOWN") }
+                        else { match speed { Some(mbps) => format!("{name} {mbps}M"), None => format!("{name} UP") } }
+                    }), reading.map(|(_, _, is_up)| if is_up { 0 } else { 100 }))
                 }
                 ModuleKind::Script { argv, timeout_ms } => {
                     let value = run_script(argv, timeout_ms);
@@ -493,6 +518,66 @@ fn network_counters(interface: Option<&str>) -> Option<(u64, u64)> {
         found = true;
     }
     found.then_some((rx_total, tx_total))
+}
+
+/// Read wireless quality from procfs. Linux reports link quality relative to
+/// the driver's quality scale (commonly 70); normalize it to 0..=100.
+fn wifi_signal(interface: Option<&str>) -> Option<(String, u8, Option<i32>)> {
+    let contents = fs::read_to_string("/proc/net/wireless").ok()?;
+    let mut best: Option<(String, u8, Option<i32>)> = None;
+    for line in contents.lines().skip(2) {
+        let Some((name, quality, level)) = parse_wireless_entry(line) else { continue };
+        if interface.is_some_and(|wanted| wanted != name) { continue; }
+        let candidate = (name.to_owned(), quality, level);
+        if best.as_ref().is_none_or(|current| quality > current.1) { best = Some(candidate); }
+    }
+    best
+}
+
+fn parse_wireless_entry(line: &str) -> Option<(&str, u8, Option<i32>)> {
+    let (name, values) = line.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty() { return None; }
+    let mut fields = values.split_whitespace();
+    let _status = fields.next()?;
+    let link = fields.next()?.trim_end_matches('.').parse::<f32>().ok()?;
+    let level = fields.next().and_then(|value| value.trim_end_matches('.').parse::<f32>().ok())
+        .map(|value| value.round() as i32);
+    let quality = ((link / 70.0) * 100.0).round().clamp(0.0, 100.0) as u8;
+    Some((name, quality, level))
+}
+
+fn signal_bars(quality: u8) -> &'static str {
+    match quality {
+        0..=19 => "[|___]",
+        20..=39 => "[||__]",
+        40..=59 => "[|||_]",
+        60..=79 => "[||||]",
+        _ => "[||||+]",
+    }
+}
+
+/// Find a wired interface and report its carrier/operational state plus speed.
+/// Wireless devices and loopback are deliberately excluded.
+fn ethernet_link(interface: Option<&str>) -> Option<(String, Option<u32>, bool)> {
+    let entries = fs::read_dir("/sys/class/net").ok()?;
+    let mut first_down = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "lo" || interface.is_some_and(|wanted| wanted != name) { continue; }
+        if path.join("wireless").exists() || !path.join("device").exists() { continue; }
+        let operstate = fs::read_to_string(path.join("operstate")).unwrap_or_default();
+        let carrier = fs::read_to_string(path.join("carrier")).unwrap_or_default();
+        let is_up = operstate.trim() == "up" || carrier.trim() == "1";
+        let speed = fs::read_to_string(path.join("speed")).ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|value| *value > 0);
+        let candidate = (name, speed, is_up);
+        if is_up { return Some(candidate); }
+        if first_down.is_none() { first_down = Some(candidate); }
+    }
+    first_down
 }
 
 fn format_rate(bytes_per_second: f64) -> String {
@@ -722,6 +807,32 @@ mod tests {
         assert_eq!(critical[0].foreground, cpu.critical_foreground & 0x00ff_ffff);
         let untrusted = decode_modules(&format!("@dwm-modules-v1\n{}\tCPU 999%\n", cpu.name)).unwrap();
         assert_eq!(untrusted[0].foreground, cpu.foreground & 0x00ff_ffff);
+    }
+
+    #[test]
+    fn wireless_procfs_entry_parses_quality_and_dbm() {
+        let parsed = parse_wireless_entry("wlan0: 0000   52.  -48.  -256   0   0   0   0   0   0   0");
+        assert_eq!(parsed, Some(("wlan0", 74, Some(-48))));
+        assert_eq!(parse_wireless_entry("malformed"), None);
+    }
+
+    #[test]
+    fn wifi_signal_quality_is_normalized_and_bounded() {
+        assert_eq!(signal_bars(10), "[|___]");
+        assert_eq!(signal_bars(35), "[||__]");
+        assert_eq!(signal_bars(55), "[|||_]");
+        assert_eq!(signal_bars(75), "[||||]");
+        assert_eq!(signal_bars(95), "[||||+]");
+    }
+
+    #[test]
+    fn ethernet_link_reader_never_selects_loopback_or_wireless() {
+        // A machine without a wired connection is a valid None result.
+        let result = ethernet_link(Some("dwm-rs-no-such-interface"));
+        assert!(result.is_none());
+        if let Some((name, _, _)) = ethernet_link(None) {
+            assert_ne!(name, "lo");
+        }
     }
 
     #[test]
