@@ -39,4 +39,4 @@ arbitrary colors or actions. Existing tag, layout, clock, network,
 launcher and systray interactions remain in place.
 
 See `src/BAR_RELEASE_NOTES.md` for configuration examples and validation steps.
-- Compile-time configurable status icon visibility, custom single-glyph overrides, state palettes, and independent popup click bindings.
+- Compile-time configurable status icon visibility, custom single-glyph overrides, optional short labels, state palettes, and independent popup click bindings. Label widths are measured and included in the same hitboxes used for mouse dispatch.

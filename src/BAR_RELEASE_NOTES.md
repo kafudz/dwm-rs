@@ -85,3 +85,18 @@ so they cannot be reintroduced by an external X11 property writer.
 - Existing compact status icons now receive state-aware foreground colors: offline network red, connecting amber, muted audio gray, low battery red, medium battery amber, and charging/full battery green.
 - Icon geometry and click hit-testing are unchanged.
 - Added tests for rate formatting and status-icon color selection.
+
+
+## Optional status-icon labels
+
+- Added an optional `label` to each `StatusIconOptions` entry in
+  `src/network.rs`; defaults are `NET`, `VOL`, `BAT`, and `BT`. Set a label to
+  `None` for an icon-only cell or replace it with a shorter/custom label.
+- The renderer measures labels with the active bar font and draws them in the
+  same state color as their icon.
+- Cluster width, right alignment, per-icon spans, popup overlines, and mouse
+  hit-testing all include the measured label width. Clicking either the glyph
+  or its label opens the same existing popup.
+- The inner icon-to-label gap is DPI-scaled; inter-icon spacing and right-side
+  padding retain their existing behavior.
+- Added regression coverage for variable-width cells and labelled hitboxes.

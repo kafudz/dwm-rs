@@ -112,8 +112,10 @@ The native status bar includes configurable CPU, memory, battery, and network-ra
 
 Edit `STATUS_ICON_CONFIG` in `src/network.rs` to hide an icon, replace its
 single-character glyph, or change its normal/warning/critical/healthy/muted
-colors. Keep custom glyphs unique across Network, Volume, Battery and Bluetooth.
-Mouse actions are configured separately in `DEFAULT_CONFIG.buttons` in
-`src/config.rs`, so the icon's popup behavior remains stable when its appearance
-changes. The compact cluster is intentionally icon-only; use the configurable
-text status modules when you want labels alongside values.
+colors, and add or remove short labels. The defaults are `NET`, `VOL`, `BAT`,
+and `BT`; set `label: None` for an icon-only cell or replace the label with a
+short string. Keep custom glyphs unique across Network, Volume, Battery and
+Bluetooth. Mouse actions are configured separately in `DEFAULT_CONFIG.buttons`
+in `src/config.rs`, so popup behavior remains stable when appearance changes.
+Label widths are measured by the same font renderer used to draw them, and each
+label shares its icon's popup hitbox.

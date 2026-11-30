@@ -312,6 +312,8 @@ pub const ICON_POWER: &str = "\u{f0425}";
 pub struct StatusIconOptions {
     pub enabled: bool,
     pub glyph: Option<&'static str>,
+    /// Optional short text rendered immediately to the right of the glyph.
+    pub label: Option<&'static str>,
     pub foreground: u32,
     pub warning_foreground: u32,
     pub critical_foreground: u32,
@@ -324,17 +326,28 @@ pub struct StatusIconOptions {
 /// established mouse-binding behavior.
 pub const STATUS_ICON_CONFIG: [StatusIconOptions; 4] = [
     // Network
-    StatusIconOptions { enabled: true, glyph: None, foreground: 0x5fafff, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
+    StatusIconOptions { enabled: true, glyph: None, label: Some("NET"), foreground: 0x5fafff, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
     // Volume
-    StatusIconOptions { enabled: true, glyph: None, foreground: 0xd7d7d7, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
+    StatusIconOptions { enabled: true, glyph: None, label: Some("VOL"), foreground: 0xd7d7d7, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
     // Battery
-    StatusIconOptions { enabled: true, glyph: None, foreground: 0xd7af5f, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
+    StatusIconOptions { enabled: true, glyph: None, label: Some("BAT"), foreground: 0xd7af5f, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
     // Bluetooth
-    StatusIconOptions { enabled: true, glyph: None, foreground: 0x87afff, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
+    StatusIconOptions { enabled: true, glyph: None, label: Some("BT"), foreground: 0x87afff, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
 ];
 
 const fn status_icon_config(kind: StatusIcon) -> &'static StatusIconOptions {
     &STATUS_ICON_CONFIG[kind as usize]
+}
+
+/// Optional text label configured for a status icon. Empty labels are treated
+/// as absent by the renderer.
+pub fn status_icon_label(kind: StatusIcon) -> Option<&'static str> {
+    let options = status_icon_config(kind);
+    if options.enabled {
+        options.label.filter(|label| !label.is_empty())
+    } else {
+        None
+    }
 }
 
 fn single_glyph(value: Option<&str>) -> Option<char> {
@@ -3693,6 +3706,10 @@ mod process_tests {
         assert_eq!(status_icon_kind(super::BATTERY_LEVELS[5].chars().next().unwrap()), Some(StatusIcon::Battery));
         assert_eq!(status_icon_kind(super::bluetooth::ICON_BT.chars().next().unwrap()), Some(StatusIcon::Bluetooth));
         assert!(super::STATUS_ICON_CONFIG.iter().all(|options| options.enabled));
+        assert_eq!(super::status_icon_label(StatusIcon::Network), Some("NET"));
+        assert_eq!(super::status_icon_label(StatusIcon::Volume), Some("VOL"));
+        assert_eq!(super::status_icon_label(StatusIcon::Battery), Some("BAT"));
+        assert_eq!(super::status_icon_label(StatusIcon::Bluetooth), Some("BT"));
     }
 
     #[test]

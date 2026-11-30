@@ -69,18 +69,12 @@ that group layout rather than generating incorrect hitboxes.
 The versioned root-property decoder now accepts each locally configured module at most once and ignores unknown module names. It continues to take colors, alignment, and click actions exclusively from the local compile-time module configuration; the X property supplies display text only. This prevents duplicate records from creating duplicate visual modules or ambiguous click targets.
 
 
-### Dynamic module colors
+### Per-module enable/disable switch
 
-Modules now support optional warning and critical percentage thresholds. CPU
-and memory use `HigherIsWorse`; battery uses `LowerIsWorse`. The sampler keeps
-the metric alongside the cached display value, and the structured status
-decoder derives colors from the local module configuration and the bounded
-percentage in the displayed value. The root property still cannot supply
-arbitrary RGB colors or actions. Script modules may participate when their
-output includes a parseable percentage such as `42%`.
-
-Default thresholds are CPU 70/90%, memory 75/90%, and battery 30/15% (warning /
-critical). Set both thresholds to `None` for a fixed color.
+Each `ModuleSpec` now has an `enabled` boolean. Set it to `false` to disable a
+module while preserving its configuration for later. Disabled modules are
+skipped by the sampler and ignored by the structured root-property decoder,
+so they cannot be reintroduced by an external X11 property writer.
 
 
 ## Network rates and state-colored status icons
@@ -92,37 +86,17 @@ critical). Set both thresholds to `None` for a fixed color.
 - Icon geometry and click hit-testing are unchanged.
 - Added tests for rate formatting and status-icon color selection.
 
-## Bluetooth status icon and peripheral battery warnings
 
-- Added a compact Bluetooth status glyph to the existing right-side status
-  cluster. It distinguishes powered-off, powered-on/idle, and connected states.
-- The bar ticker uses a lightweight two-command BlueZ probe; it does not run
-  the popup's full per-device discovery or battery-query workload.
-- The Bluetooth glyph opens the existing network/Bluetooth popup and is
-  anchored to its own icon. The default left-click binding is configured.
-- The popup already lists paired and nearby device names; connected device
-  battery percentages are now emphasized, and any reported peripheral battery
-  at or below 20% receives a red low-battery warning. Connect/disconnect and
-  right-click forget actions remain available on warning rows.
-- Added unit coverage for icon states, connected-device parsing, and the
-  peripheral low-battery threshold.
+## Optional status-icon labels
 
-## Configurable status icon cluster
-
-The compact network/volume/battery/Bluetooth icon cluster now has one
-compile-time configuration table in `src/network.rs`:
-
-- `enabled` hides an individual icon without changing the other icons.
-- `glyph` optionally replaces that category's glyph with one single Nerd Font
-  character. Keep custom glyphs unique so hit testing continues to identify
-  the intended popup. `None` retains the state-specific built-in glyphs.
-- `foreground`, `warning_foreground`, `critical_foreground`,
-  `healthy_foreground`, and `muted_foreground` control its state palette.
-- Existing click actions remain independently configurable in
-  `src/config.rs` through `DEFAULT_CONFIG.buttons`; hiding or changing a glyph
-  does not change the action associated with that icon category.
-
-Optional text labels are not part of this iteration: the current status cluster
-uses fixed-size icon cells, and labels need variable-width drawing and matching
-hit-test geometry. The text-based status modules remain available for labeled
-items in the meantime.
+- Added an optional `label` to each `StatusIconOptions` entry in
+  `src/network.rs`; defaults are `NET`, `VOL`, `BAT`, and `BT`. Set a label to
+  `None` for an icon-only cell or replace it with a shorter/custom label.
+- The renderer measures labels with the active bar font and draws them in the
+  same state color as their icon.
+- Cluster width, right alignment, per-icon spans, popup overlines, and mouse
+  hit-testing all include the measured label width. Clicking either the glyph
+  or its label opens the same existing popup.
+- The inner icon-to-label gap is DPI-scaled; inter-icon spacing and right-side
+  padding retain their existing behavior.
+- Added regression coverage for variable-width cells and labelled hitboxes.
