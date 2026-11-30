@@ -74,27 +74,46 @@ fn tray_spacing(config: &Config) -> u32 {
 fn tray_network_gap(config: &Config) -> u32 {
     tray_scaled_px(config, config.systray_network_gap)
 }
-/// Left edge of the tray window in screen coordinates. The default is the
-/// horizontal monitor centre; legacy placement modes remain available when
-/// `systray_centered` is disabled.
+/// Left edge of the tray window in screen coordinates. In the default layout
+/// the clock is centered on the bar and the tray follows it to the right,
+/// without covering the right-side status controls. Legacy placement modes
+/// remain available when `systray_centered` is disabled.
 fn tray_x(
     mon: Rect,
     total: u32,
     status_width: u32,
     network_left: Option<i32>,
+    clock_span: Option<(i32, u32)>,
     config: &Config,
-) -> i32 {
+) -> Option<i32> {
     let total = total.min(mon.w);
     if config.systray_centered {
-        let offset = mon.w.saturating_sub(total) / 2;
-        return mon.x.saturating_add(offset.min(i32::MAX as u32) as i32);
+        let monitor_width = mon.w.min(i32::MAX as u32) as i32;
+        let tray_width = total.min(i32::MAX as u32) as i32;
+        let gap = tray_network_gap(config).min(i32::MAX as u32) as i32;
+        let clock_right = clock_span
+            .map(|(x, width)| x.saturating_add(width.min(i32::MAX as u32) as i32))
+            .unwrap_or(monitor_width / 2);
+        let left = clock_right.saturating_add(gap);
+        let controls_left = network_left
+            .unwrap_or(monitor_width)
+            .clamp(0, monitor_width);
+        let right = controls_left.saturating_sub(gap);
+
+        // Do not let the overlay tray cover the clock or clickable status
+        // controls on narrower monitors. It is hidden until the full icon
+        // strip fits in the interval to the clock's right.
+        if left < 0 || left.saturating_add(tray_width) > right {
+            return None;
+        }
+        return Some(mon.x.saturating_add(left));
     }
     let right = mon
         .x
         .saturating_add(mon.w.min(i32::MAX as u32) as i32)
         .saturating_sub(total.min(i32::MAX as u32) as i32);
     if !config.systray_before_network {
-        return right.max(mon.x);
+        return Some(right.max(mon.x));
     }
     let gap = tray_network_gap(config).min(i32::MAX as u32) as i32;
     let total = total.min(i32::MAX as u32) as i32;
@@ -108,7 +127,7 @@ fn tray_x(
     let before_network = network_left
         .map(|left| mon.x + left - total - gap)
         .unwrap_or(fallback);
-    before_network.clamp(mon.x, right.max(mon.x))
+    Some(before_network.clamp(mon.x, right.max(mon.x)))
 }
 
 #[derive(Debug, Clone)]
@@ -125,7 +144,15 @@ pub struct Icon {
     last_unmap: Option<Instant>,
 }
 
-type AppliedLayout = (usize, Rect, u32, Option<i32>, i32, Vec<(Window, u32, u32, bool)>);
+type AppliedLayout = (
+    usize,
+    Rect,
+    u32,
+    Option<i32>,
+    Option<(i32, u32)>,
+    i32,
+    Vec<(Window, u32, u32, bool)>,
+);
 
 #[derive(Debug)]
 pub struct Systray {
@@ -584,6 +611,7 @@ impl Systray {
         text_center_y: i32,
         status_width: u32,
         network_left: Option<i32>,
+        clock_span: Option<(i32, u32)>,
     ) -> Result<()> {
         if self.failed {
             // Owns no X resources; issuing requests here would target a
@@ -621,12 +649,25 @@ impl Systray {
         }
 
         let placement_status_width = if config.systray_centered { 0 } else { status_width };
-        let placement_network_left = if config.systray_centered { None } else { network_left };
+        // Even in centered-clock mode the right edge of the available tray
+        // slot depends on the Caps Lock/launcher/status cluster, so keep that
+        // anchor in the signature and refresh when the status width changes.
+        let placement_network_left = network_left;
+        let total = self.width(config).min(mon.w.max(1)).max(1);
+        let x = tray_x(
+            mon,
+            total,
+            status_width,
+            network_left,
+            clock_span,
+            config,
+        );
         let signature = (
             target_idx.unwrap_or(usize::MAX),
             mon,
             placement_status_width,
             placement_network_left,
+            clock_span,
             text_center_y,
             self.icons
                 .iter()
@@ -637,8 +678,16 @@ impl Systray {
             return Ok(());
         }
 
-        let total = self.width(config).min(mon.w.max(1)).max(1);
-        let x = tray_x(mon, total, status_width, network_left, config);
+        let Some(x) = x else {
+            // On a narrow monitor there may be no room between the centered
+            // clock and the right-side status controls. Keep X resources
+            // docked but hide the tray instead of obscuring either control.
+            conn.unmap_window(self.window)?;
+            conn.flush()?;
+            self.dirty = false;
+            self.applied = Some(signature);
+            return Ok(());
+        };
 
         conn.configure_window(
             self.window,
@@ -777,14 +826,33 @@ mod tests {
     }
 
     #[test]
-    fn tray_is_centered_on_the_monitor_by_default() {
+    fn tray_follows_the_centered_clock_and_stays_before_status_controls() {
         let config = &crate::config::DEFAULT_CONFIG;
         let mon = Rect::new(0, 0, 1920, 32);
-        assert_eq!(tray_x(mon, 64, 40, Some(1200), config), 928);
-        assert_eq!(tray_x(mon, 65, 40, None, config), 927);
+        assert_eq!(
+            tray_x(mon, 64, 40, Some(1200), Some((900, 120)), config),
+            Some(1029)
+        );
+        assert_eq!(
+            tray_x(mon, 65, 40, None, Some((900, 120)), config),
+            Some(1029)
+        );
 
         let offset_monitor = Rect::new(100, 0, 1001, 32);
-        assert_eq!(tray_x(offset_monitor, 64, 40, Some(1200), config), 568);
+        assert_eq!(
+            tray_x(offset_monitor, 64, 40, Some(800), Some((440, 120)), config),
+            Some(669)
+        );
+    }
+
+    #[test]
+    fn tray_is_hidden_instead_of_overlapping_when_clock_interval_is_too_narrow() {
+        let config = &crate::config::DEFAULT_CONFIG;
+        let mon = Rect::new(0, 0, 1920, 32);
+        assert_eq!(
+            tray_x(mon, 150, 40, Some(1030), Some((900, 120)), config),
+            None
+        );
     }
 
     #[test]
@@ -793,14 +861,16 @@ mod tests {
         config.systray_centered = false;
         let mon = Rect::new(0, 0, 1920, 32);
         assert_eq!(
-            tray_x(mon, 64, 40, Some(1200), &config),
-            1200 - 64 - config.systray_network_gap as i32
+            tray_x(mon, 64, 40, Some(1200), None, &config),
+            Some(1200 - 64 - config.systray_network_gap as i32)
         );
         assert_eq!(
-            tray_x(mon, 64, 40, None, &config),
-            1920 - 64 - 40 - config.status_gap as i32 - config.systray_network_gap as i32
+            tray_x(mon, 64, 40, None, None, &config),
+            Some(
+                1920 - 64 - 40 - config.status_gap as i32 - config.systray_network_gap as i32
+            )
         );
-        assert_eq!(tray_x(mon, 64, 40, Some(10), &config), 0);
+        assert_eq!(tray_x(mon, 64, 40, Some(10), None, &config), Some(0));
     }
 
     #[test]
@@ -809,7 +879,10 @@ mod tests {
         config.systray_centered = false;
         config.systray_before_network = false;
         let mon = Rect::new(100, 0, 1000, 32);
-        assert_eq!(tray_x(mon, 50, 30, Some(450), &config), 100 + 1000 - 50);
+        assert_eq!(
+            tray_x(mon, 50, 30, Some(450), None, &config),
+            Some(100 + 1000 - 50)
+        );
     }
 
     #[test]

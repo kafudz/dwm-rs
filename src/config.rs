@@ -85,7 +85,8 @@ pub struct Config {
     pub show_systray: bool,
     /// `None` means "follow the selected monitor"; `Some(n)` pins to monitor n.
     pub systray_pinning: Option<usize>,
-    /// Center the system tray horizontally within its monitor's bar.
+    /// Keep the clock centered in its monitor's bar and place the system tray
+    /// immediately to the clock's right, before the right-side status controls.
     /// When false, use the legacy systray_before_network/far-right placement.
     pub systray_centered: bool,
     /// Legacy placement: place the tray immediately before the right-side
@@ -93,8 +94,8 @@ pub struct Config {
     pub systray_before_network: bool,
     /// Internal spacing between tray icons and the tray window edges.
     pub systray_spacing: u32,
-    /// Outer gap between the systray and nearby bar content (including the
-    /// clock when the tray is centered).
+    /// Outer gap between the centered clock, its right-side tray, and status
+    /// controls. The tray is hidden when the available interval is too narrow.
     pub systray_network_gap: u32,
     pub systray_icon_size: u32,
     pub systray_pinning_fail_first: bool,

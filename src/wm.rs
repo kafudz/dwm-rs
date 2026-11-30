@@ -2297,8 +2297,8 @@ impl Wm {
         } else {
             0
         };
-        // A centered or legacy before-status tray overlays the full-width bar.
-        // Only the legacy far-right mode shortens the bar window.
+        // The clock-following and legacy before-status tray layouts overlay
+        // the full-width bar. Only the legacy far-right mode shortens it.
         let width = if self.config.systray_centered || self.config.systray_before_network {
             full
         } else {
@@ -2848,14 +2848,17 @@ impl Wm {
         let target = self.systray.as_ref().and_then(|tray| {
             tray.target_monitor_index(&self.monitors, self.focused_monitor, self.config)
         });
-        let (status_width, network_left) = match target {
+        let (status_width, network_left, clock_span) = match target {
             Some(idx) => (
                 self.status_width(idx),
-                // Used only by the legacy before-status placement; the
-                // default centered tray ignores this anchor.
+                // The tray is placed after the centered clock but must remain
+                // before the right-side Caps Lock/launcher/status controls.
                 self.caps_span(idx).map(|(x, _)| x),
+                self.monitors
+                    .get(idx)
+                    .and_then(|monitor| self.bar.clock_span(monitor.bar_width, &self.clock_text)),
             ),
-            None => (self.status_width(self.focused_monitor), None),
+            None => (self.status_width(self.focused_monitor), None, None),
         };
         if let Some(tray) = self.systray.as_mut() {
             tray.refresh(
@@ -2867,6 +2870,7 @@ impl Wm {
                 self.bar.font.cap_center_y(self.bar.height),
                 status_width,
                 network_left,
+                clock_span,
             )?;
         }
         Ok(())

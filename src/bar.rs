@@ -710,8 +710,9 @@ impl Bar {
         let lrpad = self.lrpad();
         let full_width = monitor.bar_width;
         let tray = systray_width.min(full_width);
-        // Upstream's resizebarwin() excludes a right-hand tray from the bar
-        // window itself; a left-hand tray is stacked on top of the full bar.
+        // Legacy far-right placement excludes the tray from the bar window;
+        // the clock-following and before-status layouts overlay a full-width
+        // bar window beneath the separately managed XEmbed tray.
         let width = if config.systray_centered || config.systray_before_network {
             full_width
         } else {
@@ -818,7 +819,7 @@ impl Bar {
         x += sw as i32;
 
         // No window title: clear everything up to the status slot. The tray
-        // overlays its centered slot in a separate X window.
+        // overlays its clock-adjacent slot in a separate X window.
         let status_reserved = if is_selected {
             status_width.min(width)
         } else {
@@ -891,7 +892,7 @@ impl Bar {
             nx
         });
 
-        // Caps Lock icon and launcher use matching 16 px cells. Locked uses
+        // Caps Lock icon and launcher use matching 14 px cells. Locked uses
         // the accent; unlocked stays dimmer but remains visible. The state
         // travels in the clock text.
         let caps_left = if cfg!(feature = "text") {
@@ -940,40 +941,31 @@ impl Bar {
             None
         };
 
-        // Reserve the centered tray's left edge so the clock can occupy the
-        // available region between the layout symbol and the tray. In legacy
-        // modes, keep the previous right-side placement behavior.
-        if tray > 1 {
+        // In the current layout the clock stays centered on the full bar and
+        // the tray is positioned immediately to its right by the XEmbed
+        // window. The tray refresh code verifies that the tray fits before
+        // the right-hand controls, so it must not pull the clock off-center.
+        // Preserve the old reserved-space behavior only for legacy modes.
+        if tray > 1 && !config.systray_centered && config.systray_before_network {
             let gap = self
                 .scaled_px(config.systray_network_gap)
                 .min(i32::MAX as u32) as i32;
-            let tray_left = if config.systray_centered {
-                ((full_width.saturating_sub(tray)) / 2).min(i32::MAX as u32) as i32
-            } else if config.systray_before_network {
-                let anchor = caps_left.or(network_left).unwrap_or(status_x);
-                anchor
-                    .saturating_sub(tray.min(i32::MAX as u32) as i32)
-                    .saturating_sub(gap)
-            } else {
-                right_limit
-            };
-            if config.systray_centered || config.systray_before_network {
-                right_limit = right_limit.min(tray_left.saturating_sub(gap).max(0));
-            }
+            let anchor = caps_left.or(network_left).unwrap_or(status_x);
+            let tray_left = anchor
+                .saturating_sub(tray.min(i32::MAX as u32) as i32)
+                .saturating_sub(gap);
+            right_limit = right_limit.min(tray_left.saturating_sub(gap).max(0));
         }
 
-        // With a centered tray, center the clock in the remaining left-hand
-        // interval. Otherwise retain the full-bar centered clock and draw it
-        // only when it fits. The event hit-test mirrors this calculation.
-        let clock_span = if config.systray_centered && tray > 1 {
-            self.clock_span_in_region(x, right_limit, clock_text)
-        } else {
-            self.clock_span(full_width, clock_text).filter(|(cx, cw)| {
-                *cx >= x
-                    && cx.saturating_add(*cw as i32) <= right_limit
-                    && cx.saturating_add(*cw as i32) <= width as i32
-            })
-        };
+        // The clock is centered on the complete monitor width in every
+        // non-legacy layout. It is rendered only when it fits between the
+        // layout symbol on the left and the status controls on the right.
+        // The system tray follows the clock in its own XEmbed window.
+        let clock_span = self.clock_span(full_width, clock_text).filter(|(cx, cw)| {
+            *cx >= x
+                && cx.saturating_add(*cw as i32) <= right_limit
+                && cx.saturating_add(*cw as i32) <= width as i32
+        });
         if let Some((cx, cw)) = clock_span {
             let left_pad = wlrpad / 2;
             let clock_sz = self.clock_icon_size();
@@ -1217,14 +1209,15 @@ mod tests {
     }
 
     #[test]
-    fn clock_launcher_and_caps_cells_are_16px_and_shrink_for_short_bars() {
-        assert_eq!(fit_icon_cell_size(16, 36, 6), 16);
-        assert_eq!(fit_icon_cell_size(16, 24, 6), 16);
+    fn clock_launcher_and_caps_cells_are_14px_and_shrink_for_short_bars() {
+        assert_eq!(fit_icon_cell_size(14, 36, 6), 14);
+        assert_eq!(fit_icon_cell_size(14, 24, 6), 14);
         assert_eq!(fit_icon_cell_size(16, 4, 6), 1);
     }
 
     #[test]
-    fn clock_span_centers_in_available_region_left_of_centered_tray() {
+    fn clock_span_centers_on_the_full_bar() {
+        assert_eq!(centered_span(120, 0, 1920), Some((900, 120)));
         assert_eq!(centered_span(120, 300, 760), Some((470, 120)));
         assert_eq!(centered_span(120, 200, 300), None);
         assert_eq!(centered_span(120, 760, 300), None);
@@ -1247,7 +1240,7 @@ mod tests {
 
     #[test]
     fn clock_cell_and_gap_are_exact_at_96_dpi() {
-        assert_eq!(CLOCK_ICON_SIZE, 16);
+        assert_eq!(CLOCK_ICON_SIZE, 14);
         assert_eq!(CLOCK_ICON_GAP, 6);
         assert_eq!(
             clock_overline_width_scaled(40, CLOCK_ICON_SIZE, CLOCK_ICON_GAP),
@@ -1263,8 +1256,8 @@ mod tests {
         assert_eq!(LAUNCHER_ICON, "\u{f0349}");
         assert_eq!(LAUNCHER_GAP, 9);
         assert_eq!(LAUNCHER_NETWORK_GAP, 9);
-        assert_eq!(LAUNCHER_ICON_SIZE, 16);
-        assert_eq!(CAPS_ICON_SIZE, 16);
+        assert_eq!(LAUNCHER_ICON_SIZE, 14);
+        assert_eq!(CAPS_ICON_SIZE, 14);
 
         // Status cluster box at 1700; its first label starts 2 px in. The
         // launcher-to-label gap matches the bar renderer.
@@ -1302,7 +1295,7 @@ mod tests {
             1900
         );
 
-        // Caps Lock and launcher use matching 16 px cells. Drawing and mouse
+        // Caps Lock and launcher use matching 14 px cells. Drawing and mouse
         // hit-testing share these exact dimensions.
         let (caps, launcher) = status_icon_prefix_spans_for(
             Some(1700),
@@ -1313,10 +1306,10 @@ mod tests {
             CAPS_ICON_SIZE,
             LAUNCHER_ICON_SIZE,
         );
-        assert_eq!(caps, (1652, 16));
-        assert_eq!(launcher, (1677, 16));
+        assert_eq!(caps, (1656, 14));
+        assert_eq!(launcher, (1679, 14));
 
-        // The 16 px cells leave the same configured gaps and never overflow.
+        // The 14 px cells leave the same configured gaps and never overflow.
         let (caps, launcher) = status_icon_prefix_spans_for(
             Some(i32::MIN),
             0,
