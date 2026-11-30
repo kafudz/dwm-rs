@@ -1102,18 +1102,18 @@ mod tests {
     }
 
     #[test]
-    fn launcher_sits_right_of_caps_with_the_same_gaps() {
+    fn launcher_sits_right_of_caps_with_twenty_pixel_gaps() {
         assert_eq!(LAUNCHER_ICON.chars().count(), 1);
         assert_eq!(LAUNCHER_ICON, "\u{f0349}");
-        assert_eq!(LAUNCHER_GAP, 15);
+        assert_eq!(LAUNCHER_GAP, 20);
         assert_eq!(LAUNCHER_NETWORK_GAP, 20);
         assert_eq!(LAUNCHER_ICON_SIZE, 14);
         assert_eq!(CAPS_ICON_SIZE, 14);
 
         // Network cluster box at 1700; its first icon starts 2 px in. Caps is
-        // 15 px left of the launcher, which is 20 px left of that first icon.
-        let (caps, launcher) = status_icon_prefix_spans_for(Some(1700), 1900, 2, 15, 20, 14, 14);
-        assert_eq!(caps, (1639, 14));
+        // 20 px left of the launcher, which is 20 px left of that first icon.
+        let (caps, launcher) = status_icon_prefix_spans_for(Some(1700), 1900, 2, 20, 20, 14, 14);
+        assert_eq!(caps, (1634, 14));
         assert_eq!(launcher, (1668, 14));
         assert_eq!(caps.0 + caps.1 as i32 + LAUNCHER_GAP as i32, launcher.0);
         assert_eq!(
@@ -1122,8 +1122,8 @@ mod tests {
         );
 
         // Without a network cluster both gaps are kept to the status area.
-        let (caps, launcher) = status_icon_prefix_spans_for(None, 1900, 2, 15, 20, 14, 14);
-        assert_eq!(caps, (1837, 14));
+        let (caps, launcher) = status_icon_prefix_spans_for(None, 1900, 2, 20, 20, 14, 14);
+        assert_eq!(caps, (1832, 14));
         assert_eq!(launcher, (1866, 14));
         assert_eq!(
             launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,

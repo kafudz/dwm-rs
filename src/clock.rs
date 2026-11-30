@@ -29,7 +29,7 @@ pub const LAUNCHER_NETWORK_GAP: u32 = 20;
 pub const LAUNCHER_ICON: &str = "\u{f0349}";
 pub const LAUNCHER_ICON_SIZE: u32 = 14;
 /// Visible space between the Caps Lock icon and the launcher icon.
-pub const LAUNCHER_GAP: u32 = 15;
+pub const LAUNCHER_GAP: u32 = 20;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// Network, audio, Bluetooth and battery icons do not need process-spawning
