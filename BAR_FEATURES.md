@@ -49,3 +49,14 @@ interval, a `{name}` / `{icon}` / `{value}` display template, an enable switch,
 and a `hide_when_empty` policy. Lower order values appear first. Unavailable
 modules are hidden by default, or can show `--` when configured otherwise.
 The bar renderer and click dispatcher share the same measured module placements.
+
+
+### Priority-based responsive overflow
+
+Each module has a `priority` (0–255); higher values are retained longer when
+the available bar width is insufficient. The layout drops the lowest-priority
+modules first, and on equal priorities drops later-declared modules first.
+Hidden modules are automatically restored as width becomes available. Drawing
+and click dispatch use the same surviving placements, so hidden modules have
+no stale or invisible hitboxes. The default priorities favor battery (100),
+network (70), memory (30), then CPU (20).

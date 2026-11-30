@@ -33,7 +33,7 @@ use crate::clock::{
 use crate::config::Config;
 use crate::font::{dpi_scale, FontSet};
 use crate::monitor::Monitor;
-use crate::modules::{layout_modules, Alignment, ModulePlacement, ModuleValue};
+use crate::modules::{layout_modules_with_priority, Alignment, ModulePlacement, ModuleValue};
 use crate::network::{status_icon_foreground, status_icon_kind, StatusIcon};
 
 /// `WM_CLASS` advertised by every bar window, identical to upstream's so
@@ -330,7 +330,8 @@ impl Bar {
             .map(|module| self.text_width(&module.text).saturating_add(self.lrpad()))
             .collect();
         let alignments: Vec<Alignment> = modules.iter().map(|module| module.alignment).collect();
-        layout_modules(&widths, &alignments, left, right, MODULE_GAP)
+        let priorities: Vec<u8> = modules.iter().map(|module| module.priority).collect();
+        layout_modules_with_priority(&widths, &alignments, &priorities, left, right, MODULE_GAP)
     }
 
     /// Width of workspace/tag text, honouring the workspace font size.

@@ -101,3 +101,23 @@ so they cannot be reintroduced by an external X11 property writer.
   Rendering and click dispatch continue to consume the same measured placements.
 - Added tests for formatting tokens, deterministic ordering, and unavailable-module
   placeholder behavior.
+
+
+## Priority-based responsive overflow
+
+- Added a `priority` (0–255) to each module; higher values are kept longer
+  when the module area becomes too narrow.
+- The layout removes the lowest-priority module and retries until the remaining
+  left/center/right groups fit without overlap. Equal-priority ties remove the
+  later-declared module first for deterministic behavior.
+- Modules reappear automatically when the available width grows.
+- Placement indices continue to refer to the original module slice, allowing
+  the renderer and X11 click dispatcher to share the exact same visible set.
+- Default retention order favors battery (100), network (70), memory (30),
+  and CPU (20). Configure priorities in `src/modules.rs`.
+- Added regression tests for low-priority eviction, restoration at wider sizes,
+  deterministic tie-breaking, and invalid input lengths.
+
+Validation: ZIP integrity is checked after packaging. This environment does not
+provide Cargo, rustc, or rustfmt, so Rust formatting, compilation, and tests
+remain to be run on a Rust build host.

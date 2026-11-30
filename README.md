@@ -66,8 +66,10 @@ MIT — see [LICENSE](LICENSE).
 
 The Polybar-inspired status collector is configured in `src/modules.rs` via
 `MODULES`. Each `ModuleSpec` has an `enabled` switch, stable name, display icon/label, explicit
-`order`, a formatting `format` template, an alignment group (`Left`, `Center`, or
-`Right`), refresh interval, empty-state policy, and module kind. Built-in
+`order`, a responsive `priority`, a formatting `format` template, an alignment
+group (`Left`, `Center`, or `Right`), refresh interval, empty-state policy,
+and module kind. Higher priority values are retained longer when the bar is
+narrow; hidden modules automatically return when space becomes available. Built-in
 CPU, memory, and battery collectors read `/proc` and `/sys` directly. `Script`
 modules accept an executable plus a literal argv list (no shell expansion), a
 bounded timeout, and a 4 KiB stdout cap. For example:
@@ -78,6 +80,7 @@ ModuleSpec {
     name: "volume",
     icon: "VOL",
     order: 50, // Lower values appear first within the alignment group.
+    priority: 50, // Higher values are retained longer on narrow bars.
     format: "{icon} {value}", // Also supports {name}.
     hide_when_empty: true,
     alignment: Alignment::Right,

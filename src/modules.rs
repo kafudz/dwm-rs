@@ -46,6 +46,8 @@ pub struct ModuleSpec {
     pub icon: &'static str,
     /// Explicit order within the selected alignment group (lower comes first).
     pub order: u16,
+    /// Retention priority when the bar is too narrow (higher is kept longer).
+    pub priority: u8,
     /// Display template. Supported tokens: `{name}`, `{icon}`, and `{value}`.
     pub format: &'static str,
     /// If false, render `--` when the collector has no current value.
@@ -82,6 +84,8 @@ pub struct ModuleClick {
 pub struct ModuleValue {
     pub name: &'static str,
     pub text: String,
+    /// Retention priority used by responsive overflow layout.
+    pub priority: u8,
     pub alignment: Alignment,
     pub foreground: u32,
     pub background: u32,
@@ -199,15 +203,67 @@ pub fn layout_modules(widths: &[u32], alignments: &[Alignment], left: i32, right
     Some(result)
 }
 
+/// Lay out modules while dropping the lowest-priority entries until the
+/// remaining groups fit. Higher priority values are retained. Equal-priority
+/// ties drop later entries first, preserving the earlier configured modules.
+/// Returned placement indices always refer to the original `widths`/module
+/// slice, so rendering and hit-testing can use the same source collection.
+pub fn layout_modules_with_priority(
+    widths: &[u32],
+    alignments: &[Alignment],
+    priorities: &[u8],
+    left: i32,
+    right: i32,
+    gap: u32,
+) -> Option<Vec<ModulePlacement>> {
+    if widths.len() != alignments.len() || widths.len() != priorities.len() || right < left {
+        return None;
+    }
+
+    let mut retained: Vec<usize> = (0..widths.len()).collect();
+    loop {
+        let retained_widths: Vec<u32> = retained.iter().map(|&index| widths[index]).collect();
+        let retained_alignments: Vec<Alignment> = retained.iter().map(|&index| alignments[index]).collect();
+        if let Some(placements) = layout_modules(
+            &retained_widths, &retained_alignments, left, right, gap,
+        ) {
+            let mut mapped: Vec<ModulePlacement> = placements.into_iter().map(|placement| {
+                ModulePlacement {
+                    index: retained[placement.index],
+                    x: placement.x,
+                    width: placement.width,
+                }
+            }).collect();
+            mapped.sort_by_key(|placement| placement.index);
+            return Some(mapped);
+        }
+
+        if retained.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut drop_at = 0usize;
+        for position in 1..retained.len() {
+            let candidate = retained[position];
+            let current = retained[drop_at];
+            if priorities[candidate] < priorities[current]
+                || (priorities[candidate] == priorities[current] && candidate > current)
+            {
+                drop_at = position;
+            }
+        }
+        retained.remove(drop_at);
+    }
+}
+
 /// Edit this list to configure the bar's modules, their icons, placement and
 /// refresh intervals. Script examples use absolute executable paths and argv.
 pub const MODULES: &[ModuleSpec] = &[
-    ModuleSpec { enabled: true, name: "cpu", icon: "CPU", order: 10, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, warning_at: Some(70), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
-    ModuleSpec { enabled: true, name: "memory", icon: "MEM", order: 20, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, warning_at: Some(75), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
-    ModuleSpec { enabled: true, name: "battery", icon: "BAT", order: 30, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, warning_at: Some(30), critical_at: Some(15), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::LowerIsWorse, click: None },
-    ModuleSpec { enabled: true, name: "network", icon: "NET", order: 40, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Network { interface: None }, foreground: 0x5fafff, background: 0x202020, warning_at: None, critical_at: None, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "cpu", icon: "CPU", order: 10, priority: 20, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, warning_at: Some(70), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "memory", icon: "MEM", order: 20, priority: 30, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, warning_at: Some(75), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "battery", icon: "BAT", order: 30, priority: 100, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, warning_at: Some(30), critical_at: Some(15), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::LowerIsWorse, click: None },
+    ModuleSpec { enabled: true, name: "network", icon: "NET", order: 40, priority: 70, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Network { interface: None }, foreground: 0x5fafff, background: 0x202020, warning_at: None, critical_at: None, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
     // Example script module with a custom click action (no shell):
-    // ModuleSpec { enabled: true, name: "volume", icon: "VOL", order: 50, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(3),
+    // ModuleSpec { enabled: true, name: "volume", icon: "VOL", order: 50, priority: 50, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(3),
     //     kind: ModuleKind::Script { argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout_ms: 700 },
     //     foreground: 0xffffff, background: 0x303030,
     //     warning_at: None, critical_at: None, warning_foreground: 0xffd75f,
@@ -253,6 +309,7 @@ pub fn decode_modules(wire: &str) -> Option<Vec<ModuleValue>> {
         values.push(ModuleValue {
             name: spec.name,
             text,
+            priority: spec.priority,
             alignment: spec.alignment,
             foreground: module_foreground(spec, metric) & 0x00ff_ffff,
             background: spec.background & 0x00ff_ffff,
@@ -352,6 +409,7 @@ impl Sampler {
             Some(ModuleValue {
                 name: module.name,
                 text: value.clone(),
+                priority: module.priority,
                 alignment: module.alignment,
                 foreground: module_foreground(module, self.last_metrics[index]) & 0x00ff_ffff,
                 background: module.background & 0x00ff_ffff,
@@ -591,9 +649,9 @@ mod tests {
     #[test]
     fn configured_module_sort_uses_alignment_then_order() {
         let mut values = vec![
-            ModuleValue { name: "network", text: "NET".into(), alignment: Alignment::Right, foreground: 0, background: 0, click: None },
-            ModuleValue { name: "battery", text: "BAT".into(), alignment: Alignment::Right, foreground: 0, background: 0, click: None },
-            ModuleValue { name: "cpu", text: "CPU".into(), alignment: Alignment::Right, foreground: 0, background: 0, click: None },
+            ModuleValue { name: "network", text: "NET".into(), priority: 70, alignment: Alignment::Right, foreground: 0, background: 0, click: None },
+            ModuleValue { name: "battery", text: "BAT".into(), priority: 100, alignment: Alignment::Right, foreground: 0, background: 0, click: None },
+            ModuleValue { name: "cpu", text: "CPU".into(), priority: 20, alignment: Alignment::Right, foreground: 0, background: 0, click: None },
         ];
         sort_configured_modules(&mut values);
         assert_eq!(values.iter().map(|value| value.name).collect::<Vec<_>>(), vec!["cpu", "battery", "network"]);
@@ -634,6 +692,52 @@ mod tests {
         assert_eq!(sanitize_display_value("  café  \n 世界  "), "café 世界");
     }
 
+
+    #[test]
+    fn priority_overflow_hides_low_priority_modules_first_and_restores_them() {
+        let widths = [40, 40, 40];
+        let alignments = [Alignment::Right, Alignment::Right, Alignment::Right];
+        let priorities = [20, 70, 100]; // CPU, network, battery
+
+        let narrow = layout_modules_with_priority(&widths, &alignments, &priorities, 0, 90, 4).unwrap();
+        assert_eq!(narrow.iter().map(|p| p.index).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(narrow[0].x, 6);
+        assert_eq!(narrow[1].x, 50);
+
+        let wide = layout_modules_with_priority(&widths, &alignments, &priorities, 0, 140, 4).unwrap();
+        assert_eq!(wide.iter().map(|p| p.index).collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn priority_hidden_modules_have_no_click_hitbox() {
+        let cpu_click = ModuleClick { button: 1, modifiers: 0, action: Action::Volume };
+        let battery_click = ModuleClick { button: 1, modifiers: 0, action: Action::Battery };
+        let modules = [
+            ModuleValue { name: "cpu", text: "CPU".into(), priority: 10, alignment: Alignment::Right, foreground: 0, background: 0, click: Some(cpu_click) },
+            ModuleValue { name: "battery", text: "BAT".into(), priority: 100, alignment: Alignment::Right, foreground: 0, background: 0, click: Some(battery_click) },
+        ];
+        let widths = [60, 60];
+        let alignments = [Alignment::Right, Alignment::Right];
+        let priorities = [10, 100];
+        let placements = layout_modules_with_priority(&widths, &alignments, &priorities, 0, 70, 4).unwrap();
+        assert_eq!(placements.iter().map(|p| p.index).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(module_click_at(&modules, &placements, 10, 1, 0), Some(battery_click));
+        assert_eq!(module_click_at(&modules, &placements, 20, 1, 0), Some(battery_click));
+    }
+
+    #[test]
+    fn priority_overflow_preserves_earlier_module_on_equal_priority() {
+        let widths = [50, 50, 50];
+        let alignments = [Alignment::Left, Alignment::Left, Alignment::Left];
+        let priorities = [10, 10, 10];
+        let placements = layout_modules_with_priority(&widths, &alignments, &priorities, 0, 105, 4).unwrap();
+        assert_eq!(placements.iter().map(|p| p.index).collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    #[test]
+    fn priority_layout_rejects_mismatched_priority_slice() {
+        assert_eq!(layout_modules_with_priority(&[10], &[Alignment::Left], &[], 0, 20, 0), None);
+    }
 
     #[test]
     fn module_layout_keeps_centered_and_right_groups_disjoint() {
@@ -691,6 +795,7 @@ mod tests {
         let module = ModuleValue {
             name: "test",
             text: "TEST".into(),
+            priority: 50,
             alignment: Alignment::Left,
             foreground: 0xffffff,
             background: 0,
@@ -726,7 +831,7 @@ mod tests {
     fn module_click_dispatch_requires_exact_button_and_modifiers() {
         let click = ModuleClick { button: 1, modifiers: 4, action: Action::Spawn(&["/usr/bin/true"]) };
         let modules = [ModuleValue {
-            name: "test", text: "test".into(), alignment: Alignment::Left,
+            name: "test", text: "test".into(), priority: 50, alignment: Alignment::Left,
             foreground: 0xffffff, background: 0, click: Some(click),
         }];
         let placements = [ModulePlacement { index: 0, x: 20, width: 30 }];
@@ -740,7 +845,7 @@ mod tests {
     #[test]
     fn module_click_dispatch_rejects_stale_or_out_of_range_indices() {
         let modules = [ModuleValue {
-            name: "test", text: "test".into(), alignment: Alignment::Left,
+            name: "test", text: "test".into(), priority: 50, alignment: Alignment::Left,
             foreground: 0xffffff, background: 0,
             click: Some(ModuleClick { button: 1, modifiers: 0, action: Action::Spawn(&["/usr/bin/true"]) }),
         }];
@@ -751,7 +856,7 @@ mod tests {
     #[test]
     fn structured_wire_round_trips_configured_module_style() {
         let source = ModuleValue {
-            name: MODULES[0].name, text: "CPU 42%".into(),
+            name: MODULES[0].name, text: "CPU 42%".into(), priority: MODULES[0].priority,
             alignment: MODULES[0].alignment, foreground: MODULES[0].foreground,
             background: MODULES[0].background, click: MODULES[0].click,
         };
