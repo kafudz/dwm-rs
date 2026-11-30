@@ -52,3 +52,17 @@ This source change has not been compiled or test-run in this environment
 because `cargo`, `rustc`, and `rustfmt` are unavailable. Run `cargo fmt --check`,
 `cargo test --all-features`, and `cargo build --release` with Rust 1.82+ before
 deploying. Treat this archive as a release candidate, not a certified release.
+
+## Latest interaction-foundation increment
+
+- Added `module_at_x()`, a shared half-open rectangle hit-test helper. It maps a
+  pointer coordinate to the exact module index from `layout_modules()` output;
+  adjacent segments cannot both own a boundary pixel.
+- Added `module_click_argv()`, which resolves a binding only when both the X11
+  button number and modifier mask match exactly. It returns a literal argv
+  vector, never a shell string.
+- Added regression tests for rectangle boundaries, gaps, out-of-range pointer
+  coordinates, and exact button/modifier matching.
+
+These helpers are unit-testable foundations. They are not yet wired into
+`event.rs` or the live bar renderer; the limitations above still apply.

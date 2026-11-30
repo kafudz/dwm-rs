@@ -70,6 +70,32 @@ pub struct ModulePlacement {
     pub width: u32,
 }
 
+/// Return the module whose rendered rectangle contains `x`.
+///
+/// The caller must pass the same placements used by the renderer. Rectangles
+/// are half-open (`[x, x + width)`), matching X11 pointer coordinates and
+/// preventing adjacent modules from both claiming a boundary pixel.
+pub fn module_at_x(placements: &[ModulePlacement], x: i32) -> Option<usize> {
+    placements.iter().find_map(|placement| {
+        let end = placement.x.saturating_add(placement.width.min(i32::MAX as u32) as i32);
+        (x >= placement.x && x < end).then_some(placement.index)
+    })
+}
+
+/// Resolve a module's click binding for an X11 button and modifier mask.
+///
+/// Returning argv rather than a shell command keeps dispatch compatible with
+/// `Command::new(...).args(...)` and prevents shell interpretation.
+pub fn module_click_argv<'a>(
+    module: &'a ModuleValue,
+    button: u8,
+    modifiers: u16,
+) -> Option<&'a [&'static str]> {
+    module.click
+        .filter(|binding| binding.button == button && binding.modifiers == modifiers)
+        .map(|binding| binding.argv)
+}
+
 /// Lay out three independent groups inside `[left, right)`. Center modules are
 /// centered as a group; side groups retain their natural order. If the groups
 /// cannot fit, return no placements rather than creating overlapping hitboxes.
@@ -370,6 +396,37 @@ mod tests {
     #[test]
     fn module_layout_rejects_invalid_bounds() {
         assert_eq!(layout_modules(&[10], &[Alignment::Left], 10, 9, 0), None);
+    }
+
+    #[test]
+    fn module_hit_testing_uses_half_open_rendered_rectangles() {
+        let placements = [
+            ModulePlacement { index: 2, x: 10, width: 20 },
+            ModulePlacement { index: 0, x: 35, width: 12 },
+        ];
+        assert_eq!(module_at_x(&placements, 9), None);
+        assert_eq!(module_at_x(&placements, 10), Some(2));
+        assert_eq!(module_at_x(&placements, 29), Some(2));
+        assert_eq!(module_at_x(&placements, 30), None);
+        assert_eq!(module_at_x(&placements, 35), Some(0));
+        assert_eq!(module_at_x(&placements, 47), None);
+    }
+
+    #[test]
+    fn module_click_binding_requires_exact_button_and_modifiers() {
+        static CLICK_ARGV: &[&str] = &["/usr/bin/notify-send", "module clicked"];
+        let module = ModuleValue {
+            name: "test",
+            text: "TEST".into(),
+            alignment: Alignment::Left,
+            foreground: 0xffffff,
+            background: 0,
+            click: Some(ModuleClick { button: 1, modifiers: 4, argv: CLICK_ARGV }),
+        };
+        assert_eq!(module_click_argv(&module, 1, 4), Some(CLICK_ARGV));
+        assert_eq!(module_click_argv(&module, 1, 0), None);
+        assert_eq!(module_click_argv(&module, 3, 4), None);
+        assert_eq!(module_click_argv(&module, 3, 0), None);
     }
 
     #[test]
