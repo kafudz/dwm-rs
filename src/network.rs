@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitStatus, Output as ProcessOutput, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -314,6 +314,8 @@ pub struct StatusIconOptions {
     pub glyph: Option<&'static str>,
     /// Optional short text rendered immediately to the right of the glyph.
     pub label: Option<&'static str>,
+    /// Show the live value after the optional label.
+    pub show_value: bool,
     pub foreground: u32,
     pub warning_foreground: u32,
     pub critical_foreground: u32,
@@ -326,13 +328,13 @@ pub struct StatusIconOptions {
 /// established mouse-binding behavior.
 pub const STATUS_ICON_CONFIG: [StatusIconOptions; 4] = [
     // Network
-    StatusIconOptions { enabled: true, glyph: None, label: Some("NET"), foreground: 0x5fafff, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
+    StatusIconOptions { enabled: true, glyph: None, label: Some("NET"), show_value: true, foreground: 0x5fafff, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
     // Volume
-    StatusIconOptions { enabled: true, glyph: None, label: Some("VOL"), foreground: 0xd7d7d7, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
+    StatusIconOptions { enabled: true, glyph: None, label: Some("VOL"), show_value: true, foreground: 0xd7d7d7, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
     // Battery
-    StatusIconOptions { enabled: true, glyph: None, label: Some("BAT"), foreground: 0xd7af5f, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
+    StatusIconOptions { enabled: true, glyph: None, label: Some("BAT"), show_value: true, foreground: 0xd7af5f, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
     // Bluetooth
-    StatusIconOptions { enabled: true, glyph: None, label: Some("BT"), foreground: 0x87afff, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
+    StatusIconOptions { enabled: true, glyph: None, label: Some("BT"), show_value: true, foreground: 0x87afff, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, healthy_foreground: 0x00d7af, muted_foreground: 0x808080 },
 ];
 
 const fn status_icon_config(kind: StatusIcon) -> &'static StatusIconOptions {
@@ -348,6 +350,11 @@ pub fn status_icon_label(kind: StatusIcon) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+pub fn status_icon_value_enabled(kind: StatusIcon) -> bool {
+    let options = status_icon_config(kind);
+    options.enabled && options.show_value
 }
 
 fn single_glyph(value: Option<&str>) -> Option<char> {
@@ -870,6 +877,165 @@ fn set_brightness(percent: u32) -> bool {
         ACTION_COMMAND_TIMEOUT,
     )
     .is_ok_and(|status| status.success())
+}
+
+/// Values shown beside the compact status icons. The order is fixed to the
+/// `StatusIcon` discriminants so rendering and hit-testing share one source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusValues {
+    pub network: Option<String>,
+    pub volume: Option<String>,
+    pub battery: Option<String>,
+    pub bluetooth: Option<String>,
+}
+
+impl StatusValues {
+    pub fn get(&self, kind: StatusIcon) -> Option<&str> {
+        match kind {
+            StatusIcon::Network => self.network.as_deref(),
+            StatusIcon::Volume => self.volume.as_deref(),
+            StatusIcon::Battery => self.battery.as_deref(),
+            StatusIcon::Bluetooth => self.bluetooth.as_deref(),
+        }
+    }
+}
+
+const STATUS_VALUES_PREFIX: &str = "@dwm-status-values-v1\n";
+
+fn clean_status_value(value: &str) -> String {
+    value.chars().filter(|c| !c.is_control()).take(28).collect()
+}
+
+pub fn encode_status_values(values: &StatusValues) -> String {
+    let mut out = String::from(STATUS_VALUES_PREFIX);
+    for (key, value) in [
+        ('N', values.network.as_deref()),
+        ('V', values.volume.as_deref()),
+        ('B', values.battery.as_deref()),
+        ('T', values.bluetooth.as_deref()),
+    ] {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            out.push(key);
+            out.push('\t');
+            out.push_str(&clean_status_value(value));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub fn decode_status_values(text: &str) -> StatusValues {
+    let mut values = StatusValues::default();
+    let Some(body) = text.strip_prefix(STATUS_VALUES_PREFIX) else { return values; };
+    for line in body.lines() {
+        let Some((key, value)) = line.split_once('\t') else { continue; };
+        let value = clean_status_value(value);
+        if value.is_empty() { continue; }
+        match key {
+            "N" => values.network = Some(value),
+            "V" => values.volume = Some(value),
+            "B" => values.battery = Some(value),
+            "T" => values.bluetooth = Some(value),
+            _ => {}
+        }
+    }
+    values
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NetworkCounters {
+    at: Instant,
+    rx: u64,
+    tx: u64,
+}
+
+static NETWORK_COUNTERS: Mutex<Option<NetworkCounters>> = Mutex::new(None);
+
+pub fn parse_network_counters(text: &str) -> Option<(u64, u64)> {
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    let mut found = false;
+    for line in text.lines().skip(2) {
+        let Some((name, counters)) = line.split_once(':') else { continue; };
+        let name = name.trim();
+        if name.is_empty() || name == "lo" { continue; }
+        let fields: Vec<u64> = counters.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        if fields.len() < 9 { continue; }
+        rx = rx.saturating_add(fields[0]);
+        tx = tx.saturating_add(fields[8]);
+        found = true;
+    }
+    found.then_some((rx, tx))
+}
+
+fn format_rate(bytes_per_sec: u64) -> String {
+    const K: f64 = 1024.0;
+    let rate = bytes_per_sec as f64;
+    if rate >= K * K { format!("{:.1}M", rate / (K * K)) }
+    else if rate >= K { format!("{:.0}K", rate / K) }
+    else { format!("{}B", bytes_per_sec) }
+}
+
+fn read_network_rate() -> Option<String> {
+    let text = fs::read_to_string("/proc/net/dev").ok()?;
+    let (rx, tx) = parse_network_counters(&text)?;
+    let now = Instant::now();
+    let mut previous = NETWORK_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let current = NetworkCounters { at: now, rx, tx };
+    let result = (*previous).and_then(|old| {
+        let elapsed = now.duration_since(old.at).as_secs_f64();
+        if elapsed <= 0.0 || rx < old.rx || tx < old.tx { return None; }
+        let down = ((rx - old.rx) as f64 / elapsed) as u64;
+        let up = ((tx - old.tx) as f64 / elapsed) as u64;
+        Some(format!("↓{} ↑{}", format_rate(down), format_rate(up)))
+    });
+    *previous = Some(current);
+    result
+}
+
+/// Collect compact values on the status worker, never on the X11 event loop.
+pub fn status_values_text() -> String {
+    let mut values = StatusValues::default();
+    values.network = read_network_rate().or_else(|| {
+        let icon = sysfs_summary();
+        (icon != ICON_OFFLINE).then(|| "Online".to_owned())
+    });
+    values.volume = read_volume().map(|v| if v.muted { "Muted".to_owned() } else { format!("{}%", v.percent) });
+    values.battery = read_battery().map(|b| format!("{}%{}", b.percent, if b.charging { "+" } else { "" }));
+    values.bluetooth = bluetooth::read_bar_device_name().or_else(|| {
+        bluetooth::read_bar_status().map(|status| match status {
+            bluetooth::BarStatus::PoweredOff => "Off".to_owned(),
+            bluetooth::BarStatus::Idle => "On".to_owned(),
+            bluetooth::BarStatus::Connected => "Connected".to_owned(),
+        })
+    });
+    encode_status_values(&values)
+}
+
+const STATUS_SNAPSHOT_PREFIX: &str = "@dwm-status-snapshot-v1\n";
+
+pub fn encode_status_snapshot(icons: &str, values_wire: &str) -> String {
+    let mut out = String::from(STATUS_SNAPSHOT_PREFIX);
+    out.push_str(icons);
+    out.push('\n');
+    out.push_str(values_wire);
+    out
+}
+
+pub fn decode_status_snapshot(text: &str) -> (String, StatusValues) {
+    let Some(body) = text.strip_prefix(STATUS_SNAPSHOT_PREFIX) else {
+        return (text.to_owned(), StatusValues::default());
+    };
+    let Some((icons, values)) = body.split_once('\n') else {
+        return (body.to_owned(), StatusValues::default());
+    };
+    (icons.to_owned(), decode_status_values(values))
+}
+
+pub fn status_snapshot_text() -> String {
+    let icons = status_text();
+    let values = status_values_text();
+    encode_status_snapshot(&icons, &values)
 }
 
 pub fn status_text() -> String {
@@ -3673,6 +3839,42 @@ mod process_tests {
     use std::io::ErrorKind;
     use std::process::Command;
     use std::time::Duration;
+
+    #[test]
+    fn status_values_wire_round_trips_and_sanitizes_control_text() {
+        let values = super::StatusValues {
+            network: Some("↓1.2M ↑250K".to_owned()),
+            volume: Some("65%".to_owned()),
+            battery: Some("82%⚡".to_owned()),
+            bluetooth: Some("Headphones\nConnected".to_owned()),
+        };
+        let encoded = super::encode_status_values(&values);
+        let decoded = super::decode_status_values(&encoded);
+        assert_eq!(decoded.network.as_deref(), Some("↓1.2M ↑250K"));
+        assert_eq!(decoded.volume.as_deref(), Some("65%"));
+        assert_eq!(decoded.battery.as_deref(), Some("82%⚡"));
+        assert_eq!(decoded.bluetooth.as_deref(), Some("HeadphonesConnected"));
+    }
+
+    #[test]
+    fn network_counter_parser_ignores_loopback_and_reads_rx_tx_bytes() {
+        let sample = "Inter-| Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n lo: 999 1 0 0 0 0 0 0 888 1 0 0 0 0 0 0\n eth0: 1000 2 0 0 0 0 0 0 2000 3 0 0 0 0 0 0\n wlan0: 3000 4 0 0 0 0 0 0 4000 5 0 0 0 0 0 0\n";
+        assert_eq!(super::parse_network_counters(sample), Some((4000, 6000)));
+        assert_eq!(super::parse_network_counters("header\nheader\n lo: 1 2 3\n"), None);
+    }
+
+    #[test]
+    fn status_snapshot_keeps_legacy_icon_text_compatible() {
+        let wire = super::encode_status_snapshot("abc", &super::encode_status_values(&super::StatusValues {
+            volume: Some("50%".to_owned()), ..Default::default()
+        }));
+        let (icons, values) = super::decode_status_snapshot(&wire);
+        assert_eq!(icons, "abc");
+        assert_eq!(values.volume.as_deref(), Some("50%"));
+        let (legacy, empty) = super::decode_status_snapshot("legacy-icons");
+        assert_eq!(legacy, "legacy-icons");
+        assert_eq!(empty, super::StatusValues::default());
+    }
 
     #[test]
     fn status_icons_use_stateful_foreground_colors() {

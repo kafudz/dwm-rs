@@ -119,3 +119,8 @@ Bluetooth. Mouse actions are configured separately in `DEFAULT_CONFIG.buttons`
 in `src/config.rs`, so popup behavior remains stable when appearance changes.
 Label widths are measured by the same font renderer used to draw them, and each
 label shares its icon's popup hitbox.
+
+Status icons also support live values. In `STATUS_ICON_CONFIG`, set
+`show_value: false` for any icon to hide its live value while retaining its
+icon and optional label. The cluster automatically falls back to icon/label
+mode on narrow bars.

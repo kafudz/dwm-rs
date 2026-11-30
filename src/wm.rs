@@ -29,6 +29,7 @@ use crate::event;
 use crate::keys::{Action, KeyMap, MenuMode, CLEANMASK, LOCK, MOD2};
 use crate::layout::{self, LayoutKind};
 use crate::monitor::Monitor;
+use crate::network::{decode_status_snapshot, StatusValues};
 use crate::modules::{decode_modules, ModuleValue};
 use crate::network::{status_icon_kind, StatusIcon};
 use crate::rules;
@@ -186,6 +187,10 @@ pub struct Wm {
     /// right of the systray and left of the status area; published by the ticker
     /// thread, empty until the first poll.
     pub network_text: String,
+    /// Latest dynamic values paired with the status-icon glyphs.
+    pub status_values: StatusValues,
+    /// Raw property value, used to suppress duplicate X11 notifications.
+    network_snapshot_text: String,
     /// Raw ticker property, retained to detect updates and support older WMs.
     system_text: String,
     /// Structured module values used by the native bar renderer and hit tester.
@@ -236,6 +241,9 @@ impl Wm {
         let initial_system_text = atoms
             .get_text_opt(&conn, root, atoms.system_status)
             .unwrap_or_default();
+        let initial_network_snapshot_text = initial_network_text.clone();
+        let (initial_network_text, initial_status_values) =
+            decode_status_snapshot(&initial_network_text);
 
         // Upstream `setup()` gives the root window a left_ptr cursor; without
         // one the pointer can be invisible. The core "cursor" font needs no
@@ -361,6 +369,8 @@ impl Wm {
             caps_lock,
             clock_text: crate::clock::clock_text(caps_lock),
             network_text: initial_network_text,
+            status_values: initial_status_values,
+            network_snapshot_text: initial_network_snapshot_text,
             system_modules: decode_modules(&initial_system_text).unwrap_or_default(),
             system_text: initial_system_text,
         };
@@ -1948,6 +1958,7 @@ impl Wm {
             is_selected,
             &self.clock_text,
             &self.network_text,
+            &self.status_values,
             network_span,
             active_popup,
         );
@@ -2257,7 +2268,7 @@ impl Wm {
             return None;
         }
         let status_x = self.status_x(mon_idx)?;
-        self.bar.network_span(status_x, &self.network_text)
+        self.bar.network_span(status_x, &self.network_text, &self.status_values)
     }
 
     /// Box `(x, width)` of the Caps Lock icon on monitor `mon_idx`: leftmost of
@@ -2312,13 +2323,13 @@ impl Wm {
             .chars()
             .filter(|c| !c.is_whitespace())
             .position(|c| status_icon_kind(c) == Some(kind))?;
-        self.bar.status_icon_span(span, &self.network_text, index)
+        self.bar.status_icon_span(span, &self.network_text, &self.status_values, index)
     }
 
     /// The status icon under bar x coordinate `x` on monitor `mon_idx`.
     pub fn status_icon_at(&self, mon_idx: usize, x: i32) -> Option<StatusIcon> {
         let span = self.network_span(mon_idx)?;
-        let index = self.bar.status_icon_index_at(span, &self.network_text, x)?;
+        let index = self.bar.status_icon_index_at(span, &self.network_text, &self.status_values, x)?;
         self.network_text
             .chars()
             .filter(|c| !c.is_whitespace())
@@ -2408,16 +2419,16 @@ impl Wm {
             .atoms
             .get_text_opt(&self.conn, self.root, self.atoms.network_status)
             .unwrap_or_default();
-        if text == self.network_text {
-            // A previous tray manager may still own the selection for a short
-            // time while the old WM connection is being torn down by exec.
-            // The ticker heartbeat gives us another chance to acquire it.
+        if text == self.network_snapshot_text {
             if self.systray.as_ref().is_some_and(|tray| tray.failed) {
                 self.refresh_systray().ok();
             }
             return;
         }
-        self.network_text = text;
+        let (icons, values) = decode_status_snapshot(&text);
+        self.network_snapshot_text = text;
+        self.network_text = icons;
+        self.status_values = values;
         self.refresh_systray().ok();
         self.draw_all_bars();
     }

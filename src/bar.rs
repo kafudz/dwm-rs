@@ -34,7 +34,7 @@ use crate::config::Config;
 use crate::font::{dpi_scale, FontSet};
 use crate::monitor::Monitor;
 use crate::modules::{layout_modules, Alignment, ModulePlacement, ModuleValue};
-use crate::network::{status_icon_foreground, status_icon_kind, status_icon_label, StatusIcon};
+use crate::network::{status_icon_foreground, status_icon_kind, status_icon_label, status_icon_value_enabled, StatusIcon, StatusValues};
 
 /// `WM_CLASS` advertised by every bar window, identical to upstream's so
 /// scripts and rules that match the bar keep working.
@@ -54,6 +54,8 @@ const STATUS_ICON_LEFT_PAD: u32 = 2;
 const STATUS_ICON_RIGHT_PAD: u32 = 15;
 /// Gap between a status glyph and its optional text label, at 96 DPI.
 const STATUS_ICON_LABEL_GAP: u32 = 4;
+/// Space between the optional category label and its live value.
+const STATUS_ICON_VALUE_GAP: u32 = 5;
 /// Accent line drawn at the top of the bar above the active popup icon.
 const POPUP_OVERLINE_HEIGHT: u32 = 2;
 /// Vertical inset of that accent line; it hugs the bar's top edge.
@@ -424,60 +426,72 @@ impl Bar {
         Some(self.status_icon_prefix_spans(network_span, status_x).1)
     }
 
-    /// Widths of the status cells in display order. A cell includes its icon
-    /// square and, when configured, the measured label plus its inner gap.
-    fn status_icon_cell_widths(&self, text: &str) -> Vec<u32> {
+    /// Widths of status cells. Values are hidden as a group in compact mode,
+    /// ensuring a narrow bar never clips half of a throughput/battery label.
+    fn status_icon_cell_widths(&self, text: &str, values: &StatusValues, show_values: bool) -> Vec<u32> {
         let icon_width = self.status_icon_box();
         let label_gap = self.scaled_px(STATUS_ICON_LABEL_GAP);
+        let value_gap = self.scaled_px(STATUS_ICON_VALUE_GAP);
         text.chars().filter(|c| !c.is_whitespace()).map(|c| {
-            let label_width = status_icon_kind(c)
-                .and_then(status_icon_label)
-                .map(|label| self.font.text_width(label))
-                .unwrap_or(0);
-            icon_width.saturating_add(if label_width > 0 { label_gap } else { 0 })
+            let kind = status_icon_kind(c);
+            let label_width = kind.and_then(status_icon_label)
+                .map(|label| self.font.text_width(label)).unwrap_or(0);
+            let value_width = if show_values {
+                kind.filter(|kind| status_icon_value_enabled(*kind))
+                    .and_then(|kind| values.get(kind))
+                    .map(|value| self.font.text_width(value)).unwrap_or(0)
+            } else { 0 };
+            icon_width
+                .saturating_add(if label_width > 0 { label_gap } else { 0 })
                 .saturating_add(label_width)
+                .saturating_add(if value_width > 0 { value_gap } else { 0 })
+                .saturating_add(value_width)
         }).collect()
     }
 
-    /// Width of the compact status cluster, including optional text labels.
-    pub fn status_icons_width(&self, text: &str) -> u32 {
-        if !cfg!(feature = "text") {
-            return 0;
-        }
-        let widths = self.status_icon_cell_widths(text);
-        let content = status_icons_width_for(&widths, self.status_icon_gap());
-        if content == 0 {
-            0
-        } else {
-            content.saturating_add(self.status_icon_left_pad())
-                .saturating_add(self.status_icon_right_pad())
+    fn status_icons_content_width(&self, text: &str, values: &StatusValues, show_values: bool) -> u32 {
+        status_icons_width_for(&self.status_icon_cell_widths(text, values, show_values), self.status_icon_gap())
+    }
+
+    /// Width of the full status cluster including configured labels and values.
+    pub fn status_icons_width(&self, text: &str, values: &StatusValues) -> u32 {
+        if !cfg!(feature = "text") { return 0; }
+        let content = self.status_icons_content_width(text, values, true);
+        if content == 0 { 0 } else {
+            content.saturating_add(self.status_icon_left_pad()).saturating_add(self.status_icon_right_pad())
         }
     }
 
-    /// Right-aligned span `(x, width)` of the status cluster.
-    pub fn network_span(&self, right: i32, text: &str) -> Option<(i32, u32)> {
-        let width = self.status_icons_width(text);
-        if width == 0 {
-            return None;
+    fn compact_status_icons_width(&self, text: &str, values: &StatusValues) -> u32 {
+        let content = self.status_icons_content_width(text, values, false);
+        if content == 0 { 0 } else {
+            content.saturating_add(self.status_icon_left_pad()).saturating_add(self.status_icon_right_pad())
         }
+    }
+
+    /// Right-aligned span. Dynamic values are automatically omitted when the
+    /// full cluster would collide with the bar's left-hand content.
+    pub fn network_span(&self, right: i32, text: &str, values: &StatusValues) -> Option<(i32, u32)> {
+        let available = right.max(0) as u32;
+        let full = self.status_icons_width(text, values);
+        let width = if full <= available { full } else { self.compact_status_icons_width(text, values) };
         let x = right.saturating_sub(width as i32);
-        (x >= 0).then_some((x, width))
+        (width > 0 && x >= 0).then_some((x, width))
     }
 
-    /// Box `(x, width)` of the `index`-th status cell, including its label.
-    pub fn status_icon_span(
-        &self,
-        span: (i32, u32),
-        text: &str,
-        index: usize,
-    ) -> Option<(i32, u32)> {
-        let widths = self.status_icon_cell_widths(text);
+    /// Box `(x, width)` of the `index`-th status cell, including its value when
+    /// the full value-bearing cluster fits in the rendered span.
+    pub fn status_icon_span(&self, span: (i32, u32), text: &str, values: &StatusValues, index: usize) -> Option<(i32, u32)> {
+        let show_values = self.status_icons_width(text, values) <= span.1;
+        let widths = self.status_icon_cell_widths(text, values, show_values);
         icon_span_for(span, index, &widths, self.status_icon_gap(), self.status_icon_left_pad())
     }
 
-    /// Index of the status cell nearest to `x`; labels share their icon's target.
-    pub fn status_icon_index_at(&self, span: (i32, u32), text: &str, x: i32) -> Option<usize> {
-        let widths = self.status_icon_cell_widths(text);
+    /// Index of the status cell nearest to `x`; labels and values share the
+    /// icon's click target.
+    pub fn status_icon_index_at(&self, span: (i32, u32), text: &str, values: &StatusValues, x: i32) -> Option<usize> {
+        let show_values = self.status_icons_width(text, values) <= span.1;
+        let widths = self.status_icon_cell_widths(text, values, show_values);
         icon_index_at(span, x, &widths, self.status_icon_gap(), self.status_icon_left_pad())
     }
 
@@ -491,11 +505,15 @@ impl Bar {
         height: u32,
         x: i32,
         text: &str,
+        values: &StatusValues,
+        span_width: u32,
         fg: u32,
     ) {
+        let show_values = self.status_icons_width(text, values) <= span_width;
         let box_w = self.status_icon_box();
         let gap = self.status_icon_gap();
         let label_gap = self.scaled_px(STATUS_ICON_LABEL_GAP);
+        let value_gap = self.scaled_px(STATUS_ICON_VALUE_GAP);
         let y = bar_icon_y(height, box_w);
         let mut cx = x.saturating_add(self.status_icon_left_pad() as i32);
         let mut first = true;
@@ -523,6 +541,20 @@ impl Bar {
                 }
             } else {
                 cx = cx.saturating_add(box_w as i32);
+            }
+            if show_values {
+                if let Some(value) = status_icon_kind(c)
+                    .filter(|kind| status_icon_value_enabled(*kind))
+                    .and_then(|kind| values.get(kind)) {
+                    let value_width = self.font.text_width(value);
+                    if value_width > 0 {
+                        let value_x = cx.saturating_add(value_gap as i32);
+                        self.font.draw_text(
+                            pixels, width, height, value_x, 0, value_width, self.lrpad() / 2, value, icon_fg,
+                        );
+                        cx = value_x.saturating_add(value_width as i32);
+                    }
+                }
             }
             first = false;
         }
@@ -615,6 +647,7 @@ impl Bar {
         is_selected: bool,
         clock_text: &str,
         network_text: &str,
+        status_values: &StatusValues,
         network_span: Option<(i32, u32)>,
         active_popup: Option<PopupAnchor>,
     ) -> Result<()> {
@@ -797,10 +830,10 @@ impl Bar {
         let net = network_span.filter(|&(nx, _)| nx >= x);
         let network_left = net.map(|(nx, nw)| {
             FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
-            self.draw_status_icons(&mut pixels, width, height, nx, network_text, c.norm_fg);
+            self.draw_status_icons(&mut pixels, width, height, nx, network_text, status_values, nw, c.norm_fg);
             if let Some(PopupAnchor::Status(icon)) = active_popup {
                 if let Some(index) = status_icon_index_for(network_text, icon) {
-                    overline = self.status_icon_span((nx, nw), network_text, index);
+                    overline = self.status_icon_span((nx, nw), network_text, status_values, index);
                 }
             }
             right_limit = right_limit.min(nx);

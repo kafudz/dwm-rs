@@ -100,3 +100,21 @@ so they cannot be reintroduced by an external X11 property writer.
 - The inner icon-to-label gap is DPI-scaled; inter-icon spacing and right-side
   padding retain their existing behavior.
 - Added regression coverage for variable-width cells and labelled hitboxes.
+
+## Live status values
+
+- Added dynamic network throughput (`↓` receive / `↑` transmit), volume
+  percentage, battery percentage/charging indicator, and connected Bluetooth
+  device name beside the existing status icons.
+- Added a versioned private X11 status snapshot format while retaining support
+  for legacy icon-only root-property values.
+- Values are sampled on the background status worker, not the X11 event loop.
+- Rendering, right alignment, popup overlines, and click hitboxes share the
+  same measured variable-width cells.
+- Added automatic compact mode: live values are hidden as a group when the full
+  cluster would overlap the bar's left-hand content.
+- Added tests for `/proc/net/dev` counter parsing, status-value sanitization,
+  wire round-trips, and legacy snapshot compatibility.
+
+Validation: ZIP integrity can be checked locally; Rust compilation and tests
+must be run with the project's pinned toolchain.

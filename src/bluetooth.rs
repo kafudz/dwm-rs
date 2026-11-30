@@ -229,6 +229,16 @@ fn bluetoothctl(args: &[&str]) -> Option<String> {
 /// Cheap status probe for the always-on bar. `devices Connected` avoids the
 /// per-device `info` calls used by the full popup and therefore keeps the
 /// five-second status refresh bounded to two short BlueZ commands.
+/// Return the first connected device's friendly name for the compact bar.
+/// This remains a bounded BlueZ query and is called only by the background status worker.
+pub fn read_bar_device_name() -> Option<String> {
+    let text = bluetoothctl(&["devices", "Connected"])?;
+    parse_device_list(&text).into_iter().next().map(|(_, name)| {
+        let name = name.chars().filter(|c| !c.is_control()).take(18).collect::<String>();
+        if name.is_empty() { "Connected".to_owned() } else { name }
+    })
+}
+
 pub fn read_bar_status() -> Option<BarStatus> {
     let (powered, _) = parse_show(&bluetoothctl(&["show"])?)?;
     if !powered {
