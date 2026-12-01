@@ -972,14 +972,15 @@ impl Bar {
             let clock_gap = self.clock_icon_gap();
             if let Some((tail, _)) = clock_text_parts(clock_text) {
                 let icon_x = cx.saturating_add(left_pad as i32);
-                let baseline = wfont.baseline_y(height);
                 if let Some(icon) = CLOCK_ICON.chars().next() {
-                    wfont.draw_icon_at_baseline(
+                    // Centre the icon's visible pixels on the text's cap-height
+                    // centre. Matching only the baseline made the clock glyph
+                    // look visually low beside the time on some icon fonts.
+                    wfont.draw_icon_centered_on_cap(
                         &mut pixels,
                         width,
                         height,
                         icon_x,
-                        baseline,
                         clock_sz,
                         clock_sz,
                         icon,
@@ -1254,7 +1255,7 @@ mod tests {
     fn launcher_sits_right_of_caps_with_compact_gaps() {
         assert_eq!(LAUNCHER_ICON.chars().count(), 1);
         assert_eq!(LAUNCHER_ICON, "\u{f0349}");
-        assert_eq!(LAUNCHER_GAP, 9);
+        assert_eq!(LAUNCHER_GAP, 12);
         assert_eq!(LAUNCHER_NETWORK_GAP, 9);
         assert_eq!(LAUNCHER_ICON_SIZE, 14);
         assert_eq!(CAPS_ICON_SIZE, 14);
@@ -1270,7 +1271,7 @@ mod tests {
             10,
             10,
         );
-        assert_eq!(caps, (1664, 10));
+        assert_eq!(caps, (1661, 10));
         assert_eq!(launcher, (1683, 10));
         assert_eq!(caps.0 + caps.1 as i32 + LAUNCHER_GAP as i32, launcher.0);
         assert_eq!(
@@ -1288,7 +1289,7 @@ mod tests {
             10,
             10,
         );
-        assert_eq!(caps, (1862, 10));
+        assert_eq!(caps, (1859, 10));
         assert_eq!(launcher, (1881, 10));
         assert_eq!(
             launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,
@@ -1306,7 +1307,7 @@ mod tests {
             CAPS_ICON_SIZE,
             LAUNCHER_ICON_SIZE,
         );
-        assert_eq!(caps, (1656, 14));
+        assert_eq!(caps, (1653, 14));
         assert_eq!(launcher, (1679, 14));
 
         // The 14 px cells leave the same configured gaps and never overflow.

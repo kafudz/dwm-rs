@@ -382,7 +382,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     systray_pinning: None,
     systray_centered: true,
     systray_before_network: true,
-    systray_spacing: 9,
+    systray_spacing: 12,
     systray_network_gap: 9,
     systray_icon_size: 14,
     systray_pinning_fail_first: true,
@@ -506,7 +506,7 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.layout_font, "Iosevka Nerd Font:size=16");
         assert_eq!(DEFAULT_CONFIG.systray_icon_size, 14);
         assert!(DEFAULT_CONFIG.systray_centered);
-        assert_eq!(DEFAULT_CONFIG.systray_spacing, 9);
+        assert_eq!(DEFAULT_CONFIG.systray_spacing, 12);
         assert_eq!(DEFAULT_CONFIG.systray_network_gap, 9);
         assert_eq!(DEFAULT_CONFIG.rules.len(), 2);
         assert!(!DEFAULT_CONFIG.keys.is_empty());

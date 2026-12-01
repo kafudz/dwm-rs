@@ -586,6 +586,41 @@ impl FontSet {
         );
     }
 
+    /// Draw a fitted icon with its visible ink vertically centred on the
+    /// primary font's uppercase cap height. This is preferable for compact
+    /// inline controls such as the clock icon, where visual centre alignment
+    /// looks more balanced than sharing the text baseline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_icon_centered_on_cap(
+        &self,
+        buf: &mut [u32],
+        img_w: u32,
+        img_h: u32,
+        x: i32,
+        box_w: u32,
+        box_h: u32,
+        c: char,
+        fg: u32,
+    ) {
+        let Some(glyph) = self.fitted_icon_glyph(c, box_w, box_h) else {
+            return;
+        };
+        let metrics = &glyph.metrics;
+        let left = x as i64 + (box_w as i64 - metrics.width as i64) / 2;
+        let top = self.cap_center_y(img_h) as i64 - metrics.height as i64 / 2;
+        Self::blit_bitmap(
+            buf,
+            img_w,
+            img_h,
+            left,
+            top,
+            metrics.width,
+            metrics.height,
+            &glyph.pixels,
+            fg,
+        );
+    }
+
     fn blit(
         &self,
         buf: &mut [u32],
@@ -702,6 +737,44 @@ mod tests {
         let top = baseline - font.cap_ymin as i64 - font.cap_height as i64;
         assert_eq!(font.cap_center_y(32) as i64, top + font.cap_height as i64 / 2);
         assert!(font.cap_height > 0);
+    }
+
+    #[test]
+    fn inline_icon_is_centered_on_text_cap_height() {
+        let Ok(font) = FontSet::load("DejaVu Sans:size=14") else {
+            // Font availability varies across minimal CI images.
+            return;
+        };
+        let (width, height) = (40usize, 32usize);
+        let mut pixels = vec![0u32; width * height];
+        font.draw_icon_centered_on_cap(
+            &mut pixels,
+            width as u32,
+            height as u32,
+            8,
+            14,
+            14,
+            'A',
+            0x00ff_ffff,
+        );
+
+        let mut min_y = height;
+        let mut max_y = 0usize;
+        for y in 0..height {
+            for x in 0..width {
+                if pixels[y * width + x] != 0 {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(max_y >= min_y, "expected the inline glyph to render");
+        let ink_center = (min_y + max_y) as i32 / 2;
+        assert!(
+            (ink_center - font.cap_center_y(height as u32)).abs() <= 1,
+            "icon ink centre {ink_center} should match text cap centre {}",
+            font.cap_center_y(height as u32)
+        );
     }
 
     #[test]
