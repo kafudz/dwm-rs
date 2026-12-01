@@ -32,10 +32,10 @@ use crate::clock::{
 };
 use crate::config::Config;
 use crate::font::{dpi_scale, parse_pattern, FontSet};
-use crate::monitor::Monitor;
 use crate::modules::{
     layout_modules_with_priority_and_centering, Alignment, ModulePlacement, ModuleValue,
 };
+use crate::monitor::Monitor;
 use crate::network::{status_label_foreground, status_label_kind, StatusIcon};
 
 /// `WM_CLASS` advertised by every bar window, identical to upstream's so
@@ -90,7 +90,10 @@ fn centered_span(width: u32, left: i32, right: i32) -> Option<(i32, u32)> {
         return None;
     }
     let offset = (available - width) / 2;
-    Some((left.saturating_add(offset.min(i32::MAX as u32) as i32), width))
+    Some((
+        left.saturating_add(offset.min(i32::MAX as u32) as i32),
+        width,
+    ))
 }
 
 /// Resolve a font's configured/default pixel size and scale it with the bar.
@@ -146,7 +149,9 @@ fn status_label_span_for<F>(
 where
     F: FnMut(&str) -> u32,
 {
-    let mut x = span.0.saturating_add(leading_pad.min(i32::MAX as u32) as i32);
+    let mut x = span
+        .0
+        .saturating_add(leading_pad.min(i32::MAX as u32) as i32);
     for (current, label) in text.split_whitespace().enumerate() {
         let width = measure(label).saturating_add(pad_x.saturating_mul(2));
         if current == index {
@@ -176,15 +181,8 @@ where
     text.split_whitespace()
         .enumerate()
         .filter_map(|(index, _)| {
-            let (left, width) = status_label_span_for(
-                span,
-                text,
-                index,
-                pad_x,
-                gap,
-                leading_pad,
-                &mut measure,
-            )?;
+            let (left, width) =
+                status_label_span_for(span, text, index, pad_x, gap, leading_pad, &mut measure)?;
             let centre = left.saturating_add((width / 2).min(i32::MAX as u32) as i32);
             Some((index, (x as i64 - centre as i64).unsigned_abs()))
         })
@@ -281,17 +279,14 @@ fn center_module_layout_for(
         let group_width = content_width
             .saturating_add(tray_gap)
             .saturating_add(tray_width);
-        let ideal_left = bar_center.saturating_sub(
-            (group_width.min(i32::MAX as u32) / 2) as i32,
-        );
+        let ideal_left = bar_center.saturating_sub((group_width.min(i32::MAX as u32) / 2) as i32);
         let group_right = right.saturating_sub(tray_gap.min(i32::MAX as u32) as i32);
         let max_left = group_right.saturating_sub(group_width.min(i32::MAX as u32) as i32);
         let visible_left = ideal_left.min(max_left);
 
         if visible_left >= content_left {
             let clock_x = visible_left.saturating_sub(leading_pad);
-            let box_right = clock_x
-                .saturating_add(clock_width.min(i32::MAX as u32) as i32);
+            let box_right = clock_x.saturating_add(clock_width.min(i32::MAX as u32) as i32);
             return Some(CenterModuleLayout {
                 clock_span: (clock_x, clock_width),
                 tray_clock_right: Some(clock_visible_right(box_right, lrpad)),
@@ -303,9 +298,7 @@ fn center_module_layout_for(
     // content on the monitor, shifting left only if right-side controls require
     // it. If the left prefix blocks that position, hide the clock rather than
     // moving it right and breaking the requested centre alignment.
-    let ideal_left = bar_center.saturating_sub(
-        (content_width.min(i32::MAX as u32) / 2) as i32,
-    );
+    let ideal_left = bar_center.saturating_sub((content_width.min(i32::MAX as u32) / 2) as i32);
     let content_right = right.saturating_sub(trailing_pad);
     let max_left = content_right.saturating_sub(content_width.min(i32::MAX as u32) as i32);
     let visible_left = ideal_left.min(max_left);
@@ -397,7 +390,9 @@ impl Bar {
         // Upstream uses the configured height verbatim (scaled by DPI); zero
         // requests the font-derived height (`lrpad + 2`).
         let height = if config.bar_height > 0 {
-            ((config.bar_height as f32) * dpi_scale(dpi)).round().max(1.0) as u32
+            ((config.bar_height as f32) * dpi_scale(dpi))
+                .round()
+                .max(1.0) as u32
         } else {
             font.height + 2
         };
@@ -487,7 +482,8 @@ impl Bar {
         right: i32,
         dynamic_center: bool,
     ) -> Option<Vec<ModulePlacement>> {
-        let widths: Vec<u32> = modules.iter()
+        let widths: Vec<u32> = modules
+            .iter()
             .map(|module| self.text_width(&module.text).saturating_add(self.lrpad()))
             .collect();
         let alignments: Vec<Alignment> = modules.iter().map(|module| module.alignment).collect();
@@ -531,7 +527,8 @@ impl Bar {
 
     /// Horizontal padding inside each status text label.
     fn status_label_pad_x(&self) -> u32 {
-        self.scaled_px(STATUS_LABEL_PAD_X).min(self.height.max(1) / 2)
+        self.scaled_px(STATUS_LABEL_PAD_X)
+            .min(self.height.max(1) / 2)
     }
 
     /// Gap between adjacent status labels.
@@ -697,15 +694,7 @@ impl Bar {
             let cell_width = label_width.saturating_add(pad_x.saturating_mul(2));
             let color = status_label_foreground(label, fg);
             font.draw_text(
-                pixels,
-                width,
-                height,
-                cx,
-                0,
-                cell_width,
-                pad_x,
-                label,
-                color,
+                pixels, width, height, cx, 0, cell_width, pad_x, label, color,
             );
             cx = cx
                 .saturating_add(cell_width.min(i32::MAX as u32) as i32)
@@ -734,12 +723,7 @@ impl Bar {
     /// Horizontal clock span centered inside an available bar interval. The
     /// renderer and click handler use this same geometry so the clock remains
     /// clickable after the centered system tray takes the monitor midpoint.
-    pub fn clock_span_in_region(
-        &self,
-        left: i32,
-        right: i32,
-        text: &str,
-    ) -> Option<(i32, u32)> {
+    pub fn clock_span_in_region(&self, left: i32, right: i32, text: &str) -> Option<(i32, u32)> {
         centered_span(self.clock_span_width(text)?, left, right)
     }
 
@@ -1001,19 +985,29 @@ impl Bar {
             let external_width = if monitor.status_text.trim().is_empty() {
                 0
             } else {
-                crate::util::effective_status_width(
-                    self.text_width(&monitor.status_text), lrpad,
-                )
+                crate::util::effective_status_width(self.text_width(&monitor.status_text), lrpad)
             };
             if external_width > 0 {
                 let lpad = (lrpad / 2).saturating_sub(2);
                 self.font.draw_text(
-                    &mut pixels, width, height, status_x, 0, external_width,
-                    lpad, &monitor.status_text, c.norm_fg,
+                    &mut pixels,
+                    width,
+                    height,
+                    status_x,
+                    0,
+                    external_width,
+                    lpad,
+                    &monitor.status_text,
+                    c.norm_fg,
                 );
             }
-            let module_left = status_x.saturating_add(external_width as i32)
-                .saturating_add(if external_width > 0 && !modules.is_empty() { self.module_gap() as i32 } else { 0 });
+            let module_left = status_x
+                .saturating_add(external_width as i32)
+                .saturating_add(if external_width > 0 && !modules.is_empty() {
+                    self.module_gap() as i32
+                } else {
+                    0
+                });
             let module_right = (width as i32 - gap).max(module_left);
             if let Some(placements) = self.status_module_placements_with_centering(
                 modules,
@@ -1024,8 +1018,15 @@ impl Bar {
                 for placement in placements {
                     if let Some(module) = modules.get(placement.index) {
                         text_box(
-                            &mut pixels, placement.x, placement.width, &module.text,
-                            module.foreground, module.background, false, &self.font, lrpad,
+                            &mut pixels,
+                            placement.x,
+                            placement.width,
+                            &module.text,
+                            module.foreground,
+                            module.background,
+                            false,
+                            &self.font,
+                            lrpad,
                         );
                     }
                 }
@@ -1092,9 +1093,7 @@ impl Bar {
                         c.sel_fg,
                     );
                 }
-                if let Some(launcher_overline) =
-                    launcher_overline_span(active_popup, launcher)
-                {
+                if let Some(launcher_overline) = launcher_overline_span(active_popup, launcher) {
                     overline = Some(launcher_overline);
                 }
             }
@@ -1227,7 +1226,9 @@ impl Bar {
                 conn.setup(),
             )?);
         }
-        let image = image.as_mut().expect("image buffer was just allocated");
+        let Some(image) = image.as_mut() else {
+            return Err(anyhow!("bar image buffer is unavailable"));
+        };
         write_pixels(image, pixels.as_slice());
         let _ = image.put(conn, monitor.bar_window, self.gc, 0, 0)?;
         Ok(())
@@ -1349,11 +1350,9 @@ mod tests {
             false,
         )
         .expect("workspace font must be loadable");
-        let expected_size = (scaled_font_size(
-            config.workspace_font,
-            config.workspace_font_size,
-            1.0,
-        ) * dpi_scale(config.dpi))
+        let expected_size =
+            (scaled_font_size(config.workspace_font, config.workspace_font_size, 1.0)
+                * dpi_scale(config.dpi))
             .round()
             .max(1.0);
         assert!((font.size() - expected_size).abs() < 0.01);
@@ -1367,8 +1366,8 @@ mod tests {
             .expect("layout font must be loadable");
         let expected_size = (scaled_font_size(config.layout_font, None, 1.0)
             * dpi_scale(config.dpi))
-            .round()
-            .max(1.0);
+        .round()
+        .max(1.0);
         assert!((font.size() - expected_size).abs() < 0.01);
         assert!(font.text_width("T") > 0);
     }
@@ -1427,7 +1426,8 @@ mod tests {
     #[test]
     fn dynamic_center_module_shifts_left_for_right_controls_and_never_right_for_left_prefix() {
         let centered = center_module_layout_for(140, 16, 200, 1600, 1600, 200, 10).unwrap();
-        let right_controls_grow = center_module_layout_for(140, 16, 200, 900, 1600, 200, 10).unwrap();
+        let right_controls_grow =
+            center_module_layout_for(140, 16, 200, 900, 1600, 200, 10).unwrap();
         assert!(right_controls_grow.clock_span.0 < centered.clock_span.0);
 
         // A wider workspace/layout prefix must not shift the center group right.
@@ -1452,7 +1452,10 @@ mod tests {
         assert_eq!(layout.clock_span, (360, 140));
 
         // When even the left-shifted clock cannot fit, draw no center module.
-        assert_eq!(center_module_layout_for(140, 16, 200, 300, 1600, 200, 10), None);
+        assert_eq!(
+            center_module_layout_for(140, 16, 200, 300, 1600, 200, 10),
+            None
+        );
     }
 
     #[test]
@@ -1615,8 +1618,14 @@ mod tests {
             status_label_span_for(span, "WIFI MUTE PWR", 2, 4, 8, 2, measure),
             Some((198, 32))
         );
-        assert_eq!(status_label_span_for(span, "NET VOL", 2, 4, 8, 2, measure), None);
-        assert_eq!(status_label_span_for((0, 0), "  ", 0, 4, 8, 2, measure), None);
+        assert_eq!(
+            status_label_span_for(span, "NET VOL", 2, 4, 8, 2, measure),
+            None
+        );
+        assert_eq!(
+            status_label_span_for((0, 0), "  ", 0, 4, 8, 2, measure),
+            None
+        );
     }
 
     #[test]
@@ -1630,7 +1639,10 @@ mod tests {
         assert_eq!(at(205), Some(2));
         assert_eq!(at(1000), Some(2));
         assert_eq!(at(-50), Some(0));
-        assert_eq!(status_label_index_at_for(span, "", 110, 4, 8, 2, measure), None);
+        assert_eq!(
+            status_label_index_at_for(span, "", 110, 4, 8, 2, measure),
+            None
+        );
     }
 
     #[test]

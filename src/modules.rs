@@ -8,9 +8,9 @@
 use std::fs;
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
-use std::sync::OnceLock;
 
 use crate::keys::Action;
 
@@ -140,9 +140,14 @@ pub enum ModuleKind {
     Battery,
     /// Read receive/transmit byte counters from /proc/net/dev. `None` aggregates
     /// all non-loopback interfaces; `Some(name)` selects one interface.
-    Network { interface: Option<&'static str> },
+    Network {
+        interface: Option<&'static str>,
+    },
     /// Run a program without a shell. Arguments are passed literally.
-    Script { argv: &'static [&'static str], timeout_ms: u64 },
+    Script {
+        argv: &'static [&'static str],
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -221,7 +226,9 @@ pub struct ModulePlacement {
 /// deliberately belong to no module.
 pub fn hit_test_module(placements: &[ModulePlacement], x: i32) -> Option<usize> {
     placements.iter().find_map(|placement| {
-        let end = placement.x.checked_add(i32::try_from(placement.width).ok()?)?;
+        let end = placement
+            .x
+            .checked_add(i32::try_from(placement.width).ok()?)?;
         (x >= placement.x && x < end).then_some(placement.index)
     })
 }
@@ -249,19 +256,18 @@ pub fn module_click_at(
 /// preventing adjacent modules from both claiming a boundary pixel.
 pub fn module_at_x(placements: &[ModulePlacement], x: i32) -> Option<usize> {
     placements.iter().find_map(|placement| {
-        let end = placement.x.saturating_add(placement.width.min(i32::MAX as u32) as i32);
+        let end = placement
+            .x
+            .saturating_add(placement.width.min(i32::MAX as u32) as i32);
         (x >= placement.x && x < end).then_some(placement.index)
     })
 }
 
 /// Resolve a module's built-in or external action for an X11 button and
 /// modifier mask. External commands are represented as argv, never shell text.
-pub fn module_click_action(
-    module: &ModuleValue,
-    button: u8,
-    modifiers: u16,
-) -> Option<Action> {
-    module.click
+pub fn module_click_action(module: &ModuleValue, button: u8, modifiers: u16) -> Option<Action> {
+    module
+        .click
         .filter(|binding| binding.button == button && binding.modifiers == modifiers)
         .map(|binding| binding.action)
 }
@@ -291,23 +297,43 @@ pub fn layout_modules_with_centering(
     gap: u32,
     dynamic_center: bool,
 ) -> Option<Vec<ModulePlacement>> {
-    if widths.len() != alignments.len() || right < left { return None; }
+    if widths.len() != alignments.len() || right < left {
+        return None;
+    }
     let mut groups: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for (index, alignment) in alignments.iter().enumerate() {
-        let group = match alignment { Alignment::Left => 0, Alignment::Center => 1, Alignment::Right => 2 };
+        let group = match alignment {
+            Alignment::Left => 0,
+            Alignment::Center => 1,
+            Alignment::Right => 2,
+        };
         groups[group].push(index);
     }
     let group_width = |indices: &[usize]| -> u64 {
-        indices.iter().fold(0u64, |sum, &i| sum.saturating_add(widths[i] as u64))
+        indices
+            .iter()
+            .fold(0u64, |sum, &i| sum.saturating_add(widths[i] as u64))
             .saturating_add((indices.len().saturating_sub(1) as u64).saturating_mul(gap as u64))
     };
     let left_w = group_width(&groups[0]);
     let center_w = group_width(&groups[1]);
     let right_w = group_width(&groups[2]);
     let available = (right as i64 - left as i64) as u64;
-    if left_w.saturating_add(center_w).saturating_add(right_w)
-        .saturating_add(if !groups[0].is_empty() && !groups[1].is_empty() { gap as u64 } else { 0 })
-        .saturating_add(if !groups[1].is_empty() && !groups[2].is_empty() { gap as u64 } else { 0 }) > available {
+    if left_w
+        .saturating_add(center_w)
+        .saturating_add(right_w)
+        .saturating_add(if !groups[0].is_empty() && !groups[1].is_empty() {
+            gap as u64
+        } else {
+            0
+        })
+        .saturating_add(if !groups[1].is_empty() && !groups[2].is_empty() {
+            gap as u64
+        } else {
+            0
+        })
+        > available
+    {
         return None;
     }
     let left_end = left as i64 + left_w as i64;
@@ -347,25 +373,43 @@ pub fn layout_modules_with_centering(
     } else {
         let center_end = center_start + center_w as i64;
         if (!groups[0].is_empty() && !groups[1].is_empty() && left_end + gap as i64 > center_start)
-            || (!groups[1].is_empty() && !groups[2].is_empty() && center_end + gap as i64 > right_start)
-            || (groups[1].is_empty() && !groups[0].is_empty() && !groups[2].is_empty() && left_end + gap as i64 > right_start) {
+            || (!groups[1].is_empty()
+                && !groups[2].is_empty()
+                && center_end + gap as i64 > right_start)
+            || (groups[1].is_empty()
+                && !groups[0].is_empty()
+                && !groups[2].is_empty()
+                && left_end + gap as i64 > right_start)
+        {
             return None;
         }
     }
     let mut result = Vec::with_capacity(widths.len());
     let mut x = left as i64;
     for &index in &groups[0] {
-        result.push(ModulePlacement { index, x: x as i32, width: widths[index] });
+        result.push(ModulePlacement {
+            index,
+            x: x as i32,
+            width: widths[index],
+        });
         x += widths[index] as i64 + gap as i64;
     }
     x = center_start;
     for &index in &groups[1] {
-        result.push(ModulePlacement { index, x: x as i32, width: widths[index] });
+        result.push(ModulePlacement {
+            index,
+            x: x as i32,
+            width: widths[index],
+        });
         x += widths[index] as i64 + gap as i64;
     }
     x = right as i64 - right_w as i64;
     for &index in &groups[2] {
-        result.push(ModulePlacement { index, x: x as i32, width: widths[index] });
+        result.push(ModulePlacement {
+            index,
+            x: x as i32,
+            width: widths[index],
+        });
         x += widths[index] as i64 + gap as i64;
     }
     result.sort_by_key(|placement| placement.index);
@@ -385,7 +429,9 @@ pub fn layout_modules_with_priority(
     right: i32,
     gap: u32,
 ) -> Option<Vec<ModulePlacement>> {
-    layout_modules_with_priority_and_centering(widths, alignments, priorities, left, right, gap, true)
+    layout_modules_with_priority_and_centering(
+        widths, alignments, priorities, left, right, gap, true,
+    )
 }
 
 /// Priority-based layout with an explicit center-placement policy. The same
@@ -407,7 +453,8 @@ pub fn layout_modules_with_priority_and_centering(
     let mut retained: Vec<usize> = (0..widths.len()).collect();
     loop {
         let retained_widths: Vec<u32> = retained.iter().map(|&index| widths[index]).collect();
-        let retained_alignments: Vec<Alignment> = retained.iter().map(|&index| alignments[index]).collect();
+        let retained_alignments: Vec<Alignment> =
+            retained.iter().map(|&index| alignments[index]).collect();
         if let Some(placements) = layout_modules_with_centering(
             &retained_widths,
             &retained_alignments,
@@ -416,13 +463,14 @@ pub fn layout_modules_with_priority_and_centering(
             gap,
             dynamic_center,
         ) {
-            let mut mapped: Vec<ModulePlacement> = placements.into_iter().map(|placement| {
-                ModulePlacement {
+            let mut mapped: Vec<ModulePlacement> = placements
+                .into_iter()
+                .map(|placement| ModulePlacement {
                     index: retained[placement.index],
                     x: placement.x,
                     width: placement.width,
-                }
-            }).collect();
+                })
+                .collect();
             mapped.sort_by_key(|placement| placement.index);
             return Some(mapped);
         }
@@ -450,10 +498,86 @@ pub fn layout_modules_with_priority_and_centering(
 /// unnecessary sampling. Set `enabled: true` for any indicator you want back.
 /// Script examples use absolute executable paths and argv.
 pub const MODULES: &[ModuleSpec] = &[
-    ModuleSpec { enabled: false, name: "cpu", icon: "CPU", order: 10, priority: 20, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Cpu, foreground: 0x00d7af, background: 0x202020, warning_at: Some(70), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
-    ModuleSpec { enabled: false, name: "memory", icon: "MEM", order: 20, priority: 30, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Memory, foreground: 0x87afff, background: 0x202020, warning_at: Some(75), critical_at: Some(90), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
-    ModuleSpec { enabled: false, name: "battery", icon: "BAT", order: 30, priority: 100, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(10), kind: ModuleKind::Battery, foreground: 0xd7af5f, background: 0x202020, warning_at: Some(30), critical_at: Some(15), warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::LowerIsWorse, click: None },
-    ModuleSpec { enabled: false, name: "network", icon: "", order: 40, priority: 70, format: "{value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(2), kind: ModuleKind::Network { interface: None }, foreground: 0x5fafff, background: 0x202020, warning_at: None, critical_at: None, warning_foreground: 0xffd75f, critical_foreground: 0xff5f5f, threshold_direction: ThresholdDirection::HigherIsWorse, click: None },
+    ModuleSpec {
+        enabled: false,
+        name: "cpu",
+        icon: "CPU",
+        order: 10,
+        priority: 20,
+        format: "{icon} {value}",
+        hide_when_empty: true,
+        alignment: Alignment::Right,
+        interval: Duration::from_secs(2),
+        kind: ModuleKind::Cpu,
+        foreground: 0x00d7af,
+        background: 0x202020,
+        warning_at: Some(70),
+        critical_at: Some(90),
+        warning_foreground: 0xffd75f,
+        critical_foreground: 0xff5f5f,
+        threshold_direction: ThresholdDirection::HigherIsWorse,
+        click: None,
+    },
+    ModuleSpec {
+        enabled: false,
+        name: "memory",
+        icon: "MEM",
+        order: 20,
+        priority: 30,
+        format: "{icon} {value}",
+        hide_when_empty: true,
+        alignment: Alignment::Right,
+        interval: Duration::from_secs(2),
+        kind: ModuleKind::Memory,
+        foreground: 0x87afff,
+        background: 0x202020,
+        warning_at: Some(75),
+        critical_at: Some(90),
+        warning_foreground: 0xffd75f,
+        critical_foreground: 0xff5f5f,
+        threshold_direction: ThresholdDirection::HigherIsWorse,
+        click: None,
+    },
+    ModuleSpec {
+        enabled: false,
+        name: "battery",
+        icon: "BAT",
+        order: 30,
+        priority: 100,
+        format: "{icon} {value}",
+        hide_when_empty: true,
+        alignment: Alignment::Right,
+        interval: Duration::from_secs(10),
+        kind: ModuleKind::Battery,
+        foreground: 0xd7af5f,
+        background: 0x202020,
+        warning_at: Some(30),
+        critical_at: Some(15),
+        warning_foreground: 0xffd75f,
+        critical_foreground: 0xff5f5f,
+        threshold_direction: ThresholdDirection::LowerIsWorse,
+        click: None,
+    },
+    ModuleSpec {
+        enabled: false,
+        name: "network",
+        icon: "",
+        order: 40,
+        priority: 70,
+        format: "{value}",
+        hide_when_empty: true,
+        alignment: Alignment::Right,
+        interval: Duration::from_secs(2),
+        kind: ModuleKind::Network { interface: None },
+        foreground: 0x5fafff,
+        background: 0x202020,
+        warning_at: None,
+        critical_at: None,
+        warning_foreground: 0xffd75f,
+        critical_foreground: 0xff5f5f,
+        threshold_direction: ThresholdDirection::HigherIsWorse,
+        click: None,
+    },
     // Example script module with a custom click action (no shell):
     // ModuleSpec { enabled: true, name: "volume", icon: "VOL", order: 50, priority: 50, format: "{icon} {value}", hide_when_empty: true, alignment: Alignment::Right, interval: Duration::from_secs(3),
     //     kind: ModuleKind::Script { argv: &["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout_ms: 700 },
@@ -469,7 +593,9 @@ pub const MODULES: &[ModuleSpec] = &[
 /// ticker uses this to avoid creating an idle sampler thread when all modules
 /// are disabled.
 pub fn has_enabled_modules() -> bool {
-    MODULES.iter().any(|module| effective_settings(module).enabled)
+    MODULES
+        .iter()
+        .any(|module| effective_settings(module).enabled)
 }
 
 /// Encode a structured module snapshot for the existing root-window property
@@ -498,12 +624,24 @@ pub fn decode_modules(wire: &str) -> Option<Vec<ModuleValue>> {
     // colors, placement, or click actions.
     let mut seen = vec![false; MODULES.len()];
     for line in body.lines().take(MODULES.len().saturating_mul(2)) {
-        let Some((name, text)) = line.split_once('\t') else { continue };
-        let Some((index, spec)) = MODULES.iter().enumerate().find(|(_, spec)| spec.name == name) else { continue };
+        let Some((name, text)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some((index, spec)) = MODULES
+            .iter()
+            .enumerate()
+            .find(|(_, spec)| spec.name == name)
+        else {
+            continue;
+        };
         let settings = effective_settings(spec);
-        if !settings.enabled || seen[index] { continue; }
+        if !settings.enabled || seen[index] {
+            continue;
+        }
         let text = sanitize_display_value(text);
-        if text.is_empty() { continue; }
+        if text.is_empty() {
+            continue;
+        }
         seen[index] = true;
         let metric = parse_percent_metric(&text);
         values.push(ModuleValue {
@@ -540,7 +678,11 @@ impl Sampler {
     /// grouped in left/center/right order; groups are separated by a small gap.
     pub fn sample(&mut self) -> String {
         let modules = self.sample_modules();
-        modules.iter().map(|module| module.text.as_str()).collect::<Vec<_>>().join("  ")
+        modules
+            .iter()
+            .map(|module| module.text.as_str())
+            .collect::<Vec<_>>()
+            .join("  ")
     }
 
     /// Return structured module values. The legacy `sample()` API remains
@@ -563,7 +705,9 @@ impl Sampler {
             let due = self.last_sample[index]
                 .map(|last| now.saturating_duration_since(last) >= settings.interval)
                 .unwrap_or(true);
-            if !due { continue; }
+            if !due {
+                continue;
+            }
             let (value, metric) = match module.kind {
                 ModuleKind::Cpu => {
                     let metric = self.cpu_percent();
@@ -575,7 +719,12 @@ impl Sampler {
                 }
                 ModuleKind::Battery => {
                     let reading = battery_percent();
-                    (reading.map(|(v, charging)| format!("{v:>2}%{}", if charging { "+" } else { "" })), reading.map(|(v, _)| v))
+                    (
+                        reading.map(|(v, charging)| {
+                            format!("{v:>2}%{}", if charging { "+" } else { "" })
+                        }),
+                        reading.map(|(v, _)| v),
+                    )
                 }
                 ModuleKind::Network { interface } => {
                     let reading = network_counters(interface);
@@ -583,8 +732,13 @@ impl Sampler {
                         let now = Instant::now();
                         let previous = self.previous_networks[index].replace((now, rx, tx));
                         previous.map(|(then, old_rx, old_tx)| {
-                            let seconds = now.saturating_duration_since(then).as_secs_f64().max(0.001);
-                            format!("↓{} ↑{}", format_rate(rx.saturating_sub(old_rx) as f64 / seconds), format_rate(tx.saturating_sub(old_tx) as f64 / seconds))
+                            let seconds =
+                                now.saturating_duration_since(then).as_secs_f64().max(0.001);
+                            format!(
+                                "↓{} ↑{}",
+                                format_rate(rx.saturating_sub(old_rx) as f64 / seconds),
+                                format_rate(tx.saturating_sub(old_tx) as f64 / seconds)
+                            )
                         })
                     });
                     (formatted, None)
@@ -597,24 +751,32 @@ impl Sampler {
             };
             self.last_metrics[index] = metric;
             let value = value.map(|value| sanitize_display_value(&value));
-            self.last_values[index] = render_module_value(module, value.as_deref()).unwrap_or_default();
+            self.last_values[index] =
+                render_module_value(module, value.as_deref()).unwrap_or_default();
             self.last_sample[index] = Some(now);
         }
 
-        let mut values: Vec<ModuleValue> = MODULES.iter().zip(self.last_values.iter()).enumerate().filter_map(|(index, (module, value))| {
-            let settings = effective_settings(module);
-            if !settings.enabled || value.is_empty() { return None; }
-            Some(ModuleValue {
-                name: module.name,
-                text: value.clone(),
-                order: settings.order,
-                priority: settings.priority,
-                alignment: settings.alignment,
-                foreground: module_foreground(module, self.last_metrics[index]) & 0x00ff_ffff,
-                background: module.background & 0x00ff_ffff,
-                click: module.click,
+        let mut values: Vec<ModuleValue> = MODULES
+            .iter()
+            .zip(self.last_values.iter())
+            .enumerate()
+            .filter_map(|(index, (module, value))| {
+                let settings = effective_settings(module);
+                if !settings.enabled || value.is_empty() {
+                    return None;
+                }
+                Some(ModuleValue {
+                    name: module.name,
+                    text: value.clone(),
+                    order: settings.order,
+                    priority: settings.priority,
+                    alignment: settings.alignment,
+                    foreground: module_foreground(module, self.last_metrics[index]) & 0x00ff_ffff,
+                    background: module.background & 0x00ff_ffff,
+                    click: module.click,
+                })
             })
-        }).collect();
+            .collect();
         sort_configured_modules(&mut values);
         values
     }
@@ -632,13 +794,22 @@ impl Sampler {
         let softirq = values.next().and_then(Result::ok).unwrap_or(0);
         let steal = values.next().and_then(Result::ok).unwrap_or(0);
         let idle_all = idle.saturating_add(iowait);
-        let total = user.saturating_add(nice).saturating_add(system).saturating_add(idle_all)
-            .saturating_add(irq).saturating_add(softirq).saturating_add(steal);
+        let total = user
+            .saturating_add(nice)
+            .saturating_add(system)
+            .saturating_add(idle_all)
+            .saturating_add(irq)
+            .saturating_add(softirq)
+            .saturating_add(steal);
         let current = (total, idle_all);
         let result = self.previous_cpu.and_then(|(old_total, old_idle)| {
             let total_delta = total.checked_sub(old_total)?;
             let idle_delta = idle_all.checked_sub(old_idle)?;
-            (total_delta > 0).then(|| (((total_delta.saturating_sub(idle_delta)) as f64 / total_delta as f64) * 100.0).round().clamp(0.0, 100.0) as u8)
+            (total_delta > 0).then(|| {
+                (((total_delta.saturating_sub(idle_delta)) as f64 / total_delta as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8
+            })
         });
         self.previous_cpu = Some(current);
         result
@@ -648,7 +819,8 @@ impl Sampler {
 /// Apply a local formatting template. The template is trusted compile-time
 /// configuration; collector output is sanitized before interpolation.
 fn format_module_text(spec: &ModuleSpec, value: &str) -> String {
-    let rendered = spec.format
+    let rendered = spec
+        .format
         .replace("{name}", spec.name)
         .replace("{icon}", spec.icon)
         .replace("{value}", value);
@@ -664,34 +836,55 @@ fn render_module_value(spec: &ModuleSpec, value: Option<&str>) -> Option<String>
 }
 
 fn alignment_rank(alignment: Alignment) -> u8 {
-    match alignment { Alignment::Left => 0, Alignment::Center => 1, Alignment::Right => 2 }
+    match alignment {
+        Alignment::Left => 0,
+        Alignment::Center => 1,
+        Alignment::Right => 2,
+    }
 }
 
 /// Stable sort by alignment group, then explicit user-configured order. Ties
 /// retain the order in which modules were declared in `MODULES`.
 fn sort_configured_modules(values: &mut [ModuleValue]) {
-    values.sort_by_key(|value| {
-        (alignment_rank(value.alignment), value.order)
-    });
+    values.sort_by_key(|value| (alignment_rank(value.alignment), value.order));
 }
 
 fn module_foreground(spec: &ModuleSpec, metric: Option<u8>) -> u32 {
-    let Some(value) = metric else { return spec.foreground };
-    let is_critical = spec.critical_at.is_some_and(|threshold| match spec.threshold_direction {
-        ThresholdDirection::HigherIsWorse => value >= threshold,
-        ThresholdDirection::LowerIsWorse => value <= threshold,
-    });
-    if is_critical { return spec.critical_foreground; }
-    let is_warning = spec.warning_at.is_some_and(|threshold| match spec.threshold_direction {
-        ThresholdDirection::HigherIsWorse => value >= threshold,
-        ThresholdDirection::LowerIsWorse => value <= threshold,
-    });
-    if is_warning { spec.warning_foreground } else { spec.foreground }
+    let Some(value) = metric else {
+        return spec.foreground;
+    };
+    let is_critical = spec
+        .critical_at
+        .is_some_and(|threshold| match spec.threshold_direction {
+            ThresholdDirection::HigherIsWorse => value >= threshold,
+            ThresholdDirection::LowerIsWorse => value <= threshold,
+        });
+    if is_critical {
+        return spec.critical_foreground;
+    }
+    let is_warning = spec
+        .warning_at
+        .is_some_and(|threshold| match spec.threshold_direction {
+            ThresholdDirection::HigherIsWorse => value >= threshold,
+            ThresholdDirection::LowerIsWorse => value <= threshold,
+        });
+    if is_warning {
+        spec.warning_foreground
+    } else {
+        spec.foreground
+    }
 }
 
 /// Extract a bounded percentage metric from script output such as `Volume 42%`.
 fn parse_percent_metric(value: &str) -> Option<u8> {
-    value.split('%').next()?.split_whitespace().last()?.parse::<u8>().ok().filter(|v| *v <= 100)
+    value
+        .split('%')
+        .next()?
+        .split_whitespace()
+        .last()?
+        .parse::<u8>()
+        .ok()
+        .filter(|v| *v <= 100)
 }
 
 /// Keep arbitrary script output safe and predictable for a single-line bar.
@@ -748,13 +941,17 @@ fn run_script(argv: &[&str], timeout_ms: u64) -> Option<String> {
         return None;
     };
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(50, 5_000));
+    let mut delay = Duration::from_millis(2);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 let text = reader.join().ok()?;
                 return (status.success() && !text.is_empty()).then_some(text);
             }
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(50));
+            }
             Ok(None) | Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -776,7 +973,9 @@ fn network_counters(interface: Option<&str>) -> Option<(u64, u64)> {
     for line in contents.lines().skip(2) {
         let (name, counters) = line.split_once(':')?;
         let name = name.trim();
-        if name == "lo" || interface.is_some_and(|wanted| wanted != name) { continue; }
+        if name == "lo" || interface.is_some_and(|wanted| wanted != name) {
+            continue;
+        }
         let mut fields = counters.split_whitespace();
         let rx = fields.next()?.parse::<u64>().ok()?;
         let tx = fields.nth(7)?.parse::<u64>().ok()?;
@@ -791,9 +990,15 @@ fn format_rate(bytes_per_second: f64) -> String {
     const UNITS: [&str; 4] = ["B", "K", "M", "G"];
     let mut value = bytes_per_second.max(0.0);
     let mut unit = 0usize;
-    while value >= 1024.0 && unit < UNITS.len() - 1 { value /= 1024.0; unit += 1; }
-    if unit == 0 { format!("{value:.0}{}", UNITS[unit]) }
-    else { format!("{value:.1}{}", UNITS[unit]) }
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value:.0}{}", UNITS[unit])
+    } else {
+        format!("{value:.1}{}", UNITS[unit])
+    }
 }
 
 fn memory_percent() -> Option<u8> {
@@ -801,24 +1006,42 @@ fn memory_percent() -> Option<u8> {
     let mut total = None;
     let mut available = None;
     for line in contents.lines() {
-        if let Some(value) = line.strip_prefix("MemTotal:") { total = value.split_whitespace().next()?.parse::<u64>().ok(); }
-        else if let Some(value) = line.strip_prefix("MemAvailable:") { available = value.split_whitespace().next()?.parse::<u64>().ok(); }
+        if let Some(value) = line.strip_prefix("MemTotal:") {
+            total = value.split_whitespace().next()?.parse::<u64>().ok();
+        } else if let Some(value) = line.strip_prefix("MemAvailable:") {
+            available = value.split_whitespace().next()?.parse::<u64>().ok();
+        }
     }
     let total = total?;
     let used = total.saturating_sub(available?);
-    (total > 0).then(|| ((used as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u8)
+    (total > 0).then(|| {
+        ((used as f64 / total as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8
+    })
 }
 
 fn battery_percent() -> Option<(u8, bool)> {
     let entries = fs::read_dir("/sys/class/power_supply").ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(kind) = fs::read_to_string(path.join("type")) else { continue };
-        if kind.trim() != "Battery" { continue; }
-        let Ok(capacity_text) = fs::read_to_string(path.join("capacity")) else { continue };
-        let Ok(capacity) = capacity_text.trim().parse::<u8>() else { continue };
+        let Ok(kind) = fs::read_to_string(path.join("type")) else {
+            continue;
+        };
+        if kind.trim() != "Battery" {
+            continue;
+        }
+        let Ok(capacity_text) = fs::read_to_string(path.join("capacity")) else {
+            continue;
+        };
+        let Ok(capacity) = capacity_text.trim().parse::<u8>() else {
+            continue;
+        };
         let status = fs::read_to_string(path.join("status")).unwrap_or_default();
-        return Some((capacity.min(100), status.trim().eq_ignore_ascii_case("charging")));
+        return Some((
+            capacity.min(100),
+            status.trim().eq_ignore_ascii_case("charging"),
+        ));
     }
     None
 }
@@ -838,7 +1061,11 @@ mod tests {
 
     #[test]
     fn all_builtin_metric_modules_stay_hidden_in_every_profile() {
-        for profile in [BarProfile::Compact, BarProfile::Balanced, BarProfile::Dashboard] {
+        for profile in [
+            BarProfile::Compact,
+            BarProfile::Balanced,
+            BarProfile::Dashboard,
+        ] {
             for spec in MODULES {
                 assert!(
                     !settings_for_profile(profile, spec).enabled,
@@ -870,20 +1097,29 @@ mod tests {
 
     #[test]
     fn profile_cannot_reenable_a_module_disabled_in_local_config() {
-        let disabled = ModuleSpec { enabled: false, ..MODULES[2] };
+        let disabled = ModuleSpec {
+            enabled: false,
+            ..MODULES[2]
+        };
         assert!(!settings_for_profile(BarProfile::Dashboard, &disabled).enabled);
         assert!(!settings_for_profile(BarProfile::Balanced, &disabled).enabled);
     }
 
     #[test]
     fn module_templates_support_name_icon_and_value_tokens() {
-        let spec = ModuleSpec { format: "[{name}] {icon}={value}", ..MODULES[0] };
+        let spec = ModuleSpec {
+            format: "[{name}] {icon}={value}",
+            ..MODULES[0]
+        };
         assert_eq!(format_module_text(&spec, "42%"), "[cpu] CPU=42%");
     }
 
     #[test]
     fn network_throughput_module_is_disabled_by_default() {
-        let network = MODULES.iter().find(|module| module.name == "network").unwrap();
+        let network = MODULES
+            .iter()
+            .find(|module| module.name == "network")
+            .unwrap();
         assert!(!effective_settings(network).enabled);
         assert_eq!(network.icon, "");
         assert_eq!(
@@ -896,20 +1132,59 @@ mod tests {
     fn unavailable_module_is_hidden_or_shows_configured_placeholder() {
         let hidden = MODULES[0];
         assert_eq!(render_module_value(&hidden, None), None);
-        let visible = ModuleSpec { hide_when_empty: false, ..hidden };
-        assert_eq!(render_module_value(&visible, None).as_deref(), Some("CPU --"));
-        assert_eq!(render_module_value(&visible, Some("42%")).as_deref(), Some("CPU 42%"));
+        let visible = ModuleSpec {
+            hide_when_empty: false,
+            ..hidden
+        };
+        assert_eq!(
+            render_module_value(&visible, None).as_deref(),
+            Some("CPU --")
+        );
+        assert_eq!(
+            render_module_value(&visible, Some("42%")).as_deref(),
+            Some("CPU 42%")
+        );
     }
 
     #[test]
     fn configured_module_sort_uses_alignment_then_order() {
         let mut values = vec![
-            ModuleValue { name: "network", text: "NET".into(), order: 40, priority: 70, alignment: Alignment::Right, foreground: 0, background: 0, click: None },
-            ModuleValue { name: "battery", text: "BAT".into(), order: 30, priority: 100, alignment: Alignment::Right, foreground: 0, background: 0, click: None },
-            ModuleValue { name: "cpu", text: "CPU".into(), order: 10, priority: 20, alignment: Alignment::Right, foreground: 0, background: 0, click: None },
+            ModuleValue {
+                name: "network",
+                text: "NET".into(),
+                order: 40,
+                priority: 70,
+                alignment: Alignment::Right,
+                foreground: 0,
+                background: 0,
+                click: None,
+            },
+            ModuleValue {
+                name: "battery",
+                text: "BAT".into(),
+                order: 30,
+                priority: 100,
+                alignment: Alignment::Right,
+                foreground: 0,
+                background: 0,
+                click: None,
+            },
+            ModuleValue {
+                name: "cpu",
+                text: "CPU".into(),
+                order: 10,
+                priority: 20,
+                alignment: Alignment::Right,
+                foreground: 0,
+                background: 0,
+                click: None,
+            },
         ];
         sort_configured_modules(&mut values);
-        assert_eq!(values.iter().map(|value| value.name).collect::<Vec<_>>(), vec!["cpu", "battery", "network"]);
+        assert_eq!(
+            values.iter().map(|value| value.name).collect::<Vec<_>>(),
+            vec!["cpu", "battery", "network"]
+        );
     }
 
     #[test]
@@ -920,8 +1195,14 @@ mod tests {
         assert_eq!(module_foreground(cpu, Some(95)), cpu.critical_foreground);
         let battery = &MODULES[2];
         assert_eq!(module_foreground(battery, Some(80)), battery.foreground);
-        assert_eq!(module_foreground(battery, Some(25)), battery.warning_foreground);
-        assert_eq!(module_foreground(battery, Some(10)), battery.critical_foreground);
+        assert_eq!(
+            module_foreground(battery, Some(25)),
+            battery.warning_foreground
+        );
+        assert_eq!(
+            module_foreground(battery, Some(10)),
+            battery.critical_foreground
+        );
         assert_eq!(module_foreground(cpu, None), cpu.foreground);
     }
 
@@ -947,37 +1228,80 @@ mod tests {
         assert_eq!(sanitize_display_value("  café  \n 世界  "), "café 世界");
     }
 
-
     #[test]
     fn priority_overflow_hides_low_priority_modules_first_and_restores_them() {
         let widths = [40, 40, 40];
         let alignments = [Alignment::Right, Alignment::Right, Alignment::Right];
         let priorities = [20, 70, 100]; // CPU, network, battery
 
-        let narrow = layout_modules_with_priority(&widths, &alignments, &priorities, 0, 90, 4).unwrap();
-        assert_eq!(narrow.iter().map(|p| p.index).collect::<Vec<_>>(), vec![1, 2]);
+        let narrow =
+            layout_modules_with_priority(&widths, &alignments, &priorities, 0, 90, 4).unwrap();
+        assert_eq!(
+            narrow.iter().map(|p| p.index).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
         assert_eq!(narrow[0].x, 6);
         assert_eq!(narrow[1].x, 50);
 
-        let wide = layout_modules_with_priority(&widths, &alignments, &priorities, 0, 140, 4).unwrap();
-        assert_eq!(wide.iter().map(|p| p.index).collect::<Vec<_>>(), vec![0, 1, 2]);
+        let wide =
+            layout_modules_with_priority(&widths, &alignments, &priorities, 0, 140, 4).unwrap();
+        assert_eq!(
+            wide.iter().map(|p| p.index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
     }
 
     #[test]
     fn priority_hidden_modules_have_no_click_hitbox() {
-        let cpu_click = ModuleClick { button: 1, modifiers: 0, action: Action::Volume };
-        let battery_click = ModuleClick { button: 1, modifiers: 0, action: Action::Battery };
+        let cpu_click = ModuleClick {
+            button: 1,
+            modifiers: 0,
+            action: Action::Volume,
+        };
+        let battery_click = ModuleClick {
+            button: 1,
+            modifiers: 0,
+            action: Action::Battery,
+        };
         let modules = [
-            ModuleValue { name: "cpu", text: "CPU".into(), order: 10, priority: 10, alignment: Alignment::Right, foreground: 0, background: 0, click: Some(cpu_click) },
-            ModuleValue { name: "battery", text: "BAT".into(), order: 30, priority: 100, alignment: Alignment::Right, foreground: 0, background: 0, click: Some(battery_click) },
+            ModuleValue {
+                name: "cpu",
+                text: "CPU".into(),
+                order: 10,
+                priority: 10,
+                alignment: Alignment::Right,
+                foreground: 0,
+                background: 0,
+                click: Some(cpu_click),
+            },
+            ModuleValue {
+                name: "battery",
+                text: "BAT".into(),
+                order: 30,
+                priority: 100,
+                alignment: Alignment::Right,
+                foreground: 0,
+                background: 0,
+                click: Some(battery_click),
+            },
         ];
         let widths = [60, 60];
         let alignments = [Alignment::Right, Alignment::Right];
         let priorities = [10, 100];
-        let placements = layout_modules_with_priority(&widths, &alignments, &priorities, 0, 70, 4).unwrap();
-        assert_eq!(placements.iter().map(|p| p.index).collect::<Vec<_>>(), vec![1]);
-        assert_eq!(module_click_at(&modules, &placements, 10, 1, 0), Some(battery_click));
-        assert_eq!(module_click_at(&modules, &placements, 20, 1, 0), Some(battery_click));
+        let placements =
+            layout_modules_with_priority(&widths, &alignments, &priorities, 0, 70, 4).unwrap();
+        assert_eq!(
+            placements.iter().map(|p| p.index).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            module_click_at(&modules, &placements, 10, 1, 0),
+            Some(battery_click)
+        );
+        assert_eq!(
+            module_click_at(&modules, &placements, 20, 1, 0),
+            Some(battery_click)
+        );
     }
 
     #[test]
@@ -985,13 +1309,20 @@ mod tests {
         let widths = [50, 50, 50];
         let alignments = [Alignment::Left, Alignment::Left, Alignment::Left];
         let priorities = [10, 10, 10];
-        let placements = layout_modules_with_priority(&widths, &alignments, &priorities, 0, 105, 4).unwrap();
-        assert_eq!(placements.iter().map(|p| p.index).collect::<Vec<_>>(), vec![0, 1]);
+        let placements =
+            layout_modules_with_priority(&widths, &alignments, &priorities, 0, 105, 4).unwrap();
+        assert_eq!(
+            placements.iter().map(|p| p.index).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
     }
 
     #[test]
     fn priority_layout_rejects_mismatched_priority_slice() {
-        assert_eq!(layout_modules_with_priority(&[10], &[Alignment::Left], &[], 0, 20, 0), None);
+        assert_eq!(
+            layout_modules_with_priority(&[10], &[Alignment::Left], &[], 0, 20, 0),
+            None
+        );
     }
 
     #[test]
@@ -999,11 +1330,32 @@ mod tests {
         let widths = [20, 30, 25];
         let alignments = [Alignment::Left, Alignment::Center, Alignment::Right];
         let placements = layout_modules(&widths, &alignments, 10, 210, 5).unwrap();
-        assert_eq!(placements[0], ModulePlacement { index: 0, x: 10, width: 20 });
+        assert_eq!(
+            placements[0],
+            ModulePlacement {
+                index: 0,
+                x: 10,
+                width: 20
+            }
+        );
         // Center is dynamically balanced between left_end + gap (35) and
         // right_start - gap (180), not blindly fixed to the bar midpoint.
-        assert_eq!(placements[1], ModulePlacement { index: 1, x: 92, width: 30 });
-        assert_eq!(placements[2], ModulePlacement { index: 2, x: 185, width: 25 });
+        assert_eq!(
+            placements[1],
+            ModulePlacement {
+                index: 1,
+                x: 92,
+                width: 30
+            }
+        );
+        assert_eq!(
+            placements[2],
+            ModulePlacement {
+                index: 2,
+                x: 185,
+                width: 25
+            }
+        );
     }
 
     #[test]
@@ -1042,7 +1394,8 @@ mod tests {
     fn fixed_center_mode_preserves_absolute_bar_midpoint() {
         let widths = [20, 30, 25];
         let alignments = [Alignment::Left, Alignment::Center, Alignment::Right];
-        let placements = layout_modules_with_centering(&widths, &alignments, 10, 210, 5, false).unwrap();
+        let placements =
+            layout_modules_with_centering(&widths, &alignments, 10, 210, 5, false).unwrap();
         assert_eq!(placements[1].x, 95);
     }
 
@@ -1068,8 +1421,16 @@ mod tests {
     #[test]
     fn module_hit_testing_uses_half_open_rendered_rectangles() {
         let placements = [
-            ModulePlacement { index: 2, x: 10, width: 20 },
-            ModulePlacement { index: 0, x: 35, width: 12 },
+            ModulePlacement {
+                index: 2,
+                x: 10,
+                width: 20,
+            },
+            ModulePlacement {
+                index: 0,
+                x: 35,
+                width: 12,
+            },
         ];
         assert_eq!(module_at_x(&placements, 9), None);
         assert_eq!(module_at_x(&placements, 10), Some(2));
@@ -1085,18 +1446,30 @@ mod tests {
         let module = ModuleValue {
             name: "test",
             text: "TEST".into(),
-            order: 10, priority: 50,
+            order: 10,
+            priority: 50,
             alignment: Alignment::Left,
             foreground: 0xffffff,
             background: 0,
-            click: Some(ModuleClick { button: 1, modifiers: 4, action: Action::Spawn(CLICK_ARGV) }),
+            click: Some(ModuleClick {
+                button: 1,
+                modifiers: 4,
+                action: Action::Spawn(CLICK_ARGV),
+            }),
         };
-        assert_eq!(module_click_action(&module, 1, 4), Some(Action::Spawn(CLICK_ARGV)));
+        assert_eq!(
+            module_click_action(&module, 1, 4),
+            Some(Action::Spawn(CLICK_ARGV))
+        );
         assert_eq!(module_click_action(&module, 1, 0), None);
         assert_eq!(module_click_action(&module, 3, 4), None);
         assert_eq!(module_click_action(&module, 3, 0), None);
         let builtin = ModuleValue {
-            click: Some(ModuleClick { button: 1, modifiers: 0, action: Action::Volume }),
+            click: Some(ModuleClick {
+                button: 1,
+                modifiers: 0,
+                action: Action::Volume,
+            }),
             ..module.clone()
         };
         assert_eq!(module_click_action(&builtin, 1, 0), Some(Action::Volume));
@@ -1105,8 +1478,16 @@ mod tests {
     #[test]
     fn module_hit_testing_uses_half_open_rectangles_and_ignores_gaps() {
         let placements = [
-            ModulePlacement { index: 0, x: 10, width: 20 },
-            ModulePlacement { index: 1, x: 35, width: 10 },
+            ModulePlacement {
+                index: 0,
+                x: 10,
+                width: 20,
+            },
+            ModulePlacement {
+                index: 1,
+                x: 35,
+                width: 10,
+            },
         ];
         assert_eq!(hit_test_module(&placements, 9), None);
         assert_eq!(hit_test_module(&placements, 10), Some(0));
@@ -1119,14 +1500,34 @@ mod tests {
 
     #[test]
     fn module_click_dispatch_requires_exact_button_and_modifiers() {
-        let click = ModuleClick { button: 1, modifiers: 4, action: Action::Spawn(&["/usr/bin/true"]) };
+        let click = ModuleClick {
+            button: 1,
+            modifiers: 4,
+            action: Action::Spawn(&["/usr/bin/true"]),
+        };
         let modules = [ModuleValue {
-            name: "test", text: "test".into(), order: 10, priority: 50, alignment: Alignment::Left,
-            foreground: 0xffffff, background: 0, click: Some(click),
+            name: "test",
+            text: "test".into(),
+            order: 10,
+            priority: 50,
+            alignment: Alignment::Left,
+            foreground: 0xffffff,
+            background: 0,
+            click: Some(click),
         }];
-        let placements = [ModulePlacement { index: 0, x: 20, width: 30 }];
-        assert_eq!(module_click_at(&modules, &placements, 20, 1, 4), Some(click));
-        assert_eq!(module_click_at(&modules, &placements, 49, 1, 4), Some(click));
+        let placements = [ModulePlacement {
+            index: 0,
+            x: 20,
+            width: 30,
+        }];
+        assert_eq!(
+            module_click_at(&modules, &placements, 20, 1, 4),
+            Some(click)
+        );
+        assert_eq!(
+            module_click_at(&modules, &placements, 49, 1, 4),
+            Some(click)
+        );
         assert_eq!(module_click_at(&modules, &placements, 50, 1, 4), None);
         assert_eq!(module_click_at(&modules, &placements, 25, 3, 4), None);
         assert_eq!(module_click_at(&modules, &placements, 25, 1, 0), None);
@@ -1135,20 +1536,38 @@ mod tests {
     #[test]
     fn module_click_dispatch_rejects_stale_or_out_of_range_indices() {
         let modules = [ModuleValue {
-            name: "test", text: "test".into(), order: 10, priority: 50, alignment: Alignment::Left,
-            foreground: 0xffffff, background: 0,
-            click: Some(ModuleClick { button: 1, modifiers: 0, action: Action::Spawn(&["/usr/bin/true"]) }),
+            name: "test",
+            text: "test".into(),
+            order: 10,
+            priority: 50,
+            alignment: Alignment::Left,
+            foreground: 0xffffff,
+            background: 0,
+            click: Some(ModuleClick {
+                button: 1,
+                modifiers: 0,
+                action: Action::Spawn(&["/usr/bin/true"]),
+            }),
         }];
-        let placements = [ModulePlacement { index: 5, x: 0, width: 10 }];
+        let placements = [ModulePlacement {
+            index: 5,
+            x: 0,
+            width: 10,
+        }];
         assert_eq!(module_click_at(&modules, &placements, 1, 1, 0), None);
     }
 
     #[test]
     fn structured_wire_rejects_disabled_metric_modules() {
         let source = ModuleValue {
-            name: MODULES[0].name, text: "CPU 42%".into(), order: 10, priority: MODULES[0].priority,
-            alignment: MODULES[0].alignment, foreground: MODULES[0].foreground,
-            background: MODULES[0].background, click: MODULES[0].click,
+            name: MODULES[0].name,
+            text: "CPU 42%".into(),
+            order: 10,
+            priority: MODULES[0].priority,
+            alignment: MODULES[0].alignment,
+            foreground: MODULES[0].foreground,
+            background: MODULES[0].background,
+            click: MODULES[0].click,
         };
         let wire = encode_modules(&[source]);
         assert!(decode_modules(&wire).unwrap().is_empty());
@@ -1158,9 +1577,8 @@ mod tests {
     #[test]
     fn structured_wire_ignores_disabled_duplicate_and_unconfigured_records() {
         let name = MODULES[0].name;
-        let wire = format!(
-            "@dwm-modules-v1\n{name}\tfirst\n{name}\tsecond\nnot-configured\tignored\n"
-        );
+        let wire =
+            format!("@dwm-modules-v1\n{name}\tfirst\n{name}\tsecond\nnot-configured\tignored\n");
         assert!(decode_modules(&wire).unwrap().is_empty());
     }
 
@@ -1183,7 +1601,8 @@ mod tests {
     #[test]
     fn network_counter_reader_can_sample_procfs() {
         // The loopback interface is intentionally excluded from aggregate mode.
-        let (rx, tx) = network_counters(None).expect("Linux procfs network counters should be readable");
+        let (rx, tx) =
+            network_counters(None).expect("Linux procfs network counters should be readable");
         assert!(rx > 0 || tx > 0 || network_counters(Some("lo")).is_none());
         assert!(network_counters(Some("dwm-rs-no-such-interface")).is_none());
     }

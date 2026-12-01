@@ -273,6 +273,7 @@ pub fn spawn_ticker(
             };
 
             let mut tick_counter: u32 = 0;
+            let mut last_minute: Option<u64> = None;
             let mut last_network_text: Option<String> = None;
             let mut last_system_text: Option<String> = None;
             loop {
@@ -285,8 +286,14 @@ pub fn spawn_ticker(
                 if let Some(text) = latest_system_text {
                     if last_system_text.as_ref() != Some(&text) {
                         let _ = ProtoConnectionExt::change_property(
-                            &conn, PropMode::REPLACE, root, system_status, utf8_string,
-                            8, text.len() as u32, text.as_bytes(),
+                            &conn,
+                            PropMode::REPLACE,
+                            root,
+                            system_status,
+                            utf8_string,
+                            8,
+                            text.len() as u32,
+                            text.as_bytes(),
                         );
                         last_system_text = Some(text);
                     }
@@ -315,14 +322,21 @@ pub fn spawn_ticker(
                     }
                 }
 
-                let _ = WrapperConnectionExt::change_property32(
-                    &conn,
-                    PropMode::REPLACE,
-                    root,
-                    clock_tick,
-                    utf8_string,
-                    &[tick_counter],
-                );
+                // The bar clock shows HH:MM, so wake the window manager only
+                // when the minute changes (once a minute, not once a second).
+                // Status and module snapshots above are published on change.
+                let minute = unix_seconds() / 60;
+                if last_minute != Some(minute) {
+                    last_minute = Some(minute);
+                    let _ = WrapperConnectionExt::change_property32(
+                        &conn,
+                        PropMode::REPLACE,
+                        root,
+                        clock_tick,
+                        utf8_string,
+                        &[tick_counter],
+                    );
+                }
                 if conn.flush().is_err() {
                     break;
                 }

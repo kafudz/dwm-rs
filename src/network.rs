@@ -39,7 +39,7 @@ use crate::keys::{KeyMap, CLEANMASK, CONTROL, LOCK, MOD4, SHIFT};
 use crate::menu::{
     exit_when_orphaned, keymap, keysym_to_char, mix, round_corners, PopupSession, WorkspaceWatch,
 };
-use crate::util::Rect;
+use crate::util::{wait_for_x_input, Rect};
 
 const NET_WM_CLASS: &[u8] = b"dwm-rs-network\0dwm-rs-network\0";
 const NET_TITLE: &[u8] = b"dwm-rs network";
@@ -101,10 +101,6 @@ const MAX_APS: usize = 8;
 const WHEEL_STEP: i32 = 5;
 /// How often the system popup re-reads sysfs so battery percentage stays live.
 const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const BATTERY_POLL_TICK: Duration = Duration::from_millis(100);
-/// Input poll interval for popups that also wait for periodic state refreshes.
-/// Shorter than the battery tick so clicks and keys stay responsive.
-const EVENT_POLL_TICK: Duration = Duration::from_millis(25);
 const EDITOR: &str = "nm-connection-editor";
 /// Hardware/service queries must not keep a just-opened popup waiting forever.
 const READ_COMMAND_TIMEOUT: Duration = Duration::from_millis(1800);
@@ -263,11 +259,15 @@ fn status_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<E
         .stderr(Stdio::null());
     let mut child = command.spawn()?;
     let deadline = Instant::now() + timeout;
+    let mut delay = Duration::from_millis(2);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(10));
+                // Back off: quick commands are noticed within a few ms, slow
+                // ones cost at most 20 wake-ups a second.
+                thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(50));
             }
             Ok(None) => {
                 let _ = stop_child(&mut child);
@@ -913,7 +913,7 @@ fn run_power(action: Power) -> Result<()> {
     }
 
     let mut cmd = match action {
-        Power::Lock => unreachable!("Lock is handled above"),
+        Power::Lock => return Err(anyhow!("lock is started before this point")),
         Power::Logout => {
             let mut cmd = Command::new("loginctl");
             match std::env::var("XDG_SESSION_ID") {
@@ -2369,27 +2369,30 @@ fn popup_loop(
                 if let Some(event) = conn.poll_for_event()? {
                     break Some(event);
                 }
-                if last_bt_poll.elapsed() >= BT_POLL_INTERVAL {
+                let due = BT_POLL_INTERVAL.saturating_sub(last_bt_poll.elapsed());
+                if due.is_zero() {
                     last_bt_poll = Instant::now();
                     if refresh_check.is_some_and(|changed| changed()) {
                         return Ok(Some(PopupAction::Refresh));
                     }
+                    continue;
                 }
-                thread::sleep(EVENT_POLL_TICK);
+                wait_for_x_input(conn, due)?;
             }
         } else if mode == PopupMode::System {
             loop {
                 if let Some(event) = conn.poll_for_event()? {
                     break Some(event);
                 }
-                if last_battery_poll.elapsed() >= BATTERY_POLL_INTERVAL {
+                let due = BATTERY_POLL_INTERVAL.saturating_sub(last_battery_poll.elapsed());
+                if due.is_zero() {
                     if let Some(battery) = read_battery() {
                         panel.battery = Some(battery);
                     }
                     last_battery_poll = Instant::now();
                     break None;
                 }
-                thread::sleep(BATTERY_POLL_TICK);
+                wait_for_x_input(conn, due)?;
             }
         } else {
             Some(conn.wait_for_event()?)
@@ -2506,7 +2509,10 @@ fn popup_loop(
                     },
                     3 => {
                         pending_power = None;
-                        if matches!(kind, Some(Kind::BtDevice | Kind::BtDeviceActive | Kind::BtDeviceLowBattery)) {
+                        if matches!(
+                            kind,
+                            Some(Kind::BtDevice | Kind::BtDeviceActive | Kind::BtDeviceLowBattery)
+                        ) {
                             if let Some(line) = row_index.and_then(|row| lines.get(row)) {
                                 return Ok(Some(PopupAction::BluetoothForget(line.id.clone())));
                             }
@@ -3580,7 +3586,7 @@ mod process_tests {
 
     #[test]
     fn textual_status_labels_keep_their_popup_actions_and_state_colors() {
-        use super::{StatusIcon, status_label_kind, status_label_foreground};
+        use super::{status_label_foreground, status_label_kind, StatusIcon};
 
         assert_eq!(status_label_kind("WIFI"), Some(StatusIcon::Network));
         assert_eq!(status_label_kind("LAN"), Some(StatusIcon::Network));
@@ -3599,7 +3605,7 @@ mod process_tests {
 
     #[test]
     fn network_states_are_converted_to_readable_labels() {
-        use super::{ICON_CONNECTING, ICON_OFFLINE, ICON_WIRED, ICON_WIFI, network_status_label};
+        use super::{network_status_label, ICON_CONNECTING, ICON_OFFLINE, ICON_WIFI, ICON_WIRED};
 
         assert_eq!(network_status_label(ICON_WIFI), "WIFI");
         assert_eq!(network_status_label(ICON_WIRED), "LAN");

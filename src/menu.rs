@@ -1032,7 +1032,9 @@ fn draw(
             conn.setup(),
         )?);
     }
-    let image = image.as_mut().expect("image buffer was just allocated");
+    let Some(image) = image.as_mut() else {
+        return Err(anyhow!("image buffer is unavailable"));
+    };
     write_pixels(image, pixels.as_slice());
     image.put(conn, window, gc, 0, 0)?;
     Ok(())

@@ -1,5 +1,31 @@
 //! Geometry and tag helpers shared by layouts and the window manager.
 
+use std::time::Duration;
+
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use x11rb::rust_connection::RustConnection;
+
+/// Sleep in the kernel until the X11 socket is readable or `timeout` expires.
+///
+/// Popups that also need a periodic refresh use this instead of
+/// `poll_for_event` plus `thread::sleep`, which woke the CPU 10-40 times a
+/// second while a popup sat idle. Input now wakes the process immediately and
+/// an idle popup wakes only when its next refresh is actually due.
+pub(crate) fn wait_for_x_input(conn: &RustConnection, timeout: Duration) -> rustix::io::Result<()> {
+    let limit = Timespec {
+        tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: timeout.subsec_nanos() as _,
+    };
+    let mut fds = [PollFd::new(conn.stream(), PollFlags::IN)];
+    loop {
+        match poll(&mut fds, Some(&limit)) {
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// A rectangle in root-window coordinates. `w`/`h` are always >= 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rect {

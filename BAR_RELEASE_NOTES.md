@@ -170,3 +170,22 @@ tests still need to be run on a Rust build host.
 
 Validation: source-level checks only; Cargo, rustc, and rustfmt are unavailable
 in this environment. Run formatting, Clippy, and tests on a Rust build host.
+
+## Stable CPU usage and panic-free paths
+
+- Popups with periodic refresh (network/Bluetooth, system/battery) now sleep in
+  `poll(2)` on the X11 socket until input arrives or the next refresh is due.
+  The old 25 ms / 100 ms `poll_for_event` + `sleep` spin (10-40 wake-ups per
+  second while a popup was open) is gone.
+- The calendar popup checks the weather channel at 10 Hz instead of 50 Hz and
+  wakes immediately on input.
+- The clock ticker publishes `_DWM_RS_CLOCK_TICK` once per minute, not once per
+  second, so the WM no longer wakes and re-checks the clock every second.
+- Child-process wait loops (`status_with_timeout`, module commands) back off
+  from 2 ms to 50 ms instead of a fixed 10 ms poll.
+- Removed the last `expect`/`unreachable!` sites in non-test code; they return
+  errors instead of aborting the WM (`panic = "abort"`).
+- The crate still has `#![deny(unsafe_code)]`; no unsafe code was added.
+
+Validation: static review only (rustfmt applied). Run `cargo clippy` and
+`cargo test` on a build host.

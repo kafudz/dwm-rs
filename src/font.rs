@@ -270,8 +270,7 @@ impl FontSet {
     /// Baseline used by [`Self::draw_text`] for a line vertically centred in
     /// an image of `image_height` pixels.
     pub fn baseline_y(&self, image_height: u32) -> i32 {
-        let baseline = (image_height as i64 - self.height as i64) / 2
-            + self.ascent as i64;
+        let baseline = (image_height as i64 - self.height as i64) / 2 + self.ascent as i64;
         baseline.clamp(i32::MIN as i64, i32::MAX as i64) as i32
     }
 
@@ -279,11 +278,9 @@ impl FontSet {
     /// centred line box used by [`Self::draw_text`]. Useful for image-based
     /// tray icons, which cannot share a text baseline directly.
     pub fn cap_center_y(&self, image_height: u32) -> i32 {
-        let top = self.baseline_y(image_height) as i64
-            - self.cap_ymin as i64
-            - self.cap_height as i64;
-        (top + self.cap_height as i64 / 2)
-            .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+        let top =
+            self.baseline_y(image_height) as i64 - self.cap_ymin as i64 - self.cap_height as i64;
+        (top + self.cap_height as i64 / 2).clamp(i32::MIN as i64, i32::MAX as i64) as i32
     }
 
     /// Index of the first font that has a glyph for `c`. Fallback faces are
@@ -501,8 +498,7 @@ impl FontSet {
                 .max(0.01);
             let px = (probe * scale).max(1.0);
             let (metrics, pixels) = font.rasterize(c, px);
-            (metrics.width > 0 && metrics.height > 0)
-                .then(|| Rc::new(Glyph { metrics, pixels }))
+            (metrics.width > 0 && metrics.height > 0).then(|| Rc::new(Glyph { metrics, pixels }))
         });
 
         let mut cache = self.icon_cache.borrow_mut();
@@ -735,7 +731,10 @@ mod tests {
         };
         let baseline = font.baseline_y(32) as i64;
         let top = baseline - font.cap_ymin as i64 - font.cap_height as i64;
-        assert_eq!(font.cap_center_y(32) as i64, top + font.cap_height as i64 / 2);
+        assert_eq!(
+            font.cap_center_y(32) as i64,
+            top + font.cap_height as i64 / 2
+        );
         assert!(font.cap_height > 0);
     }
 

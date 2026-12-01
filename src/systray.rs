@@ -671,7 +671,11 @@ impl Systray {
             return Ok(());
         }
 
-        let placement_status_width = if config.systray_centered { 0 } else { status_width };
+        let placement_status_width = if config.systray_centered {
+            0
+        } else {
+            status_width
+        };
         // Even in centered-clock mode the right edge of the available tray
         // slot depends on the Caps Lock/launcher/status cluster, so keep that
         // anchor in the signature and refresh when the status width changes.
@@ -885,10 +889,7 @@ mod tests {
     fn tray_is_hidden_instead_of_overlapping_when_clock_interval_is_too_narrow() {
         let config = &crate::config::DEFAULT_CONFIG;
         let mon = Rect::new(0, 0, 1920, 32);
-        assert_eq!(
-            tray_x(mon, 150, 40, Some(1030), Some(1020), config),
-            None
-        );
+        assert_eq!(tray_x(mon, 150, 40, Some(1030), Some(1020), config), None);
         assert_eq!(tray_x(mon, 64, 40, Some(1200), None, config), None);
     }
 
@@ -903,9 +904,7 @@ mod tests {
         );
         assert_eq!(
             tray_x(mon, 64, 40, None, None, &config),
-            Some(
-                1920 - 64 - 40 - config.status_gap as i32 - config.systray_network_gap as i32
-            )
+            Some(1920 - 64 - 40 - config.status_gap as i32 - config.systray_network_gap as i32)
         );
         assert_eq!(tray_x(mon, 64, 40, Some(10), None, &config), Some(0));
     }

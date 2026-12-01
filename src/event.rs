@@ -398,8 +398,7 @@ fn handle_button(
                         .center_module_layout_for_monitor(idx)
                         .map(|layout| layout.clock_span)
                         .filter(|(sx, sw)| {
-                            *sx >= left_end
-                                && sx.saturating_add(*sw as i32) <= barw
+                            *sx >= left_end && sx.saturating_add(*sw as i32) <= barw
                         });
                     if let Some((cx, cw)) = span {
                         let cx_end = cx.saturating_add(cw as i32);

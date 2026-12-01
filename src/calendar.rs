@@ -15,7 +15,7 @@ use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,7 +36,10 @@ use crate::font::{FontSet, POPUP_ICON_SIZE};
 use crate::keys::KeyMap;
 use crate::menu::{exit_when_orphaned, keymap, mix, parse_rect, PopupSession, WorkspaceWatch};
 use crate::network::output_with_timeout;
-use crate::util::Rect;
+use crate::util::{wait_for_x_input, Rect};
+
+/// How often an in-flight weather fetch is checked while the calendar idles.
+const WEATHER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 const CAL_WM_CLASS: &[u8] = b"dwm-rs-calendar\0dwm-rs-calendar\0";
 const CAL_TITLE: &[u8] = b"dwm-rs calendar";
@@ -735,7 +738,9 @@ fn draw(
             conn.setup(),
         )?);
     }
-    let image = image.as_mut().expect("image buffer was just allocated");
+    let Some(image) = image.as_mut() else {
+        return Err(anyhow!("image buffer is unavailable"));
+    };
     write_pixels(image, pixels.as_slice());
     image.put(conn, window, gc, 0, 0)?;
     Ok(())
@@ -787,14 +792,17 @@ fn calendar_loop(
             if let Some(event) = conn.poll_for_event()? {
                 break Some(event);
             }
-            match weather_rx.recv_timeout(Duration::from_millis(20)) {
+            match weather_rx.try_recv() {
                 Ok(updated) => {
                     weather = updated;
                     break None;
                 }
-                Err(RecvTimeoutError::Disconnected) => break Some(conn.wait_for_event()?),
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(TryRecvError::Disconnected) => break Some(conn.wait_for_event()?),
+                Err(TryRecvError::Empty) => {}
             }
+            // Sleep in the kernel until input arrives or the weather check
+            // is due again (10 Hz at most, instead of a 50 Hz spin).
+            wait_for_x_input(conn, WEATHER_POLL_INTERVAL)?;
         };
         let Some(event) = event else {
             continue;
