@@ -371,7 +371,6 @@ fn handle_button(
                     0
                 };
                 let network = wm.network_span(idx).filter(|&(nx, _)| nx >= left_end);
-                let caps = wm.caps_span(idx);
                 if x > barw - statusw - gap && x < barw - gap {
                     region = Click::StatusText;
                 } else if network.is_some_and(|(nx, nw)| x >= nx && x < nx + nw as i32) {
