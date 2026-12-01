@@ -63,6 +63,7 @@ const POPUP_OVERLINE_Y: i32 = 0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupAnchor {
     Clock,
+    Launcher,
     Status(StatusIcon),
 }
 
@@ -225,6 +226,15 @@ fn clock_overline_width_scaled(text_width: u32, clock_icon_size: u32, clock_icon
     clock_icon_size
         .saturating_add(clock_icon_gap)
         .saturating_add(text_width)
+}
+
+/// The launcher uses the same top-edge popup indicator as textual status
+/// controls while its application menu is open.
+fn launcher_overline_span(
+    active_popup: Option<PopupAnchor>,
+    launcher_span: (i32, u32),
+) -> Option<(i32, u32)> {
+    (active_popup == Some(PopupAnchor::Launcher)).then_some(launcher_span)
 }
 
 /// Convert the right edge of the padded clock hitbox to the visible content
@@ -1082,6 +1092,11 @@ impl Bar {
                         c.sel_fg,
                     );
                 }
+                if let Some(launcher_overline) =
+                    launcher_overline_span(active_popup, launcher)
+                {
+                    overline = Some(launcher_overline);
+                }
             }
             right_limit = right_limit.min(caps_x.max(0));
             Some(caps_x)
@@ -1479,13 +1494,13 @@ mod tests {
     fn launcher_sits_right_of_caps_with_balanced_gaps() {
         assert_eq!(LAUNCHER_ICON.chars().count(), 1);
         assert_eq!(LAUNCHER_ICON, "\u{f0349}");
-        assert_eq!(LAUNCHER_GAP, 15);
+        assert_eq!(LAUNCHER_GAP, 20);
         assert_eq!(LAUNCHER_NETWORK_GAP, 15);
         assert_eq!(LAUNCHER_ICON_SIZE, 14);
         assert_eq!(CAPS_ICON_SIZE, 14);
 
-        // Status cluster box at 1700; its first label starts 2 px in. Both
-        // launcher gaps match the bar renderer at the 15 px reference size.
+        // Status cluster box at 1700; its first label starts 2 px in. The
+        // Caps Lock-to-launcher gap is 20 px; launcher-to-status remains 15 px.
         let (caps, launcher) = status_icon_prefix_spans_for(
             Some(1700),
             1900,
@@ -1495,7 +1510,7 @@ mod tests {
             10,
             10,
         );
-        assert_eq!(caps, (1652, 10));
+        assert_eq!(caps, (1647, 10));
         assert_eq!(launcher, (1677, 10));
         assert_eq!(caps.0 + caps.1 as i32 + LAUNCHER_GAP as i32, launcher.0);
         assert_eq!(
@@ -1513,7 +1528,7 @@ mod tests {
             10,
             10,
         );
-        assert_eq!(caps, (1850, 10));
+        assert_eq!(caps, (1845, 10));
         assert_eq!(launcher, (1875, 10));
         assert_eq!(
             launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,
@@ -1531,10 +1546,10 @@ mod tests {
             CAPS_ICON_SIZE,
             LAUNCHER_ICON_SIZE,
         );
-        assert_eq!(caps, (1644, 14));
+        assert_eq!(caps, (1639, 14));
         assert_eq!(launcher, (1673, 14));
 
-        // The 14 px cells leave the configured 15 px gaps and never overflow.
+        // The 14 px cells leave the configured 20/15 px gaps and never overflow.
         let (caps, launcher) = status_icon_prefix_spans_for(
             Some(i32::MIN),
             0,
@@ -1568,6 +1583,20 @@ mod tests {
         let text = "WIFI VOL";
         assert_eq!(status_label_index_for(&text, StatusIcon::Network), Some(0));
         assert_eq!(status_label_index_for(&text, StatusIcon::Volume), Some(1));
+    }
+
+    #[test]
+    fn launcher_overline_matches_its_clickable_cell_only_while_open() {
+        let launcher_span = (120, 14);
+        assert_eq!(launcher_overline_span(None, launcher_span), None);
+        assert_eq!(
+            launcher_overline_span(Some(PopupAnchor::Clock), launcher_span),
+            None
+        );
+        assert_eq!(
+            launcher_overline_span(Some(PopupAnchor::Launcher), launcher_span),
+            Some(launcher_span)
+        );
     }
 
     #[test]

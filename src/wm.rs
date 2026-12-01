@@ -132,6 +132,7 @@ fn watch_caps_lock(conn: &RustConnection) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PopupKind {
     Calendar,
+    Menu,
     Network,
     Volume,
     /// Brightness, battery and the power/session buttons.
@@ -2672,6 +2673,66 @@ impl Wm {
         {
             Ok(child) => Self::track_child(child),
             Err(e) => tracing::error!("failed to open applications menu: {e}"),
+        }
+    }
+
+    /// Open the applications menu from the bar launcher and keep the launcher
+    /// marked with the same top overline used by the other active popup
+    /// controls. A second launcher click toggles this menu closed.
+    pub fn spawn_launcher_menu(&mut self, mode: MenuMode) {
+        let menu_is_running = if let Some((kind, child)) = self.popup_child.as_mut() {
+            if *kind == PopupKind::Menu {
+                match child.try_wait() {
+                    Ok(None) => true,
+                    Ok(Some(_)) => false,
+                    Err(error) => {
+                        tracing::warn!("could not inspect launcher menu child: {error}");
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if menu_is_running {
+            self.stop_popup_child();
+            return;
+        }
+
+        // Only one built-in popup/menu child may be active at a time.
+        self.stop_popup_child();
+
+        let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
+        let exe = strip_deleted_suffix(exe);
+        let mode = mode.as_arg().to_owned();
+        let monitor_idx = self.focused_monitor;
+        let area = self
+            .monitors
+            .get(monitor_idx)
+            .map(|mon| mon.full_geometry)
+            .unwrap_or(self.screen_rect);
+        let geometry = format!("{},{},{},{}", area.x, area.y, area.w, area.h);
+        let argv = ["--menu", &mode, "--geometry", &geometry];
+        match Command::new(exe)
+            .args(argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Ok(child) => {
+                self.popup_child = Some((PopupKind::Menu, child));
+                self.active_popup = Some((monitor_idx, PopupAnchor::Launcher));
+                self.draw_bar(monitor_idx);
+            }
+            Err(error) => {
+                tracing::error!("failed to open applications menu: {error}");
+            }
         }
     }
 

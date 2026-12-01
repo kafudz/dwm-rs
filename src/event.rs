@@ -429,7 +429,15 @@ fn handle_button(
                 },
                 _ => action,
             };
-            wm.execute(action);
+            if region == Click::Launcher {
+                if let crate::keys::Action::Menu(mode) = action {
+                    wm.spawn_launcher_menu(mode);
+                } else {
+                    wm.execute(action);
+                }
+            } else {
+                wm.execute(action);
+            }
         }
         return;
     }
