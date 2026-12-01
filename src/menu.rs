@@ -198,12 +198,18 @@ impl DesktopApp {
             return;
         };
         argv.remove(0);
-        let _ = Command::new(program)
+        // Keep the handle and wait for it: a dropped `Child` is never reaped
+        // and stays `<defunct>` for as long as this process lives.
+        match Command::new(program)
             .args(argv)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            Ok(child) => crate::network::reap_in_background(child),
+            Err(error) => eprintln!("dwm-rs: could not launch {:?}: {error}", self.name),
+        }
     }
 }
 

@@ -3586,16 +3586,17 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
 
     match result? {
         Some(PopupAction::EditConnections) => {
-            if let Err(err) = Command::new(EDITOR)
+            match Command::new(EDITOR)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
             {
-                report_action_error(
+                Ok(child) => reap_in_background(child),
+                Err(err) => report_action_error(
                     "Edit connections",
                     anyhow!("could not start {EDITOR}: {err}"),
-                );
+                ),
             }
         }
         Some(PopupAction::ConnectWifi(ssid)) => {

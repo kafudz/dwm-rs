@@ -216,3 +216,13 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
 - Cairo/Pango was evaluated and not adopted: it adds C dependencies (glib,
   harfbuzz, fontconfig), a larger resident set and wake-ups, and unsafe code
   outside this crate's control. The renderer stays pure safe Rust.
+
+## Zombie fix: menu and connection-editor launches
+
+- Applications started from the built-in menu and the network popup's
+  "edit connections" button were spawned and the `Child` handle dropped, so
+  they stayed `<defunct>` while the launching process lived. Both now hand the
+  child to a reaper thread.
+- Every other spawn site was audited: window-manager launches go through the
+  shared child reaper, command helpers wait or kill-and-wait on timeout, and
+  in-place restarts adopt inherited children at startup.
