@@ -189,3 +189,13 @@ in this environment. Run formatting, Clippy, and tests on a Rust build host.
 
 Validation: static review only (rustfmt applied). Run `cargo clippy` and
 `cargo test` on a build host.
+
+## Battery popup: size and health
+
+- Two dim rows below the battery slider and time estimate:
+  `Size 41.6 Wh (design 45.0 Wh)` and `Health 92% · 312 cycles`.
+- Read from `/sys/class/power_supply/BAT*` (`energy_full[_design]`, or
+  `charge_full[_design]` converted with `voltage_min_design`, plus
+  `cycle_count`). Missing data shows "unavailable"; the cycle count is only
+  shown when the driver exposes it.
+- Health = full capacity / design capacity, rounded.

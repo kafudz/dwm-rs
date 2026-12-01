@@ -617,6 +617,12 @@ pub struct Battery {
     pub state: &'static str,
     pub time_to_empty: Option<u32>,
     pub time_to_full: Option<u32>,
+    /// Energy the battery holds when full today, in micro-watt-hours.
+    pub full_uwh: Option<u64>,
+    /// Energy it held when new (design capacity), in micro-watt-hours.
+    pub design_uwh: Option<u64>,
+    /// Charge cycles reported by the kernel, when the driver exposes them.
+    pub cycles: Option<u32>,
 }
 
 pub fn parse_battery(capacity: &str, status: &str) -> Option<Battery> {
@@ -644,7 +650,71 @@ pub fn parse_battery_with_estimates(
         state,
         time_to_empty,
         time_to_full,
+        full_uwh: None,
+        design_uwh: None,
+        cycles: None,
     })
+}
+
+/// Size and wear data from `power_supply` counters, as
+/// `(full µWh, design µWh)`. Some drivers report energy (µWh), others charge
+/// (µAh); charge is converted with the design voltage.
+fn battery_capacity_uwh(
+    energy_full: Option<u64>,
+    energy_design: Option<u64>,
+    charge_full: Option<u64>,
+    charge_design: Option<u64>,
+    voltage_design_uv: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    let positive = |v: Option<u64>| v.filter(|&v| v > 0);
+    if positive(energy_full).is_some() || positive(energy_design).is_some() {
+        return (positive(energy_full), positive(energy_design));
+    }
+    let Some(volts) = positive(voltage_design_uv) else {
+        return (None, None);
+    };
+    let convert =
+        |charge: Option<u64>| positive(charge).map(|c| c.saturating_mul(volts) / 1_000_000);
+    (convert(charge_full), convert(charge_design))
+}
+
+/// Battery health: current full capacity as a percentage of design capacity.
+pub fn battery_health_percent(b: Battery) -> Option<u32> {
+    let (full, design) = (b.full_uwh?, b.design_uwh?);
+    if design == 0 {
+        return None;
+    }
+    let percent = full.saturating_mul(100).saturating_add(design / 2) / design;
+    u32::try_from(percent).ok()
+}
+
+fn format_wh(uwh: u64) -> String {
+    let tenths = (uwh + 50_000) / 100_000;
+    format!("{}.{} Wh", tenths / 10, tenths % 10)
+}
+
+/// "Size" row: today's full capacity, with the design capacity when known.
+pub fn battery_size_text(b: Battery) -> String {
+    match (b.full_uwh, b.design_uwh) {
+        (Some(full), Some(design)) => {
+            format!("Size {} (design {})", format_wh(full), format_wh(design))
+        }
+        (Some(full), None) => format!("Size {}", format_wh(full)),
+        (None, Some(design)) => format!("Size {} (design)", format_wh(design)),
+        (None, None) => "Size unavailable".to_owned(),
+    }
+}
+
+/// "Health" row: wear as a percentage, plus the cycle count when exposed.
+pub fn battery_health_text(b: Battery) -> String {
+    let mut text = match battery_health_percent(b) {
+        Some(percent) => format!("Health {percent}%"),
+        None => "Health unavailable".to_owned(),
+    };
+    if let Some(cycles) = b.cycles.filter(|&c| c > 0) {
+        text.push_str(&format!(" \u{b7} {cycles} cycles"));
+    }
+    text
 }
 
 fn battery_estimates_from_counters(
@@ -768,7 +838,18 @@ pub fn read_battery() -> Option<Battery> {
         full = full.or(charge.1);
     }
 
-    parse_battery_with_estimates(&capacity, &status, empty, full)
+    let mut battery = parse_battery_with_estimates(&capacity, &status, empty, full)?;
+    let (full_uwh, design_uwh) = battery_capacity_uwh(
+        read_sysfs_u64(&dir, "energy_full"),
+        read_sysfs_u64(&dir, "energy_full_design"),
+        read_sysfs_u64(&dir, "charge_full"),
+        read_sysfs_u64(&dir, "charge_full_design"),
+        read_sysfs_u64(&dir, "voltage_min_design"),
+    );
+    battery.full_uwh = full_uwh;
+    battery.design_uwh = design_uwh;
+    battery.cycles = read_sysfs_u64(&dir, "cycle_count").and_then(|c| u32::try_from(c).ok());
+    Some(battery)
 }
 
 pub fn parse_brightness(out: &str) -> Option<u32> {
@@ -857,6 +938,7 @@ enum Kind {
     BrightnessSlider,
     BatteryBar,
     BatteryEstimate,
+    BatteryInfo,
     OutputHeader,
     Output,
     OutputActive,
@@ -1531,6 +1613,8 @@ fn push_battery(lines: &mut Vec<Line>, panel: Panel) {
         ));
         lines.push(line(Kind::BatteryBar, "", ""));
         lines.push(line(Kind::BatteryEstimate, "", battery_estimate(b)));
+        lines.push(line(Kind::BatteryInfo, "", battery_size_text(b)));
+        lines.push(line(Kind::BatteryInfo, "", battery_health_text(b)));
     }
 }
 
@@ -1803,7 +1887,7 @@ impl Metrics {
         let track_min_w = ui_px(TRACK_MIN_WIDTH);
 
         let row_width = lines.iter().fold(0u32, |widest, l| {
-            let text_x = if l.kind == Kind::BatteryEstimate {
+            let text_x = if matches!(l.kind, Kind::BatteryEstimate | Kind::BatteryInfo) {
                 pad.saturating_add(track_inset)
             } else if l.icon.is_empty() {
                 pad
@@ -2079,7 +2163,7 @@ fn draw(
             | Kind::BtDeviceActive
             | Kind::Active => colors.sel_fg,
             Kind::BtDeviceLowBattery => 0xff5f5f,
-            Kind::Dim | Kind::BatteryEstimate => dim,
+            Kind::Dim | Kind::BatteryEstimate | Kind::BatteryInfo => dim,
             Kind::Action | Kind::BluetoothScan => colors.sel_fg,
             _ => colors.norm_fg,
         };
@@ -2113,6 +2197,9 @@ fn draw(
                     state: "",
                     time_to_empty: None,
                     time_to_full: None,
+                    full_uwh: None,
+                    design_uwh: None,
+                    cycles: None,
                 });
                 let fill = if b.charging {
                     0x0050_b070
@@ -2230,7 +2317,7 @@ fn draw(
                 fg,
             );
         }
-        let x = if l.kind == Kind::BatteryEstimate {
+        let x = if matches!(l.kind, Kind::BatteryEstimate | Kind::BatteryInfo) {
             bounds.0
         } else if icon.is_empty() {
             pad as i32
@@ -3611,6 +3698,46 @@ mod process_tests {
         assert_eq!(network_status_label(ICON_WIRED), "LAN");
         assert_eq!(network_status_label(ICON_CONNECTING), "WAIT");
         assert_eq!(network_status_label(ICON_OFFLINE), "OFF");
+    }
+
+    #[test]
+    fn battery_capacity_prefers_energy_and_converts_charge() {
+        use super::battery_capacity_uwh as cap;
+        assert_eq!(
+            cap(Some(41_600_000), Some(45_000_000), None, None, None),
+            (Some(41_600_000), Some(45_000_000))
+        );
+        // 3 000 000 µAh at 11.4 V = 34.2 Wh.
+        assert_eq!(
+            cap(
+                None,
+                None,
+                Some(3_000_000),
+                Some(3_500_000),
+                Some(11_400_000)
+            ),
+            (Some(34_200_000), Some(39_900_000))
+        );
+        assert_eq!(cap(None, None, Some(3_000_000), None, None), (None, None));
+        assert_eq!(cap(Some(0), Some(0), None, None, None), (None, None));
+    }
+
+    #[test]
+    fn battery_health_and_size_text() {
+        let mut b = super::parse_battery("80", "Discharging").expect("battery");
+        assert_eq!(super::battery_health_text(b), "Health unavailable");
+        assert_eq!(super::battery_size_text(b), "Size unavailable");
+        b.full_uwh = Some(41_600_000);
+        b.design_uwh = Some(45_000_000);
+        b.cycles = Some(312);
+        assert_eq!(super::battery_health_percent(b), Some(92));
+        assert_eq!(
+            super::battery_health_text(b),
+            "Health 92% \u{b7} 312 cycles"
+        );
+        assert_eq!(super::battery_size_text(b), "Size 41.6 Wh (design 45.0 Wh)");
+        b.design_uwh = Some(0);
+        assert_eq!(super::battery_health_percent(b), None);
     }
 
     #[test]
