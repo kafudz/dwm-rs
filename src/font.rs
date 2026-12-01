@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use anyhow::{anyhow, Result};
 use fontdb::{Database, Family, Query};
@@ -688,22 +689,99 @@ impl FontSet {
                     *slot = fg;
                     continue;
                 }
-                let dst = *slot;
-                let inv = 255 - alpha;
-                // Rounded division prevents edge darkening on thin strokes/icons.
-                let mix = |shift: u32| {
-                    let num = ((fg >> shift) & 0xff) * alpha + ((dst >> shift) & 0xff) * inv;
-                    (num + 127) / 255
-                };
-                *slot = (mix(16) << 16) | (mix(8) << 8) | mix(0);
+                *slot = blend_pixel(fg, *slot, alpha);
             }
         }
     }
 }
 
+/// sRGB code (0..=255) to linear light scaled to 0..=65535.
+fn srgb_to_linear_table() -> &'static [u32; 256] {
+    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u32; 256];
+        for (code, slot) in table.iter_mut().enumerate() {
+            let c = code as f32 / 255.0;
+            let linear = if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            };
+            *slot = (linear * 65535.0).round().clamp(0.0, 65535.0) as u32;
+        }
+        table
+    })
+}
+
+/// Nearest sRGB code for a linear-light value in 0..=65535.
+fn linear_to_srgb(linear: u32) -> u32 {
+    let table = srgb_to_linear_table();
+    let above = table.partition_point(|&v| v < linear);
+    match above {
+        0 => 0,
+        256.. => 255,
+        i => {
+            // Pick whichever neighbouring code is closer in linear light.
+            if linear - table[i - 1] <= table[i] - linear {
+                (i - 1) as u32
+            } else {
+                i as u32
+            }
+        }
+    }
+}
+
+/// Blend `fg` over `dst` (both 0xRRGGBB) with glyph coverage `alpha` (0..=255).
+///
+/// Mixing happens in linear light instead of on gamma-encoded values. Plain
+/// sRGB blending makes light text on a dark bar look thin and uneven; linear
+/// blending keeps stroke weight consistent for every colour pair. Opaque and
+/// empty coverage short-circuit, so only antialiased edge pixels pay for it.
+fn blend_pixel(fg: u32, dst: u32, alpha: u32) -> u32 {
+    let alpha = alpha.min(255);
+    if alpha == 0 || fg & 0x00ff_ffff == dst & 0x00ff_ffff {
+        return dst & 0x00ff_ffff;
+    }
+    if alpha == 255 {
+        return fg & 0x00ff_ffff;
+    }
+    let table = srgb_to_linear_table();
+    let inv = 255 - alpha;
+    let mix = |shift: u32| {
+        let f = table[((fg >> shift) & 0xff) as usize];
+        let d = table[((dst >> shift) & 0xff) as usize];
+        linear_to_srgb((f * alpha + d * inv + 127) / 255)
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gamma_blend_endpoints_and_identity() {
+        assert_eq!(blend_pixel(0xffffff, 0x000000, 0), 0x000000);
+        assert_eq!(blend_pixel(0xffffff, 0x000000, 255), 0xffffff);
+        assert_eq!(blend_pixel(0x123456, 0x123456, 100), 0x123456);
+        // Every sRGB code survives a round trip through linear light.
+        for code in 0..=255u32 {
+            assert_eq!(linear_to_srgb(srgb_to_linear_table()[code as usize]), code);
+        }
+    }
+
+    #[test]
+    fn gamma_blend_is_monotonic_and_keeps_light_text_weight() {
+        let mut last = 0;
+        for alpha in 0..=255 {
+            let green = (blend_pixel(0xffffff, 0x000000, alpha) >> 8) & 0xff;
+            assert!(green >= last);
+            last = green;
+        }
+        // Half coverage of white on black is ~188 in sRGB, not the naive 128.
+        let half = blend_pixel(0xffffff, 0x000000, 128) & 0xff;
+        assert!((180..=195).contains(&half), "got {half}");
+    }
 
     #[test]
     fn dpi_helpers_handle_96_baseline() {

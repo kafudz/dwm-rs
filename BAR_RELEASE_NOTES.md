@@ -206,3 +206,13 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
   with the same colour and popup overline as before.
 - The button width is the measured label width (at least the old 14 px cell),
   shared by drawing and click hit-testing; the 20 px / 15 px gaps are unchanged.
+
+## Rendering: linear-light text blending
+
+- Glyph and icon edges are now blended in linear light (sRGB tables, no
+  floating point in the per-pixel path) instead of on gamma-encoded values.
+  Light-on-dark text keeps consistent stroke weight; opaque and empty pixels
+  are unchanged and cost nothing extra.
+- Cairo/Pango was evaluated and not adopted: it adds C dependencies (glib,
+  harfbuzz, fontconfig), a larger resident set and wake-ups, and unsafe code
+  outside this crate's control. The renderer stays pure safe Rust.
