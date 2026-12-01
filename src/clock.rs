@@ -21,9 +21,9 @@ pub const CAPS_UNLOCK_ICON: &str = "\u{f09c}";
 pub const CLOCK_ICON_SIZE: u32 = 14;
 pub const CLOCK_ICON_GAP: u32 = 6;
 pub const CAPS_ICON_SIZE: u32 = 14;
-/// Visible space between the launcher icon and the first network icon, which
+/// Visible space between the launcher icon and the first status label, which
 /// is drawn to its right.
-pub const LAUNCHER_NETWORK_GAP: u32 = 9;
+pub const LAUNCHER_NETWORK_GAP: u32 = 12;
 
 /// Application launcher button (nf-md-magnify, a search icon), just right of
 /// the Caps Lock status icon.

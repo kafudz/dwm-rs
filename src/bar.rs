@@ -1256,7 +1256,7 @@ mod tests {
         assert_eq!(LAUNCHER_ICON.chars().count(), 1);
         assert_eq!(LAUNCHER_ICON, "\u{f0349}");
         assert_eq!(LAUNCHER_GAP, 12);
-        assert_eq!(LAUNCHER_NETWORK_GAP, 9);
+        assert_eq!(LAUNCHER_NETWORK_GAP, 12);
         assert_eq!(LAUNCHER_ICON_SIZE, 14);
         assert_eq!(CAPS_ICON_SIZE, 14);
 
@@ -1271,8 +1271,8 @@ mod tests {
             10,
             10,
         );
-        assert_eq!(caps, (1661, 10));
-        assert_eq!(launcher, (1683, 10));
+        assert_eq!(caps, (1658, 10));
+        assert_eq!(launcher, (1680, 10));
         assert_eq!(caps.0 + caps.1 as i32 + LAUNCHER_GAP as i32, launcher.0);
         assert_eq!(
             launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,
@@ -1289,8 +1289,8 @@ mod tests {
             10,
             10,
         );
-        assert_eq!(caps, (1859, 10));
-        assert_eq!(launcher, (1881, 10));
+        assert_eq!(caps, (1856, 10));
+        assert_eq!(launcher, (1878, 10));
         assert_eq!(
             launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,
             1900
@@ -1307,8 +1307,8 @@ mod tests {
             CAPS_ICON_SIZE,
             LAUNCHER_ICON_SIZE,
         );
-        assert_eq!(caps, (1653, 14));
-        assert_eq!(launcher, (1679, 14));
+        assert_eq!(caps, (1650, 14));
+        assert_eq!(launcher, (1676, 14));
 
         // The 14 px cells leave the same configured gaps and never overflow.
         let (caps, launcher) = status_icon_prefix_spans_for(
