@@ -28,7 +28,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::atom::Atoms;
 use crate::clock::{
     clock_text_parts, CAPS_ICON, CAPS_ICON_SIZE, CAPS_UNLOCK_ICON, CLOCK_ICON, CLOCK_ICON_GAP,
-    CLOCK_ICON_SIZE, LAUNCHER_GAP, LAUNCHER_ICON, LAUNCHER_ICON_SIZE, LAUNCHER_NETWORK_GAP,
+    CLOCK_ICON_SIZE, LAUNCHER_GAP, LAUNCHER_ICON_SIZE, LAUNCHER_LABEL, LAUNCHER_NETWORK_GAP,
 };
 use crate::config::Config;
 use crate::font::{dpi_scale, parse_pattern, FontSet};
@@ -558,12 +558,13 @@ impl Bar {
         self.scaled_px(CLOCK_ICON_GAP)
     }
 
-    fn launcher_icon_size(&self) -> u32 {
-        fit_icon_cell_size(
-            self.scaled_px(LAUNCHER_ICON_SIZE),
-            self.height,
-            self.scaled_px(6),
-        )
+    /// Width of the "MENU" launcher button: the measured label in the bar
+    /// font (never narrower than the legacy icon cell). Drawing and mouse
+    /// hit-testing both use this width.
+    fn launcher_label_width(&self) -> u32 {
+        self.font
+            .text_width(LAUNCHER_LABEL)
+            .max(self.scaled_px(LAUNCHER_ICON_SIZE))
     }
 
     fn caps_icon_size(&self) -> u32 {
@@ -589,7 +590,7 @@ impl Bar {
             self.scaled_px(LAUNCHER_GAP),
             self.scaled_px(LAUNCHER_NETWORK_GAP),
             self.caps_icon_size(),
-            self.launcher_icon_size(),
+            self.launcher_label_width(),
         )
     }
 
@@ -1080,19 +1081,17 @@ impl Bar {
             }
             let (launcher_x, launcher_sz) = launcher;
             if launcher_x >= x {
-                if let Some(icon) = LAUNCHER_ICON.chars().next() {
-                    self.font.draw_icon_at_baseline(
-                        &mut pixels,
-                        width,
-                        height,
-                        launcher_x,
-                        self.font.baseline_y(height),
-                        launcher_sz,
-                        launcher_sz,
-                        icon,
-                        c.sel_fg,
-                    );
-                }
+                self.font.draw_text(
+                    &mut pixels,
+                    width,
+                    height,
+                    launcher_x,
+                    0,
+                    launcher_sz,
+                    0,
+                    LAUNCHER_LABEL,
+                    c.sel_fg,
+                );
                 if let Some(launcher_overline) = launcher_overline_span(active_popup, launcher) {
                     overline = Some(launcher_overline);
                 }
@@ -1317,6 +1316,7 @@ pub fn truncate_to_width(text: &str, max_chars: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::LAUNCHER_ICON;
 
     #[test]
     fn truncation() {
@@ -1491,6 +1491,11 @@ mod tests {
         // therefore excludes the complementary half, including odd heights.
         assert_eq!(clock_visible_right(250, 16), 242);
         assert_eq!(clock_visible_right(250, 15), 242);
+    }
+
+    #[test]
+    fn launcher_is_a_menu_text_label() {
+        assert_eq!(LAUNCHER_LABEL, "MENU");
     }
 
     #[test]

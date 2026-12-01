@@ -28,7 +28,9 @@ pub const LAUNCHER_NETWORK_GAP: u32 = 15;
 /// Application launcher button (nf-md-magnify, a search icon), just right of
 /// the Caps Lock status icon.
 pub const LAUNCHER_ICON: &str = "\u{f0349}";
-/// Preferred square layout/hit-test cell for the launcher icon at 96 DPI.
+/// Text label drawn for the launcher button instead of an icon.
+pub const LAUNCHER_LABEL: &str = "MENU";
+/// Minimum layout/hit-test width of the launcher button at 96 DPI.
 pub const LAUNCHER_ICON_SIZE: u32 = 14;
 /// Visible space between the Caps Lock icon and the launcher icon.
 pub const LAUNCHER_GAP: u32 = 20;

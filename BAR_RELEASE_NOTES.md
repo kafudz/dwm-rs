@@ -199,3 +199,10 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
   `cycle_count`). Missing data shows "unavailable"; the cycle count is only
   shown when the driver exposes it.
 - Health = full capacity / design capacity, rounded.
+
+## Launcher button label
+
+- The launcher icon is replaced by the text label `MENU`, drawn in the bar font
+  with the same colour and popup overline as before.
+- The button width is the measured label width (at least the old 14 px cell),
+  shared by drawing and click hit-testing; the 20 px / 15 px gaps are unchanged.
