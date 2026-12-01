@@ -71,6 +71,17 @@ fn tray_spacing(config: &Config) -> u32 {
     tray_scaled_px(config, config.systray_spacing)
 }
 
+/// Centered-clock mode measures the configured outer gap to the first visible
+/// tray icon, so it has no additional leading inset. Legacy placement retains
+/// the original left-hand tray padding.
+fn tray_leading_spacing(config: &Config) -> u32 {
+    if config.systray_centered {
+        0
+    } else {
+        tray_spacing(config)
+    }
+}
+
 fn tray_network_gap(config: &Config) -> u32 {
     tray_scaled_px(config, config.systray_network_gap)
 }
@@ -83,7 +94,7 @@ fn tray_x(
     total: u32,
     status_width: u32,
     network_left: Option<i32>,
-    clock_span: Option<(i32, u32)>,
+    clock_text_right: Option<i32>,
     config: &Config,
 ) -> Option<i32> {
     let total = total.min(mon.w);
@@ -91,9 +102,7 @@ fn tray_x(
         let monitor_width = mon.w.min(i32::MAX as u32) as i32;
         let tray_width = total.min(i32::MAX as u32) as i32;
         let gap = tray_network_gap(config).min(i32::MAX as u32) as i32;
-        let clock_right = clock_span
-            .map(|(x, width)| x.saturating_add(width.min(i32::MAX as u32) as i32))
-            .unwrap_or(monitor_width / 2);
+        let clock_right = clock_text_right.unwrap_or(monitor_width / 2);
         let left = clock_right.saturating_add(gap);
         let controls_left = network_left
             .unwrap_or(monitor_width)
@@ -149,7 +158,7 @@ type AppliedLayout = (
     Rect,
     u32,
     Option<i32>,
-    Option<(i32, u32)>,
+    Option<i32>,
     i32,
     Vec<(Window, u32, u32, bool)>,
 );
@@ -566,14 +575,25 @@ impl Systray {
         if self.failed || !self.icons.iter().any(|i| i.active) {
             return 1;
         }
-        let mut w = 0u32;
-        let spacing = tray_spacing(config);
+        let mut icon_width = 0u32;
+        let mut active_count = 0u32;
         for icon in &self.icons {
             if icon.active {
-                w = w.saturating_add(icon.width).saturating_add(spacing);
+                icon_width = icon_width.saturating_add(icon.width);
+                active_count = active_count.saturating_add(1);
             }
         }
-        w.saturating_add(spacing)
+        if active_count == 0 {
+            return 1;
+        }
+
+        let spacing = tray_spacing(config);
+        let internal_gaps = spacing.saturating_mul(active_count.saturating_sub(1));
+        let leading = tray_leading_spacing(config);
+        icon_width
+            .saturating_add(internal_gaps)
+            .saturating_add(leading)
+            .saturating_add(spacing)
     }
 
     /// Pick the monitor index the tray belongs to (pinning or selected).
@@ -611,7 +631,7 @@ impl Systray {
         text_center_y: i32,
         status_width: u32,
         network_left: Option<i32>,
-        clock_span: Option<(i32, u32)>,
+        clock_text_right: Option<i32>,
     ) -> Result<()> {
         if self.failed {
             // Owns no X resources; issuing requests here would target a
@@ -659,7 +679,7 @@ impl Systray {
             total,
             status_width,
             network_left,
-            clock_span,
+            clock_text_right,
             config,
         );
         let signature = (
@@ -667,7 +687,7 @@ impl Systray {
             mon,
             placement_status_width,
             placement_network_left,
-            clock_span,
+            clock_text_right,
             text_center_y,
             self.icons
                 .iter()
@@ -702,7 +722,8 @@ impl Systray {
         conn.map_window(self.window)?;
 
         let spacing = tray_spacing(config).min(i32::MAX as u32) as i32;
-        let mut cursor = x.saturating_add(spacing);
+        let leading_spacing = tray_leading_spacing(config).min(i32::MAX as u32) as i32;
+        let mut cursor = x.saturating_add(leading_spacing);
         for icon in self.icons.iter().filter(|i| i.active) {
             let h = icon.height.min(mon.h).max(1);
             let w = icon.width.min(mon.w).max(1);
@@ -795,7 +816,23 @@ mod tests {
     fn tray_width_includes_trailing_spacing_and_skips_inactive_icons() {
         let config = &crate::config::DEFAULT_CONFIG;
         let tray = tray(vec![icon(2, true), icon(3, false)]);
-        assert_eq!(tray.width(config), 2 * config.systray_spacing + 16);
+        assert_eq!(tray.width(config), config.systray_spacing + 16);
+    }
+
+    #[test]
+    fn centered_tray_gap_is_measured_to_first_icon_and_keeps_internal_spacing() {
+        let mut config = crate::config::DEFAULT_CONFIG;
+        let two_icons = tray(vec![icon(2, true), icon(3, true)]);
+
+        assert_eq!(tray_leading_spacing(&config), 0);
+        assert_eq!(tray_spacing(&config), 12);
+        // Two icon widths + one internal gap + one trailing inset.
+        assert_eq!(two_icons.width(&config), 2 * 16 + 2 * 12);
+
+        config.systray_centered = false;
+        assert_eq!(tray_leading_spacing(&config), 12);
+        // Legacy layout retains both outer insets.
+        assert_eq!(two_icons.width(&config), 2 * 16 + 3 * 12);
     }
 
     #[test]
@@ -808,7 +845,7 @@ mod tests {
     #[test]
     fn network_gap_is_independent_of_internal_tray_spacing() {
         let config = &crate::config::DEFAULT_CONFIG;
-        assert_eq!(tray_network_gap(config), 9);
+        assert_eq!(tray_network_gap(config), 10);
         assert_eq!(tray_spacing(config), 12);
     }
 
@@ -830,18 +867,18 @@ mod tests {
         let config = &crate::config::DEFAULT_CONFIG;
         let mon = Rect::new(0, 0, 1920, 32);
         assert_eq!(
-            tray_x(mon, 64, 40, Some(1200), Some((900, 120)), config),
-            Some(1029)
+            tray_x(mon, 64, 40, Some(1200), Some(1020), config),
+            Some(1030)
         );
         assert_eq!(
-            tray_x(mon, 65, 40, None, Some((900, 120)), config),
-            Some(1029)
+            tray_x(mon, 65, 40, None, Some(1020), config),
+            Some(1030)
         );
 
         let offset_monitor = Rect::new(100, 0, 1001, 32);
         assert_eq!(
-            tray_x(offset_monitor, 64, 40, Some(800), Some((440, 120)), config),
-            Some(669)
+            tray_x(offset_monitor, 64, 40, Some(800), Some(560), config),
+            Some(670)
         );
     }
 
@@ -850,7 +887,7 @@ mod tests {
         let config = &crate::config::DEFAULT_CONFIG;
         let mon = Rect::new(0, 0, 1920, 32);
         assert_eq!(
-            tray_x(mon, 150, 40, Some(1030), Some((900, 120)), config),
+            tray_x(mon, 150, 40, Some(1030), Some(1020), config),
             None
         );
     }

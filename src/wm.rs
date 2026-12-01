@@ -2848,7 +2848,7 @@ impl Wm {
         let target = self.systray.as_ref().and_then(|tray| {
             tray.target_monitor_index(&self.monitors, self.focused_monitor, self.config)
         });
-        let (status_width, network_left, clock_span) = match target {
+        let (status_width, network_left, clock_text_right) = match target {
             Some(idx) => (
                 self.status_width(idx),
                 // The tray is placed after the centered clock but must remain
@@ -2856,7 +2856,9 @@ impl Wm {
                 self.caps_span(idx).map(|(x, _)| x),
                 self.monitors
                     .get(idx)
-                    .and_then(|monitor| self.bar.clock_span(monitor.bar_width, &self.clock_text)),
+                    .and_then(|monitor| {
+                        self.bar.clock_text_right(monitor.bar_width, &self.clock_text)
+                    }),
             ),
             None => (self.status_width(self.focused_monitor), None, None),
         };
@@ -2870,7 +2872,7 @@ impl Wm {
                 self.bar.font.cap_center_y(self.bar.height),
                 status_width,
                 network_left,
-                clock_span,
+                clock_text_right,
             )?;
         }
         Ok(())

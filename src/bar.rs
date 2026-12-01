@@ -216,6 +216,14 @@ fn clock_overline_width_scaled(text_width: u32, clock_icon_size: u32, clock_icon
         .saturating_add(text_width)
 }
 
+/// Convert the right edge of the padded clock hitbox to the visible content
+/// edge. The renderer starts content at floor(lrpad / 2), leaving the
+/// complementary half as trailing padding.
+fn clock_visible_right(box_right: i32, lrpad: u32) -> i32 {
+    let trailing_pad = lrpad.saturating_sub(lrpad / 2).min(i32::MAX as u32) as i32;
+    box_right.saturating_sub(trailing_pad)
+}
+
 pub struct Bar {
     pub gc: Gcontext,
     /// Main font, used for the clock/status text and the bar height.
@@ -631,6 +639,15 @@ impl Bar {
     /// that do not need to reserve another centered element.
     pub fn clock_span(&self, full_width: u32, text: &str) -> Option<(i32, u32)> {
         self.clock_span_in_region(0, full_width.min(i32::MAX as u32) as i32, text)
+    }
+
+    /// Right edge of the visible clock content, excluding the trailing half of
+    /// the workspace-font padding. The systray uses this anchor so its configured
+    /// gap is measured from the clock text rather than the wider click box.
+    pub fn clock_text_right(&self, full_width: u32, text: &str) -> Option<i32> {
+        let (x, width) = self.clock_span(full_width, text)?;
+        let box_right = x.saturating_add(width.min(i32::MAX as u32) as i32);
+        Some(clock_visible_right(box_right, self.workspace_lrpad()))
     }
 
     pub fn create_window(
@@ -1242,13 +1259,21 @@ mod tests {
     #[test]
     fn clock_cell_and_gap_are_exact_at_96_dpi() {
         assert_eq!(CLOCK_ICON_SIZE, 14);
-        assert_eq!(CLOCK_ICON_GAP, 6);
+        assert_eq!(CLOCK_ICON_GAP, 8);
         assert_eq!(
             clock_overline_width_scaled(40, CLOCK_ICON_SIZE, CLOCK_ICON_GAP),
             CLOCK_ICON_SIZE + CLOCK_ICON_GAP + 40
         );
         assert_eq!(CAPS_ICON.chars().count(), 1);
         assert_eq!(CAPS_UNLOCK_ICON.chars().count(), 1);
+    }
+
+    #[test]
+    fn clock_text_right_excludes_the_actual_trailing_padding() {
+        // Left drawing padding uses floor(lrpad / 2); the visible right edge
+        // therefore excludes the complementary half, including odd heights.
+        assert_eq!(clock_visible_right(250, 16), 242);
+        assert_eq!(clock_visible_right(250, 15), 242);
     }
 
     #[test]

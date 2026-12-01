@@ -92,10 +92,11 @@ pub struct Config {
     /// Legacy placement: place the tray immediately before the right-side
     /// status controls when systray_centered is false.
     pub systray_before_network: bool,
-    /// Internal spacing between tray icons and the tray window edges.
+    /// Spacing between tray icons and trailing window padding. Centered mode
+    /// removes the leading inset so the outer clock gap reaches the first icon.
     pub systray_spacing: u32,
-    /// Outer gap between the centered clock, its right-side tray, and status
-    /// controls. The tray is hidden when the available interval is too narrow.
+    /// Outer gap from the visible clock text to its right-side tray, and from
+    /// the tray to the status controls. The tray is hidden if space is too narrow.
     pub systray_network_gap: u32,
     pub systray_icon_size: u32,
     pub systray_pinning_fail_first: bool,
@@ -383,7 +384,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     systray_centered: true,
     systray_before_network: true,
     systray_spacing: 12,
-    systray_network_gap: 9,
+    systray_network_gap: 10,
     systray_icon_size: 14,
     systray_pinning_fail_first: true,
     keys: &ALL_KEYS,
@@ -507,7 +508,7 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.systray_icon_size, 14);
         assert!(DEFAULT_CONFIG.systray_centered);
         assert_eq!(DEFAULT_CONFIG.systray_spacing, 12);
-        assert_eq!(DEFAULT_CONFIG.systray_network_gap, 9);
+        assert_eq!(DEFAULT_CONFIG.systray_network_gap, 10);
         assert_eq!(DEFAULT_CONFIG.rules.len(), 2);
         assert!(!DEFAULT_CONFIG.keys.is_empty());
         assert!(!DEFAULT_CONFIG.buttons.is_empty());

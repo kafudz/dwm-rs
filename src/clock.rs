@@ -19,7 +19,7 @@ pub const CAPS_UNLOCK_ICON: &str = "\u{f09c}";
 
 /// Preferred square layout/hit-test cell for the centered clock icon at 96 DPI.
 pub const CLOCK_ICON_SIZE: u32 = 14;
-pub const CLOCK_ICON_GAP: u32 = 6;
+pub const CLOCK_ICON_GAP: u32 = 8;
 pub const CAPS_ICON_SIZE: u32 = 14;
 /// Visible space between the launcher icon and the first status label, which
 /// is drawn to its right.
