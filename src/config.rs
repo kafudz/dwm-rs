@@ -85,10 +85,18 @@ pub struct Config {
     pub show_systray: bool,
     /// `None` means "follow the selected monitor"; `Some(n)` pins to monitor n.
     pub systray_pinning: Option<usize>,
-    /// Keep the clock centered in its monitor's bar and place the system tray
-    /// immediately to the clock's right, before the right-side status controls.
+    /// Place the system tray immediately to the clock's right, before the
+    /// right-side status controls. With dynamic_center_module enabled, the
+    /// combined clock/tray group is balanced in the available center corridor.
     /// When false, use the legacy systray_before_network/far-right placement.
     pub systray_centered: bool,
+    /// Dynamically balance center-aligned status modules and, when
+    /// `systray_centered` is enabled, the combined clock + tray group inside
+    /// the free corridor between left and right bar content. This keeps the
+    /// center visually balanced as displayed text, tray contents, or either
+    /// side's occupied width changes. When false, center modules use the
+    /// fixed monitor midpoint and the clock keeps its fixed-center behavior.
+    pub dynamic_center_module: bool,
     /// Legacy placement: place the tray immediately before the right-side
     /// status controls when systray_centered is false.
     pub systray_before_network: bool,
@@ -382,6 +390,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     show_systray: true,
     systray_pinning: None,
     systray_centered: true,
+    dynamic_center_module: true,
     systray_before_network: true,
     systray_spacing: 12,
     systray_network_gap: 10,
@@ -507,6 +516,7 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.layout_font, "Iosevka Nerd Font:size=16");
         assert_eq!(DEFAULT_CONFIG.systray_icon_size, 14);
         assert!(DEFAULT_CONFIG.systray_centered);
+        assert!(DEFAULT_CONFIG.dynamic_center_module);
         assert_eq!(DEFAULT_CONFIG.systray_spacing, 12);
         assert_eq!(DEFAULT_CONFIG.systray_network_gap, 10);
         assert_eq!(DEFAULT_CONFIG.rules.len(), 2);

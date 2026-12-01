@@ -391,37 +391,15 @@ fn handle_button(
                 }) {
                     region = Click::Launcher;
                 } else {
-                    // Match Bar::draw: the clock remains centered on the full
-                    // bar. In the centered-clock layout the tray follows it to
-                    // the right and is independently constrained before the
-                    // status controls; it must not shift the clock hitbox.
-                    let tray_width = wm.systray_width_for(idx) as i32;
-                    let free_right = barw - statusw - gap;
-                    let mut clock_right = free_right;
-                    if let Some((nx, _)) = network {
-                        clock_right = clock_right.min(nx);
-                    }
-                    if let Some((caps_x, _)) = caps {
-                        clock_right = clock_right.min(caps_x);
-                    }
-                    if tray_width > 1
-                        && !wm.config.systray_centered
-                        && wm.config.systray_before_network
-                    {
-                        let tray_gap = wm
-                            .bar
-                            .scaled_px(wm.config.systray_network_gap)
-                            as i32;
-                        let anchor = caps.map(|(cx, _)| cx).unwrap_or(free_right);
-                        let tray_left = anchor - tray_width - tray_gap;
-                        clock_right = clock_right.min(tray_left - tray_gap);
-                    }
+                    // Use the exact shared center-module geometry from the
+                    // renderer. The clock and tray are balanced as one group,
+                    // so hit-testing follows the clock when side widths or tray
+                    // contents change between redraws.
                     let span = wm
-                        .bar
-                        .clock_span(wm.monitors[idx].bar_width, &wm.clock_text)
+                        .center_module_layout_for_monitor(idx)
+                        .map(|layout| layout.clock_span)
                         .filter(|(sx, sw)| {
                             *sx >= left_end
-                                && sx.saturating_add(*sw as i32) <= clock_right
                                 && sx.saturating_add(*sw as i32) <= barw
                         });
                     if let Some((cx, cw)) = span {

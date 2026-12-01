@@ -22,7 +22,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
-use crate::bar::{Bar, PopupAnchor};
+use crate::bar::{Bar, CenterModuleLayout, PopupAnchor};
 use crate::client::{Client, SizeHints};
 use crate::config::Config;
 use crate::event;
@@ -2251,7 +2251,12 @@ impl Wm {
         let module_left = status_left + external_width
             + if external_width > 0 { self.bar.module_gap() as i32 } else { 0 };
         let module_right = (bar_width - gap).max(module_left);
-        let placements = self.bar.status_module_placements(&self.system_modules, module_left, module_right)?;
+        let placements = self.bar.status_module_placements_with_centering(
+            &self.system_modules,
+            module_left,
+            module_right,
+            self.config.dynamic_center_module,
+        )?;
         crate::modules::module_click_at(
             &self.system_modules, &placements, x, button, modifiers,
         ).map(|click| click.action)
@@ -2280,6 +2285,85 @@ impl Wm {
         let status_x = self.status_x(mon_idx)?;
         self.bar
             .launcher_span_for_status(self.network_span(mon_idx), status_x)
+    }
+
+    /// Shared center-module geometry for rendering, tray placement, and mouse
+    /// hit-testing. Left and right bounds are derived from live bar contents,
+    /// so changing status labels, modules, clock text, or tray icons rebalances
+    /// the center group on the next normal bar refresh.
+    pub(crate) fn center_module_layout_for_monitor(
+        &self,
+        mon_idx: usize,
+    ) -> Option<CenterModuleLayout> {
+        let monitor = self.monitors.get(mon_idx)?;
+        let mut left = 0i32;
+        for label in self.config.tags.iter() {
+            left = left.saturating_add(
+                (self.bar.workspace_text_width(label) + self.bar.workspace_lrpad()) as i32,
+            );
+        }
+        let symbol = monitor.layout().symbol();
+        left = left.saturating_add(
+            (self.bar.layout_text_width(symbol) + self.bar.layout_lrpad()) as i32,
+        );
+
+        let mut right = self.status_x(mon_idx)?;
+        if let Some((network_x, _)) = self.network_span(mon_idx) {
+            right = right.min(network_x);
+        }
+        let caps = self.caps_span(mon_idx);
+        if let Some((caps_x, _)) = caps {
+            right = right.min(caps_x);
+        }
+
+        // Preserve the legacy before-status tray reservation in non-centered
+        // systray modes. This matches Bar::draw and the previous event
+        // hit-test geometry exactly.
+        let tray_width = self.systray_width_for(mon_idx);
+        if tray_width > 1
+            && !self.config.systray_centered
+            && self.config.systray_before_network
+        {
+            let tray_gap = self
+                .bar
+                .scaled_px(self.config.systray_network_gap)
+                .min(i32::MAX as u32) as i32;
+            let anchor = caps.map(|(caps_x, _)| caps_x).unwrap_or(right);
+            let tray_left = anchor
+                .saturating_sub(tray_width.min(i32::MAX as u32) as i32)
+                .saturating_sub(tray_gap);
+            right = right.min(tray_left.saturating_sub(tray_gap).max(0));
+        }
+
+        if self.config.dynamic_center_module && self.config.systray_centered {
+            let tray_width = if self.config.show_systray {
+                tray_width
+            } else {
+                0
+            };
+            let tray_gap = if tray_width > 1 {
+                self.bar.scaled_px(self.config.systray_network_gap)
+            } else {
+                0
+            };
+            self.bar.center_module_layout(
+                left,
+                right,
+                &self.clock_text,
+                tray_width,
+                tray_gap,
+            )
+        } else {
+            let span = self.bar.clock_span(monitor.bar_width, &self.clock_text)?;
+            let span_right = span.0.saturating_add(span.1.min(i32::MAX as u32) as i32);
+            if span.0 < left || span_right > right {
+                return None;
+            }
+            Some(CenterModuleLayout {
+                clock_span: span,
+                tray_clock_right: Some(self.bar.clock_text_right_for_span(span)),
+            })
+        }
     }
 
     /// Left edge of the status text area: where right-aligned bar content ends.
@@ -2851,14 +2935,11 @@ impl Wm {
         let (status_width, network_left, clock_text_right) = match target {
             Some(idx) => (
                 self.status_width(idx),
-                // The tray is placed after the centered clock but must remain
-                // before the right-side Caps Lock/launcher/status controls.
+                // The tray follows the clock within the dynamically balanced
+                // center module and remains before right-side controls.
                 self.caps_span(idx).map(|(x, _)| x),
-                self.monitors
-                    .get(idx)
-                    .and_then(|monitor| {
-                        self.bar.clock_text_right(monitor.bar_width, &self.clock_text)
-                    }),
+                self.center_module_layout_for_monitor(idx)
+                    .and_then(|layout| layout.tray_clock_right),
             ),
             None => (self.status_width(self.focused_monitor), None, None),
         };

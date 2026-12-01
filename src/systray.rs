@@ -86,9 +86,9 @@ fn tray_network_gap(config: &Config) -> u32 {
     tray_scaled_px(config, config.systray_network_gap)
 }
 /// Left edge of the tray window in screen coordinates. In the default layout
-/// the clock is centered on the bar and the tray follows it to the right,
-/// without covering the right-side status controls. Legacy placement modes
-/// remain available when `systray_centered` is disabled.
+/// the clock and tray are balanced as one center group, with the tray following
+/// the clock to the right and remaining clear of status controls. Legacy
+/// placement modes remain available when `systray_centered` is disabled.
 fn tray_x(
     mon: Rect,
     total: u32,
@@ -102,7 +102,10 @@ fn tray_x(
         let monitor_width = mon.w.min(i32::MAX as u32) as i32;
         let tray_width = total.min(i32::MAX as u32) as i32;
         let gap = tray_network_gap(config).min(i32::MAX as u32) as i32;
-        let clock_right = clock_text_right.unwrap_or(monitor_width / 2);
+        // A centred tray must have a valid clock anchor from the shared
+        // center-module layout. `None` means the combined group did not fit;
+        // hiding the tray is safer than guessing a midpoint and overlapping.
+        let clock_right = clock_text_right?;
         let left = clock_right.saturating_add(gap);
         let controls_left = network_left
             .unwrap_or(monitor_width)
@@ -870,10 +873,6 @@ mod tests {
             tray_x(mon, 64, 40, Some(1200), Some(1020), config),
             Some(1030)
         );
-        assert_eq!(
-            tray_x(mon, 65, 40, None, Some(1020), config),
-            Some(1030)
-        );
 
         let offset_monitor = Rect::new(100, 0, 1001, 32);
         assert_eq!(
@@ -890,6 +889,7 @@ mod tests {
             tray_x(mon, 150, 40, Some(1030), Some(1020), config),
             None
         );
+        assert_eq!(tray_x(mon, 64, 40, Some(1200), None, config), None);
     }
 
     #[test]

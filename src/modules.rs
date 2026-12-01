@@ -267,9 +267,30 @@ pub fn module_click_action(
 }
 
 /// Lay out three independent groups inside `[left, right)`. Center modules are
-/// centered as a group; side groups retain their natural order. If the groups
-/// cannot fit, return no placements rather than creating overlapping hitboxes.
-pub fn layout_modules(widths: &[u32], alignments: &[Alignment], left: i32, right: i32, gap: u32) -> Option<Vec<ModulePlacement>> {
+/// centred as a group in the *free corridor* between the occupied left and
+/// right groups. This dynamically balances the two visible gaps when either
+/// side changes width, while side groups retain their natural order. If the
+/// groups cannot fit, return no placements rather than overlapping hitboxes.
+pub fn layout_modules(
+    widths: &[u32],
+    alignments: &[Alignment],
+    left: i32,
+    right: i32,
+    gap: u32,
+) -> Option<Vec<ModulePlacement>> {
+    layout_modules_with_centering(widths, alignments, left, right, gap, true)
+}
+
+/// Variant used by the bar renderer when dynamic center balancing is disabled.
+/// The public `layout_modules` keeps the balanced behavior as its default.
+pub fn layout_modules_with_centering(
+    widths: &[u32],
+    alignments: &[Alignment],
+    left: i32,
+    right: i32,
+    gap: u32,
+    dynamic_center: bool,
+) -> Option<Vec<ModulePlacement>> {
     if widths.len() != alignments.len() || right < left { return None; }
     let mut groups: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for (index, alignment) in alignments.iter().enumerate() {
@@ -290,13 +311,46 @@ pub fn layout_modules(widths: &[u32], alignments: &[Alignment], left: i32, right
         return None;
     }
     let left_end = left as i64 + left_w as i64;
-    let center_start = left as i64 + ((available as i64 - center_w as i64) / 2);
-    let center_end = center_start + center_w as i64;
     let right_start = right as i64 - right_w as i64;
-    if (!groups[0].is_empty() && !groups[1].is_empty() && left_end + gap as i64 > center_start)
-        || (!groups[1].is_empty() && !groups[2].is_empty() && center_end + gap as i64 > right_start)
-        || (groups[1].is_empty() && !groups[0].is_empty() && !groups[2].is_empty() && left_end + gap as i64 > right_start) {
-        return None;
+    let center_start = if groups[1].is_empty() {
+        left_end
+    } else if dynamic_center {
+        // Centre the group between the *edges of the side groups*, not on the
+        // absolute monitor midpoint. If one side grows, the center group moves
+        // into the remaining free space so both surrounding gaps stay equal.
+        let center_left = if groups[0].is_empty() {
+            left as i64
+        } else {
+            left_end + gap as i64
+        };
+        let center_right = if groups[2].is_empty() {
+            right as i64
+        } else {
+            right_start - gap as i64
+        };
+        let center_available = center_right.saturating_sub(center_left);
+        if center_available < 0 || center_w as i64 > center_available {
+            return None;
+        }
+        center_left + (center_available - center_w as i64) / 2
+    } else {
+        left as i64 + ((available as i64 - center_w as i64) / 2)
+    };
+    if dynamic_center {
+        if groups[1].is_empty()
+            && !groups[0].is_empty()
+            && !groups[2].is_empty()
+            && left_end + gap as i64 > right_start
+        {
+            return None;
+        }
+    } else {
+        let center_end = center_start + center_w as i64;
+        if (!groups[0].is_empty() && !groups[1].is_empty() && left_end + gap as i64 > center_start)
+            || (!groups[1].is_empty() && !groups[2].is_empty() && center_end + gap as i64 > right_start)
+            || (groups[1].is_empty() && !groups[0].is_empty() && !groups[2].is_empty() && left_end + gap as i64 > right_start) {
+            return None;
+        }
     }
     let mut result = Vec::with_capacity(widths.len());
     let mut x = left as i64;
@@ -331,6 +385,21 @@ pub fn layout_modules_with_priority(
     right: i32,
     gap: u32,
 ) -> Option<Vec<ModulePlacement>> {
+    layout_modules_with_priority_and_centering(widths, alignments, priorities, left, right, gap, true)
+}
+
+/// Priority-based layout with an explicit center-placement policy. The same
+/// option is passed by both drawing and hit-testing so module actions cannot
+/// drift from their visible rectangles.
+pub fn layout_modules_with_priority_and_centering(
+    widths: &[u32],
+    alignments: &[Alignment],
+    priorities: &[u8],
+    left: i32,
+    right: i32,
+    gap: u32,
+    dynamic_center: bool,
+) -> Option<Vec<ModulePlacement>> {
     if widths.len() != alignments.len() || widths.len() != priorities.len() || right < left {
         return None;
     }
@@ -339,8 +408,13 @@ pub fn layout_modules_with_priority(
     loop {
         let retained_widths: Vec<u32> = retained.iter().map(|&index| widths[index]).collect();
         let retained_alignments: Vec<Alignment> = retained.iter().map(|&index| alignments[index]).collect();
-        if let Some(placements) = layout_modules(
-            &retained_widths, &retained_alignments, left, right, gap,
+        if let Some(placements) = layout_modules_with_centering(
+            &retained_widths,
+            &retained_alignments,
+            left,
+            right,
+            gap,
+            dynamic_center,
         ) {
             let mut mapped: Vec<ModulePlacement> = placements.into_iter().map(|placement| {
                 ModulePlacement {
@@ -926,7 +1000,9 @@ mod tests {
         let alignments = [Alignment::Left, Alignment::Center, Alignment::Right];
         let placements = layout_modules(&widths, &alignments, 10, 210, 5).unwrap();
         assert_eq!(placements[0], ModulePlacement { index: 0, x: 10, width: 20 });
-        assert_eq!(placements[1], ModulePlacement { index: 1, x: 95, width: 30 });
+        // Center is dynamically balanced between left_end + gap (35) and
+        // right_start - gap (180), not blindly fixed to the bar midpoint.
+        assert_eq!(placements[1], ModulePlacement { index: 1, x: 92, width: 30 });
         assert_eq!(placements[2], ModulePlacement { index: 2, x: 185, width: 25 });
     }
 
@@ -935,6 +1011,39 @@ mod tests {
         let widths = [60, 60, 60];
         let alignments = [Alignment::Left, Alignment::Center, Alignment::Right];
         assert_eq!(layout_modules(&widths, &alignments, 0, 100, 4), None);
+    }
+
+    #[test]
+    fn center_group_rebalances_between_unequal_side_groups() {
+        let widths = [40, 50, 80];
+        let alignments = [Alignment::Left, Alignment::Center, Alignment::Right];
+        let placements = layout_modules(&widths, &alignments, 0, 300, 10).unwrap();
+        assert_eq!(placements[0].x, 0);
+        assert_eq!(placements[1].x, 105);
+        assert_eq!(placements[2].x, 220);
+        let left_gap = placements[1].x - (placements[0].x + placements[0].width as i32);
+        let right_gap = placements[2].x - (placements[1].x + placements[1].width as i32);
+        assert_eq!(left_gap, right_gap);
+    }
+
+    #[test]
+    fn center_group_stays_balanced_when_its_text_width_changes() {
+        let widths = [20, 40, 25];
+        let alignments = [Alignment::Left, Alignment::Center, Alignment::Right];
+        let narrow = layout_modules(&widths, &alignments, 0, 220, 5).unwrap();
+        let wider_widths = [20, 70, 25];
+        let wider = layout_modules(&wider_widths, &alignments, 0, 220, 5).unwrap();
+        let narrow_center = narrow[1].x + (narrow[1].width / 2) as i32;
+        let wider_center = wider[1].x + (wider[1].width / 2) as i32;
+        assert_eq!(narrow_center, wider_center);
+    }
+
+    #[test]
+    fn fixed_center_mode_preserves_absolute_bar_midpoint() {
+        let widths = [20, 30, 25];
+        let alignments = [Alignment::Left, Alignment::Center, Alignment::Right];
+        let placements = layout_modules_with_centering(&widths, &alignments, 10, 210, 5, false).unwrap();
+        assert_eq!(placements[1].x, 95);
     }
 
     #[test]

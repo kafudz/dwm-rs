@@ -30,9 +30,9 @@ Start your session with `startx` or via your display manager.
 
 * **Layouts:** Clockwise (default), Monocle, Floating, with `pertag` support. The clockwise layout places windows in the order they open: left, right, below right, below left, and so on. `Mod+h` / `Mod+l` change the column width.
 * **Multi-monitor:** RandR hotplug and per-monitor tags.
-* **Systray:** Native XEmbed system tray.
+* **Systray:** Native XEmbed system tray, dynamically balanced with the center clock.
 * **Menu:** Built-in application/command launcher (no `dmenu` required).
-* **Status bar:** Compact clock, calendar, network and volume controls, and a battery popup that also holds brightness and the power/session buttons. Bluetooth controls are available from the network popup; there is no Bluetooth status glyph in the bar. The root window name (`xsetroot -name`) is still drawn at the right edge.
+* **Status bar:** Compact clock, calendar, network and volume controls, and a battery popup that also holds brightness and the power/session buttons. The center clock/tray group adapts to the live space between left and right bar content; configurable center-aligned status modules balance within that same side-group corridor. Bluetooth controls are available from the network popup; there is no Bluetooth status glyph in the bar. The root window name (`xsetroot -name`) is still drawn at the right edge.
 * **Input load control:** Interactive move/resize coalesces pointer events and caps X11 geometry updates at `Config::refresh_rate` (default 60 Hz, maximum 240 Hz).
 
 ## Default Keybindings
