@@ -1090,7 +1090,7 @@ impl Bar {
                     launcher_sz,
                     0,
                     LAUNCHER_LABEL,
-                    c.sel_fg,
+                    c.norm_fg,
                 );
                 if let Some(launcher_overline) = launcher_overline_span(active_popup, launcher) {
                     overline = Some(launcher_overline);
