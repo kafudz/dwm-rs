@@ -53,16 +53,15 @@ and a `hide_when_empty` policy. Lower order values appear first. Unavailable
 modules are hidden by default, or can show `--` when configured otherwise.
 The bar renderer and click dispatcher share the same measured module placements.
 
-The default `dynamic_center_module: true` balances center-aligned status
-modules between the occupied left and right groups, rather than pinning them to
-the raw monitor midpoint. It also balances the clock and XEmbed tray as one
-measured center group when `systray_centered` is enabled. The layout measures
-the live tag/layout prefix, right-side controls, clock text, and active tray
-width on refresh. As content changes width, the center group repositions while
-keeping its surrounding gaps balanced. If the clock/tray group no longer fits,
-the clock remains centered by itself and the tray is hidden rather than
-covering another control. Set the option to `false` to restore absolute
-monitor-center placement for center modules and the clock.
+The default `dynamic_center_module: true` dynamically positions center-aligned
+status modules. When `systray_centered` is enabled, the clock and XEmbed tray are
+measured as one group anchored to the actual monitor midpoint. The group shifts
+left only when right-side controls encroach; a wide workspace/layout prefix
+never pushes it right. The layout measures live clock text and tray width on
+refresh. If the clock/tray group no longer fits, the tray is hidden rather than
+covering another control; the clock remains at the monitor midpoint with a
+left-only correction for right-side collisions. Set the option to `false` to
+restore fixed monitor-midpoint placement without dynamic collision correction.
 
 
 ### Priority-based responsive overflow

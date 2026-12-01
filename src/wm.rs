@@ -2288,9 +2288,9 @@ impl Wm {
     }
 
     /// Shared center-module geometry for rendering, tray placement, and mouse
-    /// hit-testing. Left and right bounds are derived from live bar contents,
-    /// so changing status labels, modules, clock text, or tray icons rebalances
-    /// the center group on the next normal bar refresh.
+    /// hit-testing. The clock/tray group is anchored to the monitor midpoint
+    /// and shifts left only when right-side controls encroach; a wider workspace
+    /// prefix never pushes it to the right.
     pub(crate) fn center_module_layout_for_monitor(
         &self,
         mon_idx: usize,
@@ -2349,6 +2349,7 @@ impl Wm {
             self.bar.center_module_layout(
                 left,
                 right,
+                monitor.bar_width,
                 &self.clock_text,
                 tray_width,
                 tray_gap,

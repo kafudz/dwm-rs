@@ -2,29 +2,28 @@
 
 `dynamic_center_module` in `src/config.rs` is enabled by default.
 
-When enabled, center-aligned status modules are positioned in the free corridor
-between the occupied left and right module groups. The centered group is not
-pinned to the raw monitor midpoint: its position is recalculated from the live
-widths of both side groups and its own measured text width. This keeps the gaps
-on both sides balanced as values change.
+When enabled, center-aligned status modules are positioned dynamically in the
+status-module area. The clock/tray group follows a separate, left-biased rule:
+it is anchored to the actual monitor midpoint, not the midpoint of the leftover
+corridor after removing the occupied workspace/layout prefix. That old corridor
+calculation could move the clock/tray group too far to the right.
 
 When `systray_centered` is also enabled, the clock and active XEmbed tray are
-measured as one center group. The clock remains before the tray, using the
-configured `systray_network_gap`, and the whole group is balanced between the
-workspace/layout area and the right-side Caps Lock, launcher, and status
-controls. A growing or shrinking tray moves the clock by the corresponding
-half-width change so the combined group remains centered.
+measured as one group. The clock remains before the tray, using the configured
+`systray_network_gap`. If right-side controls encroach on the group, it shifts
+left just enough to avoid them. It never shifts right to compensate for a wider
+workspace/layout prefix. If the complete group cannot fit, the tray is hidden;
+the clock remains at its monitor-centered position with the same left-only
+collision correction when possible. If the clock itself cannot fit, it is not
+drawn rather than overlapping another control.
 
-If the full clock/tray group cannot fit, the clock remains centered by itself
-and the tray is hidden. This avoids overlapping existing controls. Centered
-status modules continue to use priority-based overflow, and hidden modules do
-not retain click hitboxes.
+Centered status modules continue to use priority-based overflow, and hidden
+modules do not retain click hitboxes. The same measured geometry drives
+rendering, tray placement, and click hit-testing.
 
-Set `dynamic_center_module: false` to restore absolute monitor-midpoint
-placement for center-aligned status modules and the clock. The legacy systray
-placement options remain available through `systray_centered` and
-`systray_before_network`.
+Set `dynamic_center_module: false` to restore the legacy fixed-midpoint behavior
+without left-only collision correction. The legacy systray placement options
+remain available through `systray_centered` and `systray_before_network`.
 
-The same measured geometry drives drawing and click hit-testing. Layout is
-recomputed from current text and tray widths during normal bar refreshes; no
-polling thread or additional background work is introduced.
+Layout is recomputed from current text and tray widths during normal bar
+refreshes; no polling thread or additional background work is introduced.

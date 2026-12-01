@@ -87,15 +87,16 @@ pub struct Config {
     pub systray_pinning: Option<usize>,
     /// Place the system tray immediately to the clock's right, before the
     /// right-side status controls. With dynamic_center_module enabled, the
-    /// combined clock/tray group is balanced in the available center corridor.
+    /// combined clock/tray group is anchored to the monitor midpoint and
+    /// shifts left only when the right-side controls encroach.
     /// When false, use the legacy systray_before_network/far-right placement.
     pub systray_centered: bool,
     /// Dynamically balance center-aligned status modules and, when
-    /// `systray_centered` is enabled, the combined clock + tray group inside
-    /// the free corridor between left and right bar content. This keeps the
-    /// center visually balanced as displayed text, tray contents, or either
-    /// side's occupied width changes. When false, center modules use the
-    /// fixed monitor midpoint and the clock keeps its fixed-center behavior.
+    /// `systray_centered` is enabled, keep the combined clock + tray group on
+    /// the monitor midpoint. The clock/tray group shifts left only when
+    /// right-side controls encroach; a wider workspace/layout prefix never
+    /// pushes it right. When false, center modules and the clock use the fixed
+    /// monitor midpoint without dynamic collision correction.
     pub dynamic_center_module: bool,
     /// Legacy placement: place the tray immediately before the right-side
     /// status controls when systray_centered is false.

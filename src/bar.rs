@@ -235,22 +235,26 @@ fn clock_visible_right(box_right: i32, lrpad: u32) -> i32 {
     box_right.saturating_sub(trailing_pad)
 }
 
-/// Place the visible clock content and its optional tray as one balanced
-/// center group. `left` and `right` are the live edges of the free bar corridor
-/// after measuring the workspace/layout prefix and right-side controls.
+/// Place the visible clock content and its optional tray as one center group.
+/// The group is anchored to the *monitor midpoint*, not the midpoint of the
+/// remaining corridor: excluding the occupied workspace/layout prefix made
+/// the old algorithm drift to the right. If right-side controls encroach on the
+/// centered group, it is shifted left just enough to avoid them. The left edge
+/// is a hard boundary; the group is never pushed right to compensate for it.
 ///
 /// When the complete clock + gap + tray group cannot fit, keep the clock
-/// centered by itself and return no tray anchor so the XEmbed tray can hide
-/// instead of overlapping the clock or status controls.
+/// centered (with the same left-only correction) and return no tray anchor so
+/// the XEmbed tray can hide instead of overlapping existing controls.
 fn center_module_layout_for(
     clock_width: u32,
     lrpad: u32,
     left: i32,
     right: i32,
+    full_width: u32,
     tray_width: u32,
     tray_gap: u32,
 ) -> Option<CenterModuleLayout> {
-    if clock_width == 0 {
+    if clock_width == 0 || full_width == 0 {
         return None;
     }
 
@@ -258,13 +262,23 @@ fn center_module_layout_for(
     let trailing_pad = lrpad.saturating_sub(lrpad / 2).min(i32::MAX as u32) as i32;
     let content_width = clock_width.saturating_sub(lrpad);
     let content_left = left.saturating_add(leading_pad);
+    let bar_center = (full_width.min(i32::MAX as u32) / 2) as i32;
 
+    // Centre against the actual monitor midpoint, then clamp only toward the
+    // left when right-side controls need room. Do not use `left` as a centering
+    // origin: doing so makes a wide workspace prefix push the clock right.
     if tray_width > 1 {
         let group_width = content_width
             .saturating_add(tray_gap)
             .saturating_add(tray_width);
+        let ideal_left = bar_center.saturating_sub(
+            (group_width.min(i32::MAX as u32) / 2) as i32,
+        );
         let group_right = right.saturating_sub(tray_gap.min(i32::MAX as u32) as i32);
-        if let Some((visible_left, _)) = centered_span(group_width, content_left, group_right) {
+        let max_left = group_right.saturating_sub(group_width.min(i32::MAX as u32) as i32);
+        let visible_left = ideal_left.min(max_left);
+
+        if visible_left >= content_left {
             let clock_x = visible_left.saturating_sub(leading_pad);
             let box_right = clock_x
                 .saturating_add(clock_width.min(i32::MAX as u32) as i32);
@@ -276,9 +290,18 @@ fn center_module_layout_for(
     }
 
     // The tray did not fit (or is empty): centre just the clock's visible
-    // content, while retaining the padded click box inside the corridor.
+    // content on the monitor, shifting left only if right-side controls require
+    // it. If the left prefix blocks that position, hide the clock rather than
+    // moving it right and breaking the requested centre alignment.
+    let ideal_left = bar_center.saturating_sub(
+        (content_width.min(i32::MAX as u32) / 2) as i32,
+    );
     let content_right = right.saturating_sub(trailing_pad);
-    let (visible_left, _) = centered_span(content_width, content_left, content_right)?;
+    let max_left = content_right.saturating_sub(content_width.min(i32::MAX as u32) as i32);
+    let visible_left = ideal_left.min(max_left);
+    if visible_left < content_left {
+        return None;
+    }
     let clock_x = visible_left.saturating_sub(leading_pad);
     Some(CenterModuleLayout {
         clock_span: (clock_x, clock_width),
@@ -717,13 +740,14 @@ impl Bar {
     }
 
     /// Position the clock and (when active) its tray as one dynamically sized
-    /// center module. The available corridor is measured from the end of the
-    /// tag/layout group to the beginning of right-side controls. All callers
-    /// (drawing, tray placement, and mouse hit-testing) use this same geometry.
+    /// center module. It is anchored to the full bar midpoint and shifts left
+    /// only when right-side controls encroach. All callers (drawing, tray
+    /// placement, and mouse hit-testing) use this same geometry.
     pub fn center_module_layout(
         &self,
         left: i32,
         right: i32,
+        full_width: u32,
         text: &str,
         tray_width: u32,
         tray_gap: u32,
@@ -733,6 +757,7 @@ impl Bar {
             self.workspace_lrpad(),
             left,
             right,
+            full_width,
             tray_width,
             tray_gap,
         )
@@ -1064,10 +1089,9 @@ impl Bar {
             None
         };
 
-        // In the current layout the clock stays centered on the full bar and
-        // the tray is positioned immediately to its right by the XEmbed
-        // window. The tray refresh code verifies that the tray fits before
-        // the right-hand controls, so it must not pull the clock off-center.
+        // Dynamic mode anchors the clock/tray group to the full bar midpoint
+        // and allows only a leftward correction when right-side controls need
+        // space. A wider workspace/layout prefix never pushes it right.
         // Preserve the old reserved-space behavior only for legacy modes.
         if tray > 1 && !config.systray_centered && config.systray_before_network {
             let gap = self
@@ -1080,11 +1104,11 @@ impl Bar {
             right_limit = right_limit.min(tray_left.saturating_sub(gap).max(0));
         }
 
-        // The dynamic center module balances the complete clock + tray group
-        // in the live corridor between the left workspace/layout prefix and
-        // right-side controls. The clock remains visible by itself if the tray
-        // cannot fit. Drawing, tray positioning, and click handling share the
-        // same measured geometry.
+        // The dynamic center module anchors the complete clock + tray group
+        // to the monitor midpoint and shifts it left only when right-side
+        // controls encroach. If the tray cannot fit, the clock remains visible
+        // where possible. Drawing, tray positioning, and click handling share
+        // the same measured geometry.
         let dynamic_center = config.dynamic_center_module && config.systray_centered;
         let dynamic_layout = if dynamic_center {
             let active_tray = if config.show_systray { tray } else { 0 };
@@ -1093,7 +1117,7 @@ impl Bar {
             } else {
                 0
             };
-            self.center_module_layout(x, right_limit, clock_text, active_tray, tray_gap)
+            self.center_module_layout(x, right_limit, width, clock_text, active_tray, tray_gap)
         } else {
             None
         };
@@ -1365,51 +1389,55 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_center_module_balances_clock_and_tray_as_one_group() {
+    fn dynamic_center_module_centres_clock_and_tray_on_monitor_midpoint() {
         // 124 px of visible clock content, a 10 px gap, and a 200 px tray.
-        let layout = center_module_layout_for(140, 16, 200, 1600, 200, 10).unwrap();
-        assert_eq!(layout.clock_span, (724, 140));
-        assert_eq!(layout.tray_clock_right, Some(856));
+        let layout = center_module_layout_for(140, 16, 200, 1600, 1600, 200, 10).unwrap();
+        assert_eq!(layout.clock_span, (625, 140));
+        assert_eq!(layout.tray_clock_right, Some(757));
         let tray_left = layout.tray_clock_right.unwrap() + 10;
         let group_left = layout.clock_span.0 + 8;
         let group_right = tray_left + 200;
-        assert_eq!((group_left + group_right) / 2, 899);
+        assert_eq!((group_left + group_right) / 2, 800);
 
-        // Growing the tray shifts the clock left by half the width increase,
-        // keeping the combined module centred in the same available corridor.
-        let wider = center_module_layout_for(140, 16, 200, 1600, 300, 10).unwrap();
-        assert_eq!(wider.clock_span, (674, 140));
+        // A wider tray moves the clock left by half the width increase, while
+        // the combined clock/tray group remains centred on the monitor.
+        let wider = center_module_layout_for(140, 16, 200, 1600, 1600, 300, 10).unwrap();
+        assert_eq!(wider.clock_span, (575, 140));
         let wider_tray_left = wider.tray_clock_right.unwrap() + 10;
         let wider_group_left = wider.clock_span.0 + 8;
         let wider_group_right = wider_tray_left + 300;
-        assert_eq!((wider_group_left + wider_group_right) / 2, 899);
+        assert_eq!((wider_group_left + wider_group_right) / 2, 800);
     }
 
     #[test]
-    fn dynamic_center_module_tracks_changing_left_and_right_occupancy() {
-        let balanced = center_module_layout_for(140, 16, 200, 1600, 200, 10).unwrap();
-        let narrower_right = center_module_layout_for(140, 16, 200, 1400, 200, 10).unwrap();
-        assert!(narrower_right.clock_span.0 < balanced.clock_span.0);
+    fn dynamic_center_module_shifts_left_for_right_controls_and_never_right_for_left_prefix() {
+        let centered = center_module_layout_for(140, 16, 200, 1600, 1600, 200, 10).unwrap();
+        let right_controls_grow = center_module_layout_for(140, 16, 200, 900, 1600, 200, 10).unwrap();
+        assert!(right_controls_grow.clock_span.0 < centered.clock_span.0);
 
-        let wider_left = center_module_layout_for(140, 16, 300, 1600, 200, 10).unwrap();
-        assert!(wider_left.clock_span.0 > balanced.clock_span.0);
+        // A wider workspace/layout prefix must not shift the center group right.
+        // If it blocks the full clock/tray group, hide the tray and keep the
+        // clock at its monitor-centered position where possible.
+        let wider_left = center_module_layout_for(140, 16, 700, 1600, 1600, 200, 10).unwrap();
+        assert_eq!(wider_left.tray_clock_right, None);
+        assert_eq!(wider_left.clock_span, (730, 140));
     }
 
     #[test]
     fn dynamic_center_module_centres_clock_when_tray_is_empty() {
-        let layout = center_module_layout_for(140, 16, 200, 1600, 1, 10).unwrap();
-        assert_eq!(layout.clock_span, (830, 140));
+        let layout = center_module_layout_for(140, 16, 200, 1600, 1600, 1, 10).unwrap();
+        assert_eq!(layout.clock_span, (730, 140));
         assert_eq!(layout.tray_clock_right, None);
     }
 
     #[test]
-    fn dynamic_center_module_hides_tray_but_keeps_clock_when_group_does_not_fit() {
-        let layout = center_module_layout_for(140, 16, 200, 500, 200, 10).unwrap();
+    fn dynamic_center_module_shifts_clock_left_when_controls_encroach() {
+        let layout = center_module_layout_for(140, 16, 200, 500, 1600, 200, 10).unwrap();
         assert_eq!(layout.tray_clock_right, None);
-        assert_eq!(layout.clock_span, (280, 140));
+        assert_eq!(layout.clock_span, (360, 140));
 
-        // When even the clock cannot fit, no center module is drawn.
-        assert_eq!(center_module_layout_for(140, 16, 200, 300, 200, 10), None);
+        // When even the left-shifted clock cannot fit, draw no center module.
+        assert_eq!(center_module_layout_for(140, 16, 200, 300, 1600, 200, 10), None);
     }
 
     #[test]
