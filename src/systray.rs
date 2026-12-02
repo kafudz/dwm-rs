@@ -246,6 +246,11 @@ fn tray_icon_y(bar_height: u32, icon_height: u32, text_center_y: i32) -> i32 {
     desired.clamp(0, max_y).min(i32::MAX as i64) as i32
 }
 
+/// Upper bound on docked tray icons. Any X client can send dock requests, so
+/// an unbounded list would let a misbehaving program grow memory and make
+/// every tray refresh issue more X requests.
+const MAX_TRAY_ICONS: usize = 64;
+
 impl Systray {
     /// A tray that owns nothing and will never touch the X server.
     fn failed() -> Self {
@@ -392,6 +397,7 @@ impl Systray {
             || window == root
             || window == self.window
             || self.is_icon(window)
+            || self.icons.len() >= MAX_TRAY_ICONS
         {
             return Ok(());
         }

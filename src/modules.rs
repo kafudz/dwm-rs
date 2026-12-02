@@ -7,12 +7,14 @@
 
 use std::fs;
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::keys::Action;
+use rustix::process::{kill_process_group, Pid, Signal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Alignment {
@@ -905,13 +907,18 @@ fn sanitize_display_value(value: &str) -> String {
 
 fn run_script(argv: &[&str], timeout_ms: u64) -> Option<String> {
     let (program, args) = argv.split_first()?;
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
+        // Give each status script a private process group. This lets timeout
+        // cleanup terminate grandchildren that inherited stdout as well as
+        // the direct child, so the output reader can never wait forever for
+        // an inherited pipe descriptor.
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
     // Drain stdout concurrently so a script cannot deadlock by filling its
     // pipe. Bound retained output to 4 KiB regardless of what it prints.
     let stdout = child.stdout.take()?;
@@ -945,6 +952,11 @@ fn run_script(argv: &[&str], timeout_ms: u64) -> Option<String> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                // A script that daemonizes or backgrounds a helper must not
+                // leave that helper holding the captured stdout pipe open.
+                // The process group is isolated above, so this cannot signal
+                // unrelated desktop applications.
+                terminate_script_group(child.id());
                 let text = reader.join().ok()?;
                 return (status.success() && !text.is_empty()).then_some(text);
             }
@@ -953,11 +965,26 @@ fn run_script(argv: &[&str], timeout_ms: u64) -> Option<String> {
                 delay = (delay * 2).min(Duration::from_millis(50));
             }
             Ok(None) | Err(_) => {
+                terminate_script_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
                 return None;
             }
+        }
+    }
+}
+
+/// Terminate every process in a status script's private process group. A
+/// group may already have disappeared by the time the direct child is reaped;
+/// that is an expected race and does not affect the sampler.
+fn terminate_script_group(pid: u32) {
+    let Some(group) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return;
+    };
+    if let Err(error) = kill_process_group(group, Signal::KILL) {
+        if error != rustix::io::Errno::ESRCH {
+            tracing::debug!("could not terminate status-script process group {pid}: {error}");
         }
     }
 }
@@ -1617,6 +1644,16 @@ mod tests {
     fn script_modules_reject_empty_or_invalid_commands() {
         assert_eq!(run_script(&[], 500), None);
         assert_eq!(run_script(&["/definitely/not/a/real/program"], 500), None);
+    }
+
+    #[test]
+    fn script_modules_kill_background_descendants_after_parent_exits() {
+        // The background sleep inherits stdout. Without process-group cleanup,
+        // joining the reader blocks until the descendant exits (five seconds).
+        let started = Instant::now();
+        let output = run_script(&["/bin/sh", "-c", "printf ok; sleep 5 & exit 0"], 500);
+        assert_eq!(output.as_deref(), Some("ok"));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

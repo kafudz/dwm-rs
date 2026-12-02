@@ -255,7 +255,12 @@ fn store_weather(text: &str) {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let _ = fs::write(path, text);
+    // Write a sibling file and rename it into place, so a reader (or a crash
+    // mid-write) never sees a truncated cache entry.
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, text).is_ok() && fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 /// Return cached weather immediately and refresh stale/missing data in the
