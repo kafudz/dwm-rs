@@ -983,7 +983,7 @@ fn terminate_script_group(pid: u32) {
         return;
     };
     if let Err(error) = kill_process_group(group, Signal::KILL) {
-        if error != rustix::io::Errno::ESRCH {
+        if error != rustix::io::Errno::SRCH {
             tracing::debug!("could not terminate status-script process group {pid}: {error}");
         }
     }

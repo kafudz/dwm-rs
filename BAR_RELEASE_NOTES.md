@@ -226,3 +226,9 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
 - Every other spawn site was audited: window-manager launches go through the
   shared child reaper, command helpers wait or kill-and-wait on timeout, and
   in-place restarts adopt inherited children at startup.
+
+## Audit hardening
+
+- Tray: at most 64 docked icons; further dock requests are ignored.
+- Weather cache is written to a temporary file and renamed, so it is never
+  read half-written.
