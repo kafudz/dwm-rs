@@ -18,8 +18,9 @@ rustix = { version = "1.1.6", features = ["event", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Only the X11 protocol extensions used by this crate are enabled.
-# `present` drives tear-free, vsynced frame swaps without a compositor.
-x11rb = { version = "0.13", features = ["dri3", "image", "present", "randr", "xkb"] }
+# `present` drives tear-free, vsynced frame swaps.
+# `composite`/`damage`/`render`/`shape` implement the built-in compositor.
+x11rb = { version = "0.13", features = ["composite", "damage", "dri3", "image", "present", "randr", "render", "shape", "xkb"] }
 
 [features]
 default = [

@@ -19,12 +19,13 @@
 //! `PutImage` path, so minimal X servers still work.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::image::Image;
 use x11rb::protocol::present::ConnectionExt as PresentConnectionExt;
-use x11rb::protocol::xproto::{ConnectionExt as XprotoConnectionExt, Gcontext, Window};
+use x11rb::protocol::xproto::{ConnectionExt as XprotoConnectionExt, Gcontext, Pixmap, Window};
 use x11rb::rust_connection::RustConnection;
 
 /// Upload `image` to `window`, synchronized to the vertical blank when the
@@ -39,7 +40,10 @@ pub fn put_image(
     depth: u8,
     image: &Image<'_>,
 ) -> Result<()> {
-    if !available(conn) {
+    // A compositor (ours or picom) reads the window's offscreen pixmap and
+    // presents the whole screen itself. Presenting into that same window
+    // would bypass the compositor, so use the plain upload path there.
+    if compositor_running(conn) || !available(conn) {
         image.put(conn, window, gc, 0, 0)?;
         return Ok(());
     }
@@ -69,9 +73,76 @@ pub fn put_image(
     Ok(())
 }
 
+/// Present an already-rendered pixmap to `window` at the next vertical blank.
+///
+/// The compositor uses this for its full-screen back buffer. Present keeps its
+/// own reference until the frame is displayed, so the caller must not modify
+/// `pixmap` again until the matching `PresentIdleNotify` arrives.
+pub fn present_pixmap(
+    conn: &RustConnection,
+    window: Window,
+    pixmap: Pixmap,
+    serial: u32,
+    options: u32,
+) -> Result<()> {
+    conn.present_pixmap(
+        window,
+        pixmap,
+        serial,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        options,
+        0,
+        0,
+        0,
+        &[],
+    )?;
+    Ok(())
+}
+
+/// Mark whether this process owns an active compositor.
+///
+/// The WM sets this as soon as its compositor is running, so its own drawing
+/// skips the per-window Present path and feeds the compositor instead.
+pub fn set_compositor_active(active: bool) {
+    COMPOSITOR_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+/// True when some compositor (ours or another client such as picom) owns the
+/// screen's `_NET_WM_CM_S0` selection.
+fn compositor_running(conn: &RustConnection) -> bool {
+    if COMPOSITOR_ACTIVE.load(Ordering::Relaxed) {
+        return true;
+    }
+    // Popup processes are short-lived and have their own connection, so one
+    // selection check per process is enough.
+    static RUNNING: OnceLock<bool> = OnceLock::new();
+    *RUNNING.get_or_init(|| {
+        let atom = conn
+            .intern_atom(false, b"_NET_WM_CM_S0")
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.atom);
+        atom.is_some_and(|atom| {
+            conn.get_selection_owner(atom)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|reply| reply.owner != x11rb::NONE)
+        })
+    })
+}
+
 /// Set once a Present request has been rejected; later frames go straight to
 /// `PutImage` instead of retrying a broken extension.
 static PRESENT_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Set while this process's compositor is presenting the screen.
+static COMPOSITOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Whether the connected server advertises the Present extension.
 ///

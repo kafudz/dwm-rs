@@ -44,7 +44,9 @@ pub struct Colors {
 
 pub struct Config {
     pub border_px: u16,
-    pub snap: i32,
+    /// Redirect windows through the built-in compositor and present complete
+    /// frames at the vertical blank. Disable to fall back to direct rendering.
+    pub compositor: bool,
     pub show_bar: bool,
     pub top_bar: bool,
     /// Display DPI used for bar geometry. Bar-relative text and spacing scale
@@ -346,7 +348,7 @@ const ALL_KEYS: [KeyBinding; BASE_KEYS.len() + NUM_TAGS * 4] = build_all_keys();
 
 pub const DEFAULT_CONFIG: Config = Config {
     border_px: 1,
-    snap: 32,
+    compositor: true,
     show_bar: true,
     top_bar: true,
     dpi: DEFAULT_DPI,

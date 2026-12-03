@@ -18,6 +18,7 @@ pub mod calendar;
 pub mod children;
 pub mod client;
 pub mod clock;
+pub mod compositor;
 pub mod config;
 pub mod event;
 pub mod font;

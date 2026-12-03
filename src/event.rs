@@ -9,6 +9,12 @@ use crate::network::StatusIcon;
 use crate::wm::Wm;
 
 pub fn dispatch(wm: &mut Wm, event: Event) {
+    // Damage, Present idle, structure and stacking events drive the built-in
+    // compositor. Forward them before normal WM policy runs so a frame can be
+    // presented in the same event-loop pass.
+    if let Some(compositor) = wm.compositor.as_mut() {
+        compositor.observe(&wm.conn, &event);
+    }
     match event {
         Event::MapRequest(e) => {
             let _ = wm.manage(e.window);

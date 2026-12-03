@@ -1,0 +1,943 @@
+//! A small built-in compositor.
+//!
+//! Without a compositor every client paints directly into the scan-out
+//! buffer. Moving or resizing a window therefore updates the visible screen
+//! while the display is being scanned, which is the tearing seen during
+//! window drags. Presenting only the bar through Present is not enough: the
+//! client windows still bypass it.
+//!
+//! This module implements the same core mechanism picom uses:
+//!
+//! 1. Redirect every child of the root window with `Composite` manual update,
+//!    so the X server stores each top-level window in an off-screen pixmap
+//!    instead of painting it directly.
+//! 2. Track changes with `Damage` and keep the stacking order from the root
+//!    window's child list. Damage is watched for every window in the tree,
+//!    because a top-level's storage also contains its descendants (the bar's
+//!    embedded tray icons, for example).
+//! 3. Paint the root background and every visible window into one of two
+//!    full-screen back buffers with `Render`.
+//! 4. Present that buffer to the Composite overlay window through Present,
+//!    synchronized to the next vertical blank.
+//!
+//! The overlay window has an empty input shape, so pointer and keyboard input
+//! still reach the redirected windows underneath it. If any required
+//! extension is missing (or another compositor already owns the screen), the
+//! compositor stays disabled and dwm keeps its normal direct-rendering path.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{anyhow, Result};
+use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::composite::{self, ConnectionExt as CompositeConnectionExt, Redirect};
+use x11rb::protocol::damage::{self, ConnectionExt as DamageConnectionExt, ReportLevel};
+use x11rb::protocol::present::{
+    self as present_proto, CompleteKind, ConnectionExt as PresentConnectionExt,
+    EventMask as PresentEventMask, Option as PresentOption,
+};
+use x11rb::protocol::render::{
+    self, Color, ConnectionExt as RenderConnectionExt, CreatePictureAux, PictOp, Pictformat,
+    Picture, Repeat,
+};
+use x11rb::protocol::shape::{self, ConnectionExt as ShapeConnectionExt, SK, SO};
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConnectionExt as XprotoConnectionExt,
+    CreateWindowAux, EventMask, MapState, Pixmap, Rectangle, Visualid, Window, WindowClass,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+
+use crate::present;
+
+/// One full-screen render target. Present keeps the pixmap busy until the
+/// frame has been copied at the next vertical blank.
+struct Buffer {
+    pixmap: Pixmap,
+    picture: Picture,
+    /// Serial of the frame currently using this buffer, for the completion
+    /// fallback in case the server does not send an idle notification.
+    serial: u32,
+    in_use: bool,
+}
+
+/// The desktop background, sampled from the root background pixmap.
+///
+/// The root window's own pixels must not be used as the background: with a
+/// manual redirect the server does not repaint the root underneath windows,
+/// so its contents still hold whatever was on screen before redirection.
+struct RootBackground {
+    picture: Picture,
+}
+
+/// Cached state for one top-level window.
+struct WindowEntry {
+    /// Named reference to the window's off-screen storage. It is recreated
+    /// whenever the window is mapped or resized, as the Composite protocol
+    /// requires.
+    pixmap: Option<Pixmap>,
+    picture: Option<Picture>,
+    format: Pictformat,
+    depth: u8,
+    /// Outer top-left corner in root coordinates, as reported by X.
+    x: i16,
+    y: i16,
+    /// Interior size, excluding the border.
+    w: u16,
+    h: u16,
+    bw: u16,
+}
+
+pub struct Compositor {
+    root: Window,
+    depth: u8,
+    width: u16,
+    height: u16,
+    overlay: Window,
+    overlay_acquired: bool,
+    /// Small unmapped window that owns `_NET_WM_CM_Sn`.
+    selection_window: Window,
+    redirected: bool,
+    selection_owned: bool,
+    active: bool,
+    /// A frame is waiting to be rendered.
+    dirty: bool,
+    /// The window tree changed and has to be re-scanned before rendering.
+    sync_needed: bool,
+    serial: u32,
+    buffers: [Buffer; 2],
+    root_background: Option<RootBackground>,
+    root_damage: damage::Damage,
+    root_format: Pictformat,
+    /// Top-level windows that are painted from a named pixmap.
+    windows: HashMap<Window, WindowEntry>,
+    /// Damage object for every window in the tree. Paint events on descendants
+    /// matter because their pixels are part of the top-level's storage.
+    watched: HashMap<Window, damage::Damage>,
+    damage_index: HashMap<damage::Damage, Window>,
+    visual_formats: HashMap<Visualid, Pictformat>,
+    format_depths: HashMap<Pictformat, u8>,
+    fallback_format: Pictformat,
+    cm_atom: Atom,
+    root_pixmap_atoms: Vec<Atom>,
+}
+
+impl Compositor {
+    /// Start a compositor on `root`.
+    ///
+    /// On any failure the partial state is cleaned up and the caller keeps the
+    /// normal, non-composited rendering path.
+    pub fn new(conn: &RustConnection, root: Window, screen_num: usize) -> Result<Self> {
+        for name in [
+            composite::X11_EXTENSION_NAME,
+            damage::X11_EXTENSION_NAME,
+            render::X11_EXTENSION_NAME,
+            shape::X11_EXTENSION_NAME,
+            present_proto::X11_EXTENSION_NAME,
+        ] {
+            if !matches!(conn.extension_information(name), Ok(Some(_))) {
+                return Err(anyhow!("{name} extension is unavailable"));
+            }
+        }
+
+        let composite_version = conn.composite_query_version(0, 4)?.reply()?;
+        // 0.4 stops the server from clipping the parent to manually redirected
+        // children, so the root picture is a complete background.
+        if composite_version.major_version != 0 || composite_version.minor_version < 4 {
+            return Err(anyhow!(
+                "Composite {}.{} does not support manual overlay composition",
+                composite_version.major_version,
+                composite_version.minor_version
+            ));
+        }
+        let _ = conn.render_query_version(0, 11)?.reply()?;
+        // Some servers (notably Xvfb) reject `DamageCreate` until the
+        // extension has been negotiated, so always ask for the version first.
+        let damage_version = conn.damage_query_version(1, 1)?.reply()?;
+        if damage_version.major_version == 0 {
+            return Err(anyhow!("Damage extension is too old"));
+        }
+        let present_version = conn.present_query_version(1, 0)?.reply()?;
+        if present_version.major_version == 0 {
+            return Err(anyhow!("Present extension is too old"));
+        }
+
+        let formats = conn.render_query_pict_formats()?.reply()?;
+        let attrs = conn.get_window_attributes(root)?.reply()?;
+        let geom = conn.get_geometry(root)?.reply()?;
+
+        let mut visual_formats = HashMap::new();
+        let mut format_depths = HashMap::new();
+        let mut fallback_format = 0;
+        if let Some(screen) = formats.screens.get(screen_num) {
+            fallback_format = screen.fallback;
+            for depth in &screen.depths {
+                for visual in &depth.visuals {
+                    visual_formats.insert(visual.visual, visual.format);
+                }
+            }
+        }
+        for format in &formats.formats {
+            format_depths.insert(format.id, format.depth);
+        }
+        let root_format = visual_formats
+            .get(&attrs.visual)
+            .copied()
+            .or_else(|| Some(fallback_format).filter(|&f| f != 0))
+            .ok_or_else(|| anyhow!("no Render format for the root visual"))?;
+
+        let cm_name = format!("_NET_WM_CM_S{screen_num}");
+        let cm_atom = conn.intern_atom(false, cm_name.as_bytes())?.reply()?.atom;
+        if conn.get_selection_owner(cm_atom)?.reply()?.owner != x11rb::NONE {
+            return Err(anyhow!("another compositor is already running"));
+        }
+
+        let mut comp = Self {
+            root,
+            depth: geom.depth,
+            width: geom.width,
+            height: geom.height,
+            overlay: x11rb::NONE,
+            overlay_acquired: false,
+            selection_window: x11rb::NONE,
+            redirected: false,
+            selection_owned: false,
+            active: false,
+            dirty: true,
+            sync_needed: true,
+            serial: 0,
+            buffers: [
+                Buffer {
+                    pixmap: x11rb::NONE,
+                    picture: x11rb::NONE,
+                    serial: 0,
+                    in_use: false,
+                },
+                Buffer {
+                    pixmap: x11rb::NONE,
+                    picture: x11rb::NONE,
+                    serial: 0,
+                    in_use: false,
+                },
+            ],
+            root_background: None,
+            root_damage: x11rb::NONE,
+            root_format,
+            windows: HashMap::new(),
+            watched: HashMap::new(),
+            damage_index: HashMap::new(),
+            visual_formats,
+            format_depths,
+            fallback_format,
+            cm_atom,
+            root_pixmap_atoms: Vec::new(),
+        };
+
+        match comp.init(conn) {
+            Ok(()) => Ok(comp),
+            Err(err) => {
+                comp.shutdown(conn);
+                Err(err)
+            }
+        }
+    }
+
+    fn init(&mut self, conn: &RustConnection) -> Result<()> {
+        for name in [b"_XROOTPMAP_ID".as_slice(), b"ESETROOT_PMAP_ID".as_slice()] {
+            let atom = conn.intern_atom(false, name)?.reply()?.atom;
+            self.root_pixmap_atoms.push(atom);
+        }
+
+        self.overlay = conn
+            .composite_get_overlay_window(self.root)?
+            .reply()?
+            .overlay_win;
+        self.overlay_acquired = true;
+        // The overlay is a full-screen window above everything else. Empty
+        // input shape makes it transparent to pointer and keyboard events.
+        conn.shape_rectangles(
+            SO::SET,
+            SK::INPUT,
+            ClipOrdering::UNSORTED,
+            self.overlay,
+            0,
+            0,
+            &[],
+        )?
+        .check()?;
+        conn.change_window_attributes(
+            self.overlay,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::EXPOSURE),
+        )?
+        .check()?;
+        conn.map_window(self.overlay)?;
+
+        // A dedicated, never-mapped window owns `_NET_WM_CM_Sn`, matching what
+        // picom does. The overlay is only the presentation surface.
+        let selection_window = conn.generate_id()?;
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            selection_window,
+            self.root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new().override_redirect(1),
+        )?
+        .check()?;
+        self.selection_window = selection_window;
+        conn.set_selection_owner(selection_window, self.cm_atom, x11rb::CURRENT_TIME)?;
+        // Track ownership before verifying so a failed verification still
+        // releases the selection during cleanup.
+        self.selection_owned = true;
+        if conn.get_selection_owner(self.cm_atom)?.reply()?.owner != selection_window {
+            return Err(anyhow!("another compositor took the screen selection"));
+        }
+
+        self.load_root_background(conn);
+        self.create_buffers(conn)?;
+
+        let root_damage = conn.generate_id()?;
+        conn.damage_create(root_damage, self.root, ReportLevel::NON_EMPTY)?
+            .check()?;
+        self.root_damage = root_damage;
+
+        let event_id = conn.generate_id()?;
+        conn.present_select_input(
+            event_id,
+            self.overlay,
+            PresentEventMask::IDLE_NOTIFY | PresentEventMask::COMPLETE_NOTIFY,
+        )?
+        .check()?;
+
+        // From here on the screen is blank until the first frame is presented,
+        // so fail hard rather than leaving it redirected.
+        conn.composite_redirect_subwindows(self.root, Redirect::MANUAL)?
+            .check()?;
+        self.redirected = true;
+        self.active = true;
+        Ok(())
+    }
+
+    fn create_buffers(&mut self, conn: &RustConnection) -> Result<()> {
+        for buffer in &mut self.buffers {
+            if buffer.picture != x11rb::NONE {
+                let _ = conn.render_free_picture(buffer.picture);
+                buffer.picture = x11rb::NONE;
+            }
+            if buffer.pixmap != x11rb::NONE {
+                let _ = conn.free_pixmap(buffer.pixmap);
+                buffer.pixmap = x11rb::NONE;
+            }
+            buffer.in_use = false;
+
+            let pixmap = conn.generate_id()?;
+            conn.create_pixmap(self.depth, pixmap, self.root, self.width, self.height)?
+                .check()?;
+            let picture = conn.generate_id()?;
+            if let Err(err) = conn
+                .render_create_picture(picture, pixmap, self.root_format, &CreatePictureAux::new())?
+                .check()
+            {
+                let _ = conn.free_pixmap(pixmap);
+                return Err(err.into());
+            }
+            buffer.pixmap = pixmap;
+            buffer.picture = picture;
+        }
+        Ok(())
+    }
+
+    /// Bind the root background pixmap advertised by the wallpaper tool.
+    fn load_root_background(&mut self, conn: &RustConnection) {
+        self.release_root_background(conn);
+        let Some(pixmap) = self.root_background_pixmap(conn) else {
+            return;
+        };
+        let Ok(cookie) = conn.get_geometry(pixmap) else {
+            return;
+        };
+        let Ok(geom) = cookie.reply() else {
+            return;
+        };
+        let Some(format) = self.format_for_depth(geom.depth) else {
+            return;
+        };
+        let Ok(picture) = conn.generate_id() else {
+            return;
+        };
+        let aux = CreatePictureAux::new().repeat(Repeat::NORMAL);
+        let Ok(cookie) = conn.render_create_picture(picture, pixmap, format, &aux) else {
+            return;
+        };
+        if cookie.check().is_err() {
+            return;
+        }
+        self.root_background = Some(RootBackground { picture });
+    }
+
+    fn root_background_pixmap(&self, conn: &RustConnection) -> Option<Pixmap> {
+        for &atom in &self.root_pixmap_atoms {
+            let Ok(cookie) = conn.get_property(false, self.root, atom, AtomEnum::PIXMAP, 0, 1)
+            else {
+                continue;
+            };
+            let Ok(reply) = cookie.reply() else {
+                continue;
+            };
+            if reply.format != 32 {
+                continue;
+            }
+            if let Some(pixmap) = reply.value32().and_then(|mut values| values.next()) {
+                if pixmap != x11rb::NONE {
+                    return Some(pixmap);
+                }
+            }
+        }
+        None
+    }
+
+    fn format_for_depth(&self, depth: u8) -> Option<Pictformat> {
+        if self.format_depths.get(&self.root_format) == Some(&depth) {
+            return Some(self.root_format);
+        }
+        self.format_depths
+            .iter()
+            .find(|(_, format_depth)| **format_depth == depth)
+            .map(|(format, _)| *format)
+    }
+
+    fn release_root_background(&mut self, conn: &RustConnection) {
+        if let Some(background) = self.root_background.take() {
+            let _ = conn.render_free_picture(background.picture);
+        }
+    }
+
+    /// True when this compositor is redirecting the screen.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Ask for a frame after something changed. Safe to call at any time.
+    pub fn mark_dirty(&mut self) {
+        if self.active {
+            self.dirty = true;
+        }
+    }
+
+    /// Update the cached position of a window that the WM just moved. Doing
+    /// this immediately avoids a frame at the old position while the
+    /// ConfigureNotify is still in flight.
+    pub fn move_window(&mut self, window: Window, x: i32, y: i32) {
+        if !self.active {
+            return;
+        }
+        if let Some(entry) = self.windows.get_mut(&window) {
+            entry.x = x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            entry.y = y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        }
+        self.dirty = true;
+    }
+
+    /// Update the cached size of a window that the WM just resized and drop
+    /// the now-stale named pixmap. The configure request is already ordered
+    /// before the next `NameWindowPixmap` on the same connection.
+    pub fn resize_window(
+        &mut self,
+        conn: &RustConnection,
+        window: Window,
+        w: u16,
+        h: u16,
+        bw: u16,
+    ) {
+        if !self.active {
+            return;
+        }
+        if let Some(entry) = self.windows.get_mut(&window) {
+            if entry.w != w || entry.h != h || entry.bw != bw {
+                entry.w = w;
+                entry.h = h;
+                entry.bw = bw;
+                release_surface(conn, entry);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Feed one X event to the compositor. Events from the normal dispatch
+    /// loop and from the nested move/resize loops both end up here.
+    pub fn observe(&mut self, conn: &RustConnection, event: &Event) {
+        if !self.active {
+            return;
+        }
+        match event {
+            Event::DamageNotify(e) => {
+                if e.damage == self.root_damage || self.damage_index.contains_key(&e.damage) {
+                    self.dirty = true;
+                    // Clear the accumulated region so NON_EMPTY fires again
+                    // on the next paint.
+                    let _ = conn.damage_subtract(e.damage, x11rb::NONE, x11rb::NONE);
+                }
+            }
+            Event::PresentIdleNotify(e) => {
+                for buffer in &mut self.buffers {
+                    if buffer.pixmap == e.pixmap {
+                        buffer.in_use = false;
+                    }
+                }
+            }
+            Event::PresentCompleteNotify(e) if e.kind == CompleteKind::PIXMAP => {
+                // Idle notifications are the normal release path; this is a
+                // fallback for servers that only report completion. All our
+                // presents use `COPY`, so completion means the pixels are no
+                // longer needed.
+                for buffer in &mut self.buffers {
+                    if buffer.in_use && buffer.serial == e.serial {
+                        buffer.in_use = false;
+                    }
+                }
+            }
+            Event::ConfigureNotify(e) => {
+                if e.window == self.overlay {
+                    return;
+                }
+                if let Some(entry) = self.windows.get_mut(&e.window) {
+                    let resized =
+                        entry.w != e.width || entry.h != e.height || entry.bw != e.border_width;
+                    entry.x = e.x;
+                    entry.y = e.y;
+                    entry.w = e.width;
+                    entry.h = e.height;
+                    entry.bw = e.border_width;
+                    if resized {
+                        release_surface(conn, entry);
+                    }
+                }
+                self.dirty = true;
+            }
+            Event::MapNotify(e) => {
+                if e.window != self.overlay {
+                    self.sync_needed = true;
+                    self.dirty = true;
+                }
+            }
+            Event::UnmapNotify(e) => {
+                if e.window != self.overlay {
+                    self.remove_window(conn, e.window);
+                    self.dirty = true;
+                }
+            }
+            Event::DestroyNotify(e) => {
+                if e.window != self.overlay {
+                    self.remove_window(conn, e.window);
+                    self.remove_watched(conn, e.window);
+                    self.dirty = true;
+                }
+            }
+            Event::CreateNotify(_) | Event::ReparentNotify(_) => {
+                self.sync_needed = true;
+                self.dirty = true;
+            }
+            Event::Expose(e) => {
+                if e.window == self.overlay {
+                    self.dirty = true;
+                }
+            }
+            Event::PropertyNotify(e) => {
+                if e.window == self.root && self.root_pixmap_atoms.contains(&e.atom) {
+                    self.load_root_background(conn);
+                    self.dirty = true;
+                }
+            }
+            Event::SelectionClear(e) if e.selection == self.cm_atom => {
+                tracing::warn!("another compositor took over; disabling the built-in one");
+                self.shutdown(conn);
+                present::set_compositor_active(false);
+            }
+            _ => {}
+        }
+    }
+
+    /// Render and present a frame if one is pending and a buffer is free.
+    pub fn present_if_dirty(&mut self, conn: &RustConnection) {
+        if !self.active || !self.dirty {
+            return;
+        }
+        if let Err(err) = self.render(conn) {
+            tracing::warn!("compositor disabled after an error: {err:#}");
+            self.shutdown(conn);
+            present::set_compositor_active(false);
+        }
+    }
+
+    fn render(&mut self, conn: &RustConnection) -> Result<()> {
+        let geom = conn.get_geometry(self.root)?.reply()?;
+        if geom.width != self.width || geom.height != self.height {
+            self.width = geom.width;
+            self.height = geom.height;
+            self.create_buffers(conn)?;
+        }
+
+        let Some(buffer_idx) = self.buffers.iter().position(|buffer| !buffer.in_use) else {
+            // Both buffers are still being scanned out. Keep `dirty` set; the
+            // idle event will trigger another attempt.
+            return Ok(());
+        };
+
+        let children = if self.sync_needed {
+            self.sync_needed = false;
+            self.sync_tree(conn)?
+        } else {
+            let children = conn.query_tree(self.root)?.reply()?.children;
+            // A window that was reparented out of the root no longer needs a
+            // top-level surface, but it stays watched as a descendant.
+            let live: HashSet<Window> = children.iter().copied().collect();
+            let stale: Vec<Window> = self
+                .windows
+                .keys()
+                .filter(|window| !live.contains(*window))
+                .copied()
+                .collect();
+            for window in stale {
+                self.remove_window(conn, window);
+            }
+            children
+        };
+
+        let buffer_picture = self.buffers[buffer_idx].picture;
+        match &self.root_background {
+            Some(background) => {
+                // `Repeat::NORMAL` tiles wallpapers smaller than the screen.
+                conn.render_composite(
+                    PictOp::SRC,
+                    background.picture,
+                    x11rb::NONE,
+                    buffer_picture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                )?;
+            }
+            None => {
+                conn.render_fill_rectangles(
+                    PictOp::SRC,
+                    buffer_picture,
+                    Color {
+                        red: 0,
+                        green: 0,
+                        blue: 0,
+                        alpha: u16::MAX,
+                    },
+                    &[Rectangle {
+                        x: 0,
+                        y: 0,
+                        width: self.width,
+                        height: self.height,
+                    }],
+                )?;
+            }
+        }
+
+        let mut missing_surface = false;
+        for &window in &children {
+            if window == self.overlay || window == self.selection_window {
+                continue;
+            }
+            let Some(entry) = self.windows.get_mut(&window) else {
+                continue;
+            };
+            if entry.picture.is_none() && create_surface(conn, window, entry).is_err() {
+                // The window may have been unmapped or resized between the
+                // query and NameWindowPixmap. Retry on the next damage.
+                missing_surface = true;
+                continue;
+            }
+            let Some(picture) = entry.picture else {
+                continue;
+            };
+            let border = u32::from(entry.bw) * 2;
+            let width = u32::from(entry.w).saturating_add(border);
+            let height = u32::from(entry.h).saturating_add(border);
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let width = width.min(u32::from(u16::MAX)) as u16;
+            let height = height.min(u32::from(u16::MAX)) as u16;
+            let op = if entry.depth == 32 {
+                PictOp::OVER
+            } else {
+                PictOp::SRC
+            };
+            conn.render_composite(
+                op,
+                picture,
+                x11rb::NONE,
+                buffer_picture,
+                0,
+                0,
+                0,
+                0,
+                entry.x,
+                entry.y,
+                width,
+                height,
+            )?;
+        }
+
+        self.serial = self.serial.wrapping_add(1);
+        present::present_pixmap(
+            conn,
+            self.overlay,
+            self.buffers[buffer_idx].pixmap,
+            self.serial,
+            u32::from(PresentOption::COPY),
+        )?;
+        self.buffers[buffer_idx].serial = self.serial;
+        self.buffers[buffer_idx].in_use = true;
+        self.dirty = missing_surface;
+        Ok(())
+    }
+
+    /// Walk the whole window tree and synchronise damage watches and
+    /// top-level surfaces with it. Only runs after structure changes, so the
+    /// per-frame path stays at one `QueryTree`.
+    fn sync_tree(&mut self, conn: &RustConnection) -> Result<Vec<Window>> {
+        let root_children = conn.query_tree(self.root)?.reply()?.children;
+        let mut visited: HashSet<Window> = HashSet::new();
+        visited.insert(self.root);
+
+        let mut stack = Vec::new();
+        for &window in &root_children {
+            if window == self.overlay || window == self.selection_window {
+                continue;
+            }
+            visited.insert(window);
+            self.ensure_watched(conn, window);
+            if !self.windows.contains_key(&window) {
+                if let Some(entry) = make_entry(
+                    conn,
+                    window,
+                    &self.visual_formats,
+                    &self.format_depths,
+                    self.fallback_format,
+                ) {
+                    self.windows.insert(window, entry);
+                }
+            }
+            stack.push(window);
+        }
+
+        while let Some(parent) = stack.pop() {
+            let Ok(cookie) = conn.query_tree(parent) else {
+                continue;
+            };
+            let Ok(reply) = cookie.reply() else {
+                continue;
+            };
+            for window in reply.children {
+                if window == self.overlay || window == self.selection_window {
+                    continue;
+                }
+                if visited.insert(window) {
+                    self.ensure_watched(conn, window);
+                    stack.push(window);
+                }
+            }
+        }
+
+        let gone: Vec<Window> = self
+            .watched
+            .keys()
+            .filter(|window| !visited.contains(*window))
+            .copied()
+            .collect();
+        for window in gone {
+            self.remove_watched(conn, window);
+        }
+
+        let live: HashSet<Window> = root_children.iter().copied().collect();
+        let stale: Vec<Window> = self
+            .windows
+            .keys()
+            .filter(|window| !live.contains(*window))
+            .copied()
+            .collect();
+        for window in stale {
+            self.remove_window(conn, window);
+        }
+
+        Ok(root_children)
+    }
+
+    /// Start reporting damage for `window` and subscribe to structure changes
+    /// of its children so newly created descendants are discovered.
+    fn ensure_watched(&mut self, conn: &RustConnection, window: Window) {
+        if self.watched.contains_key(&window) {
+            return;
+        }
+        let Ok(cookie) = conn.get_window_attributes(window) else {
+            return;
+        };
+        let Ok(attrs) = cookie.reply() else {
+            return;
+        };
+        if attrs.class == WindowClass::INPUT_ONLY {
+            return;
+        }
+
+        // Event masks are per client, so this only extends our own
+        // subscription and leaves the window manager's existing masks intact.
+        let mask = attrs.your_event_mask | EventMask::SUBSTRUCTURE_NOTIFY;
+        if mask != attrs.your_event_mask {
+            let _ = conn.change_window_attributes(
+                window,
+                &ChangeWindowAttributesAux::new().event_mask(mask),
+            );
+        }
+
+        let Ok(damage) = conn.generate_id() else {
+            return;
+        };
+        if conn
+            .damage_create(damage, window, ReportLevel::NON_EMPTY)
+            .is_err()
+        {
+            return;
+        }
+        self.damage_index.insert(damage, window);
+        self.watched.insert(window, damage);
+    }
+
+    fn remove_watched(&mut self, conn: &RustConnection, window: Window) {
+        let Some(damage) = self.watched.remove(&window) else {
+            return;
+        };
+        self.damage_index.remove(&damage);
+        let _ = conn.damage_destroy(damage);
+    }
+
+    fn remove_window(&mut self, conn: &RustConnection, window: Window) {
+        let Some(entry) = self.windows.remove(&window) else {
+            return;
+        };
+        if let Some(picture) = entry.picture {
+            let _ = conn.render_free_picture(picture);
+        }
+        if let Some(pixmap) = entry.pixmap {
+            let _ = conn.free_pixmap(pixmap);
+        }
+    }
+
+    /// Stop redirecting and release every X resource. Idempotent.
+    pub fn shutdown(&mut self, conn: &RustConnection) {
+        self.active = false;
+        if self.redirected {
+            let _ = conn.composite_unredirect_subwindows(self.root, Redirect::MANUAL);
+            self.redirected = false;
+        }
+        let windows: Vec<Window> = self.windows.keys().copied().collect();
+        for window in windows {
+            self.remove_window(conn, window);
+        }
+        let watched: Vec<Window> = self.watched.keys().copied().collect();
+        for window in watched {
+            self.remove_watched(conn, window);
+        }
+        if self.root_damage != x11rb::NONE {
+            let _ = conn.damage_destroy(self.root_damage);
+            self.root_damage = x11rb::NONE;
+        }
+        for buffer in &mut self.buffers {
+            if buffer.picture != x11rb::NONE {
+                let _ = conn.render_free_picture(buffer.picture);
+                buffer.picture = x11rb::NONE;
+            }
+            if buffer.pixmap != x11rb::NONE {
+                let _ = conn.free_pixmap(buffer.pixmap);
+                buffer.pixmap = x11rb::NONE;
+            }
+            buffer.in_use = false;
+        }
+        self.release_root_background(conn);
+        if self.selection_owned {
+            let _ = conn.set_selection_owner(x11rb::NONE, self.cm_atom, x11rb::CURRENT_TIME);
+            self.selection_owned = false;
+        }
+        if self.selection_window != x11rb::NONE {
+            let _ = conn.destroy_window(self.selection_window);
+            self.selection_window = x11rb::NONE;
+        }
+        if self.overlay_acquired {
+            let _ = conn.composite_release_overlay_window(self.root);
+            self.overlay_acquired = false;
+        }
+    }
+}
+
+fn make_entry(
+    conn: &RustConnection,
+    window: Window,
+    visual_formats: &HashMap<Visualid, Pictformat>,
+    format_depths: &HashMap<Pictformat, u8>,
+    fallback_format: Pictformat,
+) -> Option<WindowEntry> {
+    let attrs = conn.get_window_attributes(window).ok()?.reply().ok()?;
+    if attrs.class == WindowClass::INPUT_ONLY || attrs.map_state != MapState::VIEWABLE {
+        return None;
+    }
+    let geom = conn.get_geometry(window).ok()?.reply().ok()?;
+    let format = visual_formats
+        .get(&attrs.visual)
+        .copied()
+        .filter(|format| format_depths.get(format) == Some(&geom.depth))
+        .or_else(|| {
+            Some(fallback_format)
+                .filter(|format| *format != 0)
+                .filter(|format| format_depths.get(format) == Some(&geom.depth))
+        })?;
+
+    Some(WindowEntry {
+        pixmap: None,
+        picture: None,
+        format,
+        depth: geom.depth,
+        x: geom.x,
+        y: geom.y,
+        w: geom.width,
+        h: geom.height,
+        bw: geom.border_width,
+    })
+}
+
+fn create_surface(conn: &RustConnection, window: Window, entry: &mut WindowEntry) -> Result<()> {
+    let pixmap = conn.generate_id()?;
+    conn.composite_name_window_pixmap(window, pixmap)?.check()?;
+    let picture = conn.generate_id()?;
+    if let Err(err) = conn
+        .render_create_picture(picture, pixmap, entry.format, &CreatePictureAux::new())?
+        .check()
+    {
+        let _ = conn.free_pixmap(pixmap);
+        return Err(err.into());
+    }
+    entry.pixmap = Some(pixmap);
+    entry.picture = Some(picture);
+    Ok(())
+}
+
+fn release_surface(conn: &RustConnection, entry: &mut WindowEntry) {
+    if let Some(picture) = entry.picture.take() {
+        let _ = conn.render_free_picture(picture);
+    }
+    if let Some(pixmap) = entry.pixmap.take() {
+        let _ = conn.free_pixmap(pixmap);
+    }
+}

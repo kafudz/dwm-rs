@@ -22,6 +22,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::atom::Atoms;
 use crate::bar::{Bar, CenterModuleLayout, PopupAnchor};
 use crate::client::{Client, SizeHints};
+use crate::compositor::Compositor;
 use crate::config::Config;
 use crate::event;
 use crate::keys::{Action, KeyMap, MenuMode, CLEANMASK, LOCK, MOD2};
@@ -156,6 +157,9 @@ pub struct Wm {
     focused: Option<usize>,
     pub bar: Bar,
     pub keymap: KeyMap,
+    /// Built-in compositor. `None` means direct rendering, either because the
+    /// feature is disabled in `Config` or because the server cannot support it.
+    pub compositor: Option<Compositor>,
     pub systray: Option<Systray>,
     pub wm_check: Window,
     pub running: bool,
@@ -348,6 +352,7 @@ impl Wm {
             focused: None,
             bar,
             keymap,
+            compositor: None,
             systray: None,
             wm_check,
             running: true,
@@ -399,7 +404,48 @@ impl Wm {
         wm.update_focus()?;
         wm.update_status();
         wm.conn.flush()?;
+        wm.start_compositor();
+        if wm.compositor.is_some() {
+            // The bar was painted before redirection. Repaint it into the
+            // redirected storage and show the first complete frame.
+            wm.draw_all_bars();
+            wm.present_compositor();
+            wm.conn.flush()?;
+        }
         Ok(wm)
+    }
+
+    // ---------------------------------------------------------- compositor
+
+    /// Start the built-in compositor when it is enabled and the server
+    /// supports it. Failure leaves the normal direct-rendering path intact.
+    fn start_compositor(&mut self) {
+        if !self.config.compositor || self.compositor.is_some() {
+            return;
+        }
+        match Compositor::new(&self.conn, self.root, self.screen_num) {
+            Ok(compositor) => {
+                crate::present::set_compositor_active(true);
+                self.compositor = Some(compositor);
+                tracing::info!("built-in compositor enabled");
+            }
+            Err(err) => {
+                tracing::warn!("built-in compositor unavailable: {err:#}");
+            }
+        }
+    }
+
+    fn stop_compositor(&mut self) {
+        if let Some(mut compositor) = self.compositor.take() {
+            compositor.shutdown(&self.conn);
+        }
+        crate::present::set_compositor_active(false);
+    }
+
+    fn present_compositor(&mut self) {
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.present_if_dirty(&self.conn);
+        }
     }
 
     // ---------------------------------------------------------------- setup
@@ -561,6 +607,7 @@ impl Wm {
             };
             event::dispatch(self, evt);
             self.poll_popup_child();
+            self.present_compositor();
             let _ = self.conn.flush();
         }
         Ok(())
@@ -1896,6 +1943,11 @@ impl Wm {
         // Do not raise the bar here: restacking it on every redraw generates
         // events that trigger another redraw. The bar is stacked once when it
         // is created and kept below floating windows by `restack()`.
+        // The upload was queued on this connection, so rendering now is
+        // ordered after it and shows the new bar without waiting for Damage.
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.mark_dirty();
+        }
     }
 
     pub fn draw_all_bars(&mut self) {
@@ -2071,6 +2123,10 @@ impl Wm {
         self.stop_popup_child();
         self.update_focus().ok();
         self.reveal_hidden_windows();
+        // Show the final state before dropping the redirect, otherwise the
+        // screen would flash with windows still parked off-screen.
+        self.present_compositor();
+        self.stop_compositor();
         self.conn.flush().ok();
         self.running = false;
     }
@@ -2095,13 +2151,19 @@ impl Wm {
             .ungrab_button(ButtonIndex::ANY, self.root, ModMask::ANY)
             .ok();
         self.popup_grab = false;
+        // The new process must be able to claim the screen itself.
+        self.present_compositor();
+        self.stop_compositor();
         self.conn.flush().ok();
 
         let err = std::os::unix::process::CommandExt::exec(&mut Command::new(exe));
         // exec failed: the grabs were already dropped, so restore them or the
         // session is left with dead keyboard/mouse input until next restart.
+        self.start_compositor();
         self.grab_keys().ok();
         self.refresh();
+        self.draw_all_bars();
+        self.present_compositor();
         Err(anyhow!("failed to restart dwm-rs: {err}"))
     }
 
@@ -3055,7 +3117,6 @@ impl Wm {
             let c = &self.clients[key];
             (c.window, c.geom, c.monitor)
         };
-        let area = self.monitors[mon_idx].geometry;
         let Some(ptr) = self
             .conn
             .query_pointer(self.root)
@@ -3114,6 +3175,9 @@ impl Wm {
             let mut motion = None;
             let mut next = Some(first);
             while let Some(evt) = next.take() {
+                if let Some(compositor) = self.compositor.as_mut() {
+                    compositor.observe(&self.conn, &evt);
+                }
                 match evt {
                     x11rb::protocol::Event::MotionNotify(e) => motion = Some(e),
                     x11rb::protocol::Event::ButtonRelease(_) => released = true,
@@ -3125,37 +3189,45 @@ impl Wm {
                 next = self.conn.poll_for_event().ok().flatten();
             }
             let Some(e) = motion else {
+                // A Present idle event may have freed a buffer while no
+                // pointer movement arrived. Keep the pending frame moving.
+                self.present_compositor();
+                let _ = self.conn.flush();
+                if !released {
+                    if let Some(interval) = frame_interval {
+                        std::thread::sleep(interval);
+                    }
+                }
                 continue;
             };
-            let Some(c) = self.clients.get_mut(key) else {
-                break;
+            let moved = {
+                let Some(c) = self.clients.get_mut(key) else {
+                    break;
+                };
+                let x = start.x + (e.root_x as i32 - px);
+                let y = start.y + (e.root_y as i32 - py);
+                if x == c.geom.x && y == c.geom.y {
+                    false
+                } else {
+                    c.geom.x = x;
+                    c.geom.y = y;
+                    if floating {
+                        c.remember_floating_geom();
+                    }
+                    true
+                }
             };
-            let mut x = start.x + (e.root_x as i32 - px);
-            let mut y = start.y + (e.root_y as i32 - py);
-            let bw = c.border_width as i32;
-            let right_edge = area.x + area.w as i32 - (c.geom.w as i32 + 2 * bw);
-            let bottom_edge = area.y + area.h as i32 - (c.geom.h as i32 + 2 * bw);
-            if (x - area.x).abs() < self.config.snap {
-                x = area.x;
-            } else if (x - right_edge).abs() < self.config.snap {
-                x = right_edge;
+            if moved {
+                let x = self.clients[key].geom.x;
+                let y = self.clients[key].geom.y;
+                self.conn
+                    .configure_window(win, &ConfigureWindowAux::new().x(x).y(y))
+                    .ok();
+                if let Some(compositor) = self.compositor.as_mut() {
+                    compositor.move_window(win, x, y);
+                }
             }
-            if (y - area.y).abs() < self.config.snap {
-                y = area.y;
-            } else if (y - bottom_edge).abs() < self.config.snap {
-                y = bottom_edge;
-            }
-            if x == c.geom.x && y == c.geom.y {
-                continue;
-            }
-            c.geom.x = x;
-            c.geom.y = y;
-            if floating {
-                c.remember_floating_geom();
-            }
-            self.conn
-                .configure_window(win, &ConfigureWindowAux::new().x(x).y(y))
-                .ok();
+            self.present_compositor();
             let _ = self.conn.flush();
             if !released {
                 if let Some(interval) = frame_interval {
@@ -3167,6 +3239,7 @@ impl Wm {
         // ICCCM: tell the client its final geometry (the resize path already
         // does this; the move path must too).
         self.send_configure_notify(key);
+        self.present_compositor();
         let _ = self.conn.flush();
     }
 
@@ -3234,6 +3307,9 @@ impl Wm {
             let mut motion = None;
             let mut next = Some(first);
             while let Some(evt) = next.take() {
+                if let Some(compositor) = self.compositor.as_mut() {
+                    compositor.observe(&self.conn, &evt);
+                }
                 match evt {
                     x11rb::protocol::Event::MotionNotify(e) => motion = Some(e),
                     x11rb::protocol::Event::ButtonRelease(_) => released = true,
@@ -3245,30 +3321,54 @@ impl Wm {
                 next = self.conn.poll_for_event().ok().flatten();
             }
             let Some(e) = motion else {
+                self.present_compositor();
+                let _ = self.conn.flush();
+                if !released {
+                    if let Some(interval) = frame_interval {
+                        std::thread::sleep(interval);
+                    }
+                }
                 continue;
             };
-            let Some(c) = self.clients.get_mut(key) else {
-                break;
+            let resized = {
+                let Some(c) = self.clients.get_mut(key) else {
+                    break;
+                };
+                let w = (start.w as i32 + (e.root_x as i32 - px)).max(1) as u32;
+                let h = (start.h as i32 + (e.root_y as i32 - py)).max(1) as u32;
+                let proposed = Rect::new(start.x, start.y, w, h);
+                let rect = if self.config.resize_hints {
+                    hints.apply(proposed, true, self.bar.height)
+                } else {
+                    proposed
+                };
+                if rect.w == c.geom.w && rect.h == c.geom.h {
+                    None
+                } else {
+                    c.geom.w = rect.w;
+                    c.geom.h = rect.h;
+                    if floating {
+                        c.remember_floating_geom();
+                    }
+                    Some(rect)
+                }
             };
-            let w = (start.w as i32 + (e.root_x as i32 - px)).max(1) as u32;
-            let h = (start.h as i32 + (e.root_y as i32 - py)).max(1) as u32;
-            let proposed = Rect::new(start.x, start.y, w, h);
-            let rect = if self.config.resize_hints {
-                hints.apply(proposed, true, self.bar.height)
-            } else {
-                proposed
-            };
-            if rect.w == c.geom.w && rect.h == c.geom.h {
-                continue;
+            if let Some(rect) = resized {
+                self.conn
+                    .configure_window(win, &ConfigureWindowAux::new().width(rect.w).height(rect.h))
+                    .ok();
+                let bw = self.clients[key].border_width;
+                if let Some(compositor) = self.compositor.as_mut() {
+                    compositor.resize_window(
+                        &self.conn,
+                        win,
+                        rect.w.min(u32::from(u16::MAX)) as u16,
+                        rect.h.min(u32::from(u16::MAX)) as u16,
+                        bw,
+                    );
+                }
             }
-            c.geom.w = rect.w;
-            c.geom.h = rect.h;
-            if floating {
-                c.remember_floating_geom();
-            }
-            self.conn
-                .configure_window(win, &ConfigureWindowAux::new().width(rect.w).height(rect.h))
-                .ok();
+            self.present_compositor();
             let _ = self.conn.flush();
             if !released {
                 if let Some(interval) = frame_interval {
@@ -3278,6 +3378,7 @@ impl Wm {
         }
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
         self.send_configure_notify(key);
+        self.present_compositor();
         let _ = self.conn.flush();
     }
 
