@@ -32,7 +32,7 @@ use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::composite::{self, ConnectionExt as CompositeConnectionExt, Redirect};
 use x11rb::protocol::damage::{self, ConnectionExt as DamageConnectionExt, ReportLevel};
 use x11rb::protocol::present::{
-    self as present_proto, CompleteKind, ConnectionExt as PresentConnectionExt,
+    self as present_proto, ConnectionExt as PresentConnectionExt,
     EventMask as PresentEventMask, Option as PresentOption,
 };
 use x11rb::protocol::render::{
@@ -309,7 +309,10 @@ impl Compositor {
         conn.present_select_input(
             event_id,
             self.overlay,
-            PresentEventMask::IDLE_NOTIFY | PresentEventMask::COMPLETE_NOTIFY,
+            // Only IdleNotify proves the server has stopped reading the
+            // pixmap. CompleteNotify can arrive earlier and is not a safe
+            // buffer-reuse signal, even when COPY presentation is requested.
+            PresentEventMask::IDLE_NOTIFY,
         )?
         .check()?;
 
@@ -483,19 +486,11 @@ impl Compositor {
                 }
             }
             Event::PresentIdleNotify(e) => {
+                // Do not recycle a pixmap on CompleteNotify: the server may
+                // still be reading it. IdleNotify is the protocol's explicit
+                // guarantee that the pixmap is no longer in use.
                 for buffer in &mut self.buffers {
                     if buffer.pixmap == e.pixmap {
-                        buffer.in_use = false;
-                    }
-                }
-            }
-            Event::PresentCompleteNotify(e) if e.kind == CompleteKind::PIXMAP => {
-                // Idle notifications are the normal release path; this is a
-                // fallback for servers that only report completion. All our
-                // presents use `COPY`, so completion means the pixels are no
-                // longer needed.
-                for buffer in &mut self.buffers {
-                    if buffer.in_use && buffer.serial == e.serial {
                         buffer.in_use = false;
                     }
                 }
@@ -576,6 +571,14 @@ impl Compositor {
     fn render(&mut self, conn: &RustConnection) -> Result<()> {
         let geom = conn.get_geometry(self.root)?.reply()?;
         if geom.width != self.width || geom.height != self.height {
+            // A Present request may still be scanning/copying from either
+            // back buffer. Never free or resize those pixmaps until the server
+            // sends IdleNotify; doing so can produce stale frames, flicker,
+            // and asynchronous BadPixmap errors during RandR changes.
+            if self.buffers.iter().any(|buffer| buffer.in_use) {
+                self.dirty = true;
+                return Ok(());
+            }
             self.width = geom.width;
             self.height = geom.height;
             self.create_buffers(conn)?;
@@ -868,7 +871,21 @@ impl Compositor {
         }
         self.release_root_background(conn);
         if self.selection_owned {
-            let _ = conn.set_selection_owner(x11rb::NONE, self.cm_atom, x11rb::CURRENT_TIME);
+            // SelectionClear means another compositor has already taken
+            // ownership. Do not clear its selection while shutting ourselves
+            // down; only release the selection if it is still ours.
+            let still_owner = conn
+                .get_selection_owner(self.cm_atom)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|reply| reply.owner == self.selection_window);
+            if still_owner {
+                let _ = conn.set_selection_owner(
+                    x11rb::NONE,
+                    self.cm_atom,
+                    x11rb::CURRENT_TIME,
+                );
+            }
             self.selection_owned = false;
         }
         if self.selection_window != x11rb::NONE {
