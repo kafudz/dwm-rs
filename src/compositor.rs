@@ -41,7 +41,8 @@ use x11rb::protocol::render::{
 use x11rb::protocol::shape::{self, ConnectionExt as ShapeConnectionExt, SK, SO};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConnectionExt as XprotoConnectionExt,
-    CreateWindowAux, EventMask, MapState, Pixmap, Rectangle, Visualid, Window, WindowClass,
+    CreateWindowAux, EventMask, ImageFormat, MapState, Pixmap, Rectangle, Visualid, Window,
+    WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -88,6 +89,19 @@ struct WindowEntry {
     w: u16,
     h: u16,
     bw: u16,
+}
+
+impl WindowEntry {
+    /// True when the whole outer rectangle lies outside the screen. Damage
+    /// from such a window cannot change any visible pixel.
+    fn off_screen(&self, width: u16, height: u16) -> bool {
+        let border = i32::from(self.bw) * 2;
+        let w = i32::from(self.w) + border;
+        let h = i32::from(self.h) + border;
+        let x = i32::from(self.x);
+        let y = i32::from(self.y);
+        x + w <= 0 || y + h <= 0 || x >= i32::from(width) || y >= i32::from(height)
+    }
 }
 
 pub struct Compositor {
@@ -531,7 +545,19 @@ impl Compositor {
         match event {
             Event::DamageNotify(e) => {
                 if e.damage == self.root_damage || self.damage_index.contains_key(&e.damage) {
-                    self.dirty = true;
+                    // Windows parked off-screen (hidden tags, or clients that
+                    // keep animating while hidden) must not force a full
+                    // render and flip every refresh. Their damage still has to
+                    // be subtracted so the watch re-arms when they return.
+                    let visible = e.damage == self.root_damage
+                        || self
+                            .damage_index
+                            .get(&e.damage)
+                            .and_then(|window| self.windows.get(window))
+                            .is_none_or(|entry| !entry.off_screen(self.width, self.height));
+                    if visible {
+                        self.dirty = true;
+                    }
                     // Clear the accumulated region so NON_EMPTY fires again
                     // on the next paint.
                     let _ = conn.damage_subtract(e.damage, x11rb::NONE, x11rb::NONE);
@@ -840,6 +866,31 @@ impl Compositor {
                 width,
                 height,
             )?;
+        }
+
+        // Render requests only queue GPU work; the server does not wait for it
+        // to finish. A page flip hands the buffer to the display engine at the
+        // next vertical blank regardless, so an unfinished composite is scanned
+        // out and the previous frame shows through as a horizontal seam. Read
+        // one pixel back to force the server to complete the queued rendering
+        // before the Present request is processed. The synchronized copy path
+        // already orders its copy after the rendering, so it skips this.
+        if !self.force_copy {
+            if let Ok(cookie) = conn.get_image(
+                ImageFormat::Z_PIXMAP,
+                self.buffers[buffer_idx].pixmap,
+                i16::try_from(self.width.saturating_sub(1)).unwrap_or(0),
+                i16::try_from(self.height.saturating_sub(1)).unwrap_or(0),
+                1,
+                1,
+                !0,
+            ) {
+                // A failed read only costs the sync; the frame is still
+                // presented, so do not tear the compositor down over it.
+                if cookie.reply().is_err() {
+                    tracing::debug!("could not synchronize the composited frame");
+                }
+            }
         }
 
         self.serial = self.serial.wrapping_add(1).max(1);

@@ -17,11 +17,18 @@ The compositor now:
   option mask. The server calculates the target from its own current clock, so
   the request is always in the future and is executed as a driver page flip
   rather than being downgraded to an in-place copy;
+- reads one pixel back from the completed back buffer before submitting it.
+  Composition is queued to the GPU; the server flips the buffer at the next
+  blank without waiting for that work. The read forces the queued rendering to
+  finish, so the flipped buffer is whole and the previous frame cannot show
+  through as a horizontal seam. The reply is discarded;
 - paces interactive move/resize from Present completion rather than a
   wall-clock sleep. Applying the next geometry immediately after a frame
   completes keeps submissions on the refresh cadence instead of drifting
   relative to the vblank;
 - waits for `IdleNotify` before reusing a submitted pixmap;
+- ignores damage from windows parked entirely off-screen, so hidden clients
+  that keep animating cannot schedule a full render and flip every refresh;
 - keeps page flipping enabled by default. A flip swaps the scan-out buffer
   atomically at the vertical blank, which is the only presentation mode that is
   guaranteed tear-free. Present still falls back to a synchronized copy when
@@ -34,7 +41,9 @@ The compositor now:
   normal frame paints without `QueryTree` or `GetGeometry` round trips;
 - does not block on a per-frame X Sync fence. That fence only ordered this
   client's own requests, not other clients' GPU rendering, so it added latency
-  without preventing mid-update sampling.
+  without preventing mid-update sampling. The one-pixel readback above is a
+  round trip to the same connection, but it is the point where the server has to
+  finish the composition that the flip will display.
 
 Tear-free presentation still depends on the X server and driver. Composition
 itself guarantees that a frame is complete before it is handed to Present.
