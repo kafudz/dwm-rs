@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
@@ -59,6 +59,22 @@ fn mouse_frame_interval(refresh_rate: u32) -> Duration {
         refresh_rate.min(240)
     };
     Duration::from_nanos(1_000_000_000 / u64::from(hz))
+}
+
+/// Keep interactive geometry updates on a steady cadence without adding a full
+/// frame of latency after every pointer event. The previous unconditional
+/// sleep was added *after* blocking for the next X event, so event wait time
+/// and the sleep accumulated (for example, a 10 ms event wait plus a 16 ms
+/// sleep produced an irregular ~38 Hz drag).
+fn pace_mouse_frame(interval: Option<Duration>, last_frame: &mut Instant) {
+    if let Some(interval) = interval {
+        if let Some(remaining) = interval.checked_sub(last_frame.elapsed()) {
+            if !remaining.is_zero() {
+                std::thread::sleep(remaining);
+            }
+        }
+        *last_frame = Instant::now();
+    }
 }
 
 /// `/proc/self/exe` appends `" (deleted)"` after an in-place upgrade. Strip it
@@ -3160,6 +3176,7 @@ impl Wm {
         } else {
             None
         };
+        let mut last_frame = Instant::now();
 
         // Smooth dragging: coalesce queued motion events and cap geometry
         // updates to the configured refresh rate. The short frame wait lets
@@ -3194,9 +3211,7 @@ impl Wm {
                 self.present_compositor();
                 let _ = self.conn.flush();
                 if !released {
-                    if let Some(interval) = frame_interval {
-                        std::thread::sleep(interval);
-                    }
+                    pace_mouse_frame(frame_interval, &mut last_frame);
                 }
                 continue;
             };
@@ -3230,9 +3245,7 @@ impl Wm {
             self.present_compositor();
             let _ = self.conn.flush();
             if !released {
-                if let Some(interval) = frame_interval {
-                    std::thread::sleep(interval);
-                }
+                pace_mouse_frame(frame_interval, &mut last_frame);
             }
         }
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
@@ -3295,6 +3308,7 @@ impl Wm {
         } else {
             None
         };
+        let mut last_frame = Instant::now();
 
         // Smooth resizing: coalesce queued motion events and cap geometry
         // updates to the configured refresh rate, preserving the final size
@@ -3324,9 +3338,7 @@ impl Wm {
                 self.present_compositor();
                 let _ = self.conn.flush();
                 if !released {
-                    if let Some(interval) = frame_interval {
-                        std::thread::sleep(interval);
-                    }
+                    pace_mouse_frame(frame_interval, &mut last_frame);
                 }
                 continue;
             };
@@ -3371,9 +3383,7 @@ impl Wm {
             self.present_compositor();
             let _ = self.conn.flush();
             if !released {
-                if let Some(interval) = frame_interval {
-                    std::thread::sleep(interval);
-                }
+                pace_mouse_frame(frame_interval, &mut last_frame);
             }
         }
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
