@@ -40,6 +40,7 @@ use x11rb::protocol::render::{
     Picture, Repeat,
 };
 use x11rb::protocol::shape::{self, ConnectionExt as ShapeConnectionExt, SK, SO};
+use x11rb::protocol::sync::{self, ConnectionExt as SyncConnectionExt};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConnectionExt as XprotoConnectionExt,
     CreateWindowAux, EventMask, MapState, Pixmap, Rectangle, Visualid, Window, WindowClass,
@@ -110,6 +111,9 @@ pub struct Compositor {
     msc_ready: bool,
     /// At most one frame is queued at a time to avoid stale frames building up.
     pending_serial: Option<u32>,
+    /// X Sync fence used to wait for client rendering to finish before reading
+    /// redirected window pixmaps. Available on Sync 3.1+ servers.
+    client_sync_fence: Option<sync::Fence>,
     buffers: [Buffer; 2],
     root_background: Option<RootBackground>,
     root_damage: damage::Damage,
@@ -214,6 +218,7 @@ impl Compositor {
             last_msc: 0,
             msc_ready: false,
             pending_serial: None,
+            client_sync_fence: None,
             buffers: [
                 Buffer {
                     pixmap: x11rb::NONE,
@@ -329,12 +334,85 @@ impl Compositor {
         conn.present_notify_msc(self.overlay, 0, 0, 0, 0)?
             .check()?;
 
+        // Explicit-sync clients may report Damage before GPU rendering to the
+        // redirected pixmap has completed. A Sync fence lets us wait for those
+        // writes before sampling the pixmap into our full-screen back buffer.
+        // The extension is optional; older servers retain the normal path.
+        self.create_client_sync_fence(conn);
+
         // From here on the screen is blank until the first frame is presented,
         // so fail hard rather than leaving it redirected.
         conn.composite_redirect_subwindows(self.root, Redirect::MANUAL)?
             .check()?;
         self.redirected = true;
         self.active = true;
+        Ok(())
+    }
+
+    /// Enable client-render completion synchronization when the X server
+    /// supports Sync 3.1 fences. Failure is non-fatal: compositing remains
+    /// available, but without the extra GPU-completion barrier.
+    fn create_client_sync_fence(&mut self, conn: &RustConnection) {
+        if !matches!(conn.extension_information(sync::X11_EXTENSION_NAME), Ok(Some(_))) {
+            tracing::debug!("X Sync extension unavailable; client render fence disabled");
+            return;
+        }
+
+        let cookie = match conn.sync_initialize(3, 1) {
+            Ok(cookie) => cookie,
+            Err(error) => {
+                tracing::debug!("could not send X Sync negotiation request: {error}");
+                return;
+            }
+        };
+        let version = match cookie.reply() {
+            Ok(version) => version,
+            Err(error) => {
+                tracing::debug!("could not negotiate X Sync: {error}");
+                return;
+            }
+        };
+        if version.major_version < 3
+            || (version.major_version == 3 && version.minor_version < 1)
+        {
+            tracing::debug!(
+                "X Sync {}.{} has no fence support; client render fence disabled",
+                version.major_version,
+                version.minor_version
+            );
+            return;
+        }
+
+        let fence = match conn.generate_id() {
+            Ok(fence) => fence,
+            Err(error) => {
+                tracing::debug!("could not allocate X Sync fence ID: {error}");
+                return;
+            }
+        };
+        match conn.sync_create_fence(self.root, fence, true) {
+            Ok(cookie) => match cookie.check() {
+                Ok(()) => {
+                    self.client_sync_fence = Some(fence);
+                    tracing::info!("X Sync client-render fence enabled");
+                }
+                Err(error) => tracing::debug!("could not create X Sync fence: {error}"),
+            },
+            Err(error) => tracing::debug!("could not send X Sync fence request: {error}"),
+        }
+    }
+
+    /// Wait until X server rendering requests submitted before this fence
+    /// have completed on this screen. This is only used when Sync 3.1 is
+    /// available and prevents sampling a client pixmap mid-update.
+    fn wait_for_client_rendering(&self, conn: &RustConnection) -> Result<()> {
+        let Some(fence) = self.client_sync_fence else {
+            return Ok(());
+        };
+
+        conn.sync_reset_fence(fence)?.check()?;
+        conn.sync_trigger_fence(fence)?.check()?;
+        conn.sync_await_fence(&[fence])?.check()?;
         Ok(())
     }
 
@@ -592,7 +670,6 @@ impl Compositor {
     }
 
     fn render(&mut self, conn: &RustConnection) -> Result<()> {
-        // target_msc=0 means "as soon as possible", not "next vblank".
         // Wait for the initial MSC notification and serialize frames so
         // damage bursts cannot queue stale frames behind the current one.
         if !self.msc_ready || self.pending_serial.is_some() {
@@ -639,6 +716,11 @@ impl Compositor {
             }
             children
         };
+
+        // Damage can be delivered before an explicit-sync GPU client has
+        // finished writing its redirected pixmap. Wait at the screen fence
+        // before any RenderComposite reads those pixmaps.
+        self.wait_for_client_rendering(conn)?;
 
         let buffer_picture = self.buffers[buffer_idx].picture;
         match &self.root_background {
@@ -909,6 +991,9 @@ impl Compositor {
             buffer.in_use = false;
         }
         self.release_root_background(conn);
+        if let Some(fence) = self.client_sync_fence.take() {
+            let _ = conn.sync_destroy_fence(fence);
+        }
         if self.selection_owned {
             // SelectionClear means another compositor has already taken
             // ownership. Do not clear its selection while shutting ourselves
