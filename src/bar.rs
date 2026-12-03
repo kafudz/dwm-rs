@@ -1380,6 +1380,7 @@ mod tests {
             crate::layout::LayoutKind::Clockwise,
             crate::layout::LayoutKind::Floating,
             crate::layout::LayoutKind::Monocle,
+            crate::layout::LayoutKind::ClockwiseGaps,
         ] {
             let symbol = kind.symbol();
             let letter = &symbol[symbol.chars().next().expect("glyph").len_utf8()..];

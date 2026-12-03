@@ -19,7 +19,14 @@ pub enum LayoutKind {
     Floating,
     /// Monocle Nerd Font glyph plus `M` — one maximised client at a time.
     Monocle,
+    /// Grid Nerd Font glyph plus `G` — the clockwise tiling layout with
+    /// [`WINDOW_GAP_PX`] pixels between windows and around the screen edge.
+    ClockwiseGaps,
 }
+
+/// Space between tiled windows, and between windows and the screen edge, in
+/// the gapped tiling layout.
+pub const WINDOW_GAP_PX: u32 = 12;
 
 impl LayoutKind {
     /// Symbols from upstream `config.h`, including the Nerd Font glyphs.
@@ -30,6 +37,7 @@ impl LayoutKind {
             Self::Clockwise => "\u{e62a}  C",
             Self::Floating => "\u{f2d2}  F",
             Self::Monocle => "\u{eb7f}  M",
+            Self::ClockwiseGaps => "\u{f00a}  G",
         }
     }
 
@@ -77,6 +85,12 @@ pub fn arrange(ctx: &LayoutContext<'_>) -> Vec<(usize, Rect)> {
             .into_iter()
             .map(|r| r.inset_border(ctx.border_px))
             .collect(),
+        LayoutKind::ClockwiseGaps => {
+            clockwise::gapped_clockwise_rects(area, count, ctx.monitor.master_factor, WINDOW_GAP_PX)
+                .into_iter()
+                .map(|r| r.inset_border(ctx.border_px))
+                .collect()
+        }
         LayoutKind::Monocle => {
             vec![monocle::monocle_rect(area).inset_border(ctx.border_px); count]
         }
@@ -108,10 +122,12 @@ mod tests {
         assert_eq!(LayoutKind::Clockwise.symbol(), "\u{e62a}  C");
         assert_eq!(LayoutKind::Floating.symbol(), "\u{f2d2}  F");
         assert_eq!(LayoutKind::Monocle.symbol(), "\u{eb7f}  M");
+        assert_eq!(LayoutKind::ClockwiseGaps.symbol(), "\u{f00a}  G");
         for symbol in [
             LayoutKind::Clockwise.symbol(),
             LayoutKind::Floating.symbol(),
             LayoutKind::Monocle.symbol(),
+            LayoutKind::ClockwiseGaps.symbol(),
         ] {
             assert!(symbol
                 .chars()
@@ -119,6 +135,43 @@ mod tests {
                 .is_some_and(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)));
             assert!(symbol.ends_with(|c: char| c.is_ascii_uppercase()));
         }
+    }
+
+    #[test]
+    fn gapped_layout_is_tiling_with_twelve_pixel_gaps() {
+        assert_eq!(WINDOW_GAP_PX, 12);
+        assert!(LayoutKind::ClockwiseGaps.has_arrange());
+        let mut monitor = Monitor::new(0, Rect::new(0, 20, 1000, 700), 0);
+        monitor.set_layout_kind(LayoutKind::ClockwiseGaps);
+        let mut clients = Slab::new();
+        for id in [1, 2] {
+            let key = clients.insert(Client::test(id, Rect::new(0, 0, 100, 100)));
+            monitor.clients.push(key);
+        }
+        let ctx = LayoutContext {
+            monitor: &monitor,
+            clients: &clients,
+            border_px: 1,
+        };
+        let placed = arrange(&ctx);
+        assert_eq!(placed.len(), 2);
+        let (a, b) = (placed[0].1, placed[1].1);
+        // The outer edges include the 1 px border: 12 px gap measured between
+        // the bordered windows, so the window gaps differ from the geometry
+        // by exactly the border on each side.
+        let a_outer_right = a.x + a.w as i32 + 2;
+        assert_eq!(b.x - a_outer_right, 12);
+        assert_eq!(a.x, 12);
+        assert_eq!(a.y, 20 + 12);
+        // Plain tiling touches: no gap at all between its windows.
+        monitor.set_layout_kind(LayoutKind::Clockwise);
+        let plain = arrange(&LayoutContext {
+            monitor: &monitor,
+            clients: &clients,
+            border_px: 1,
+        });
+        let (pa, pb) = (plain[0].1, plain[1].1);
+        assert_eq!(pb.x - (pa.x + pa.w as i32 + 2), 0);
     }
 
     #[test]

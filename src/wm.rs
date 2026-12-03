@@ -1531,6 +1531,17 @@ impl Wm {
         self.arrange(idx);
     }
 
+    /// `Mod+g`: tiling with gaps on and off.
+    pub fn toggle_gaps(&mut self) {
+        let idx = self.focused_monitor;
+        let current = self.monitors[idx].layout();
+        let next = toggle_gap_layout(self.config.layouts, current);
+        if next != current {
+            self.monitors[idx].set_layout_kind(next);
+            self.arrange(idx);
+        }
+    }
+
     pub fn inc_nmaster(&mut self, delta: i32) {
         let idx = self.focused_monitor;
         let count = self.monitors[idx].master_count as i32 + delta;
@@ -2805,6 +2816,7 @@ impl Wm {
             Action::KillClient => self.kill_client(),
             Action::SetLayout(i) => self.set_layout(i),
             Action::NextLayout => self.next_layout(),
+            Action::ToggleGaps => self.toggle_gaps(),
             Action::ToggleFloating => self.toggle_floating(),
             Action::FocusMon(d) => self.focus_mon(d),
             Action::TagMon(d) => self.tag_mon(d),
@@ -3471,6 +3483,22 @@ fn next_layout_kind(layouts: &[LayoutKind], current: LayoutKind) -> LayoutKind {
     layouts[(pos + 1) % layouts.len()]
 }
 
+/// The layout `ToggleGaps` switches to: plain tiling when the gapped layout is
+/// active, the gapped layout from everywhere else. Unchanged when the gapped
+/// layout is not configured.
+fn toggle_gap_layout(layouts: &[LayoutKind], current: LayoutKind) -> LayoutKind {
+    if !layouts.contains(&LayoutKind::ClockwiseGaps) {
+        return current;
+    }
+    match current {
+        LayoutKind::ClockwiseGaps if layouts.contains(&LayoutKind::Clockwise) => {
+            LayoutKind::Clockwise
+        }
+        LayoutKind::ClockwiseGaps => current,
+        _ => LayoutKind::ClockwiseGaps,
+    }
+}
+
 /// Put RandR rectangles into a stable top-to-bottom, left-to-right order and
 /// drop duplicates. Cloned outputs can otherwise produce two bars/tag sets on
 /// the same screen, and an unordered reply would shuffle per-monitor state on
@@ -3486,7 +3514,7 @@ fn normalize_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
 mod tests {
     use super::{
         mouse_frame_interval, next_layout_kind, normalize_rects, opaque_border,
-        strip_deleted_suffix,
+        strip_deleted_suffix, toggle_gap_layout,
     };
     use crate::layout::LayoutKind;
     use crate::util::Rect;
@@ -3516,11 +3544,50 @@ mod tests {
     }
 
     #[test]
+    fn toggle_gaps_switches_between_plain_and_gapped_tiling() {
+        let layouts = [
+            LayoutKind::Clockwise,
+            LayoutKind::Floating,
+            LayoutKind::Monocle,
+            LayoutKind::ClockwiseGaps,
+        ];
+        assert_eq!(
+            toggle_gap_layout(&layouts, LayoutKind::Clockwise),
+            LayoutKind::ClockwiseGaps
+        );
+        assert_eq!(
+            toggle_gap_layout(&layouts, LayoutKind::ClockwiseGaps),
+            LayoutKind::Clockwise
+        );
+        // From floating or monocle it enters the gapped layout.
+        assert_eq!(
+            toggle_gap_layout(&layouts, LayoutKind::Floating),
+            LayoutKind::ClockwiseGaps
+        );
+        assert_eq!(
+            toggle_gap_layout(&layouts, LayoutKind::Monocle),
+            LayoutKind::ClockwiseGaps
+        );
+        // Without the gapped layout configured the key does nothing.
+        assert_eq!(
+            toggle_gap_layout(&layouts[..3], LayoutKind::Clockwise),
+            LayoutKind::Clockwise
+        );
+        // Without plain tiling configured it stays put instead of vanishing.
+        let only_gaps = [LayoutKind::ClockwiseGaps, LayoutKind::Monocle];
+        assert_eq!(
+            toggle_gap_layout(&only_gaps, LayoutKind::ClockwiseGaps),
+            LayoutKind::ClockwiseGaps
+        );
+    }
+
+    #[test]
     fn next_layout_cycles_every_configured_layout() {
         let layouts = [
             LayoutKind::Clockwise,
             LayoutKind::Floating,
             LayoutKind::Monocle,
+            LayoutKind::ClockwiseGaps,
         ];
         assert_eq!(
             next_layout_kind(&layouts, LayoutKind::Clockwise),
@@ -3532,6 +3599,10 @@ mod tests {
         );
         assert_eq!(
             next_layout_kind(&layouts, LayoutKind::Monocle),
+            LayoutKind::ClockwiseGaps
+        );
+        assert_eq!(
+            next_layout_kind(&layouts, LayoutKind::ClockwiseGaps),
             LayoutKind::Clockwise
         );
     }

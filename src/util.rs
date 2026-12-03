@@ -52,6 +52,27 @@ impl Rect {
         }
     }
 
+    /// Shrink by `by` pixels on every side, never below 1x1: when the rectangle
+    /// is too small the margin shrinks instead of the rectangle vanishing.
+    pub const fn shrink(self, by: u32) -> Self {
+        let bx = if by < self.w.saturating_sub(1) / 2 {
+            by
+        } else {
+            self.w.saturating_sub(1) / 2
+        };
+        let by_ = if by < self.h.saturating_sub(1) / 2 {
+            by
+        } else {
+            self.h.saturating_sub(1) / 2
+        };
+        Self {
+            x: self.x + bx as i32,
+            y: self.y + by_ as i32,
+            w: self.w - 2 * bx,
+            h: self.h - 2 * by_,
+        }
+    }
+
     pub const fn contains(self, x: i32, y: i32) -> bool {
         let x64 = x as i64;
         let y64 = y as i64;
@@ -207,5 +228,19 @@ mod tests {
         assert_eq!(resolve_status_text(Some(" "), Some("other")), "");
         assert_eq!(resolve_status_text(None, Some("other")), "other");
         assert_eq!(resolve_status_text(None, None), "");
+    }
+
+    #[test]
+    fn shrink_insets_every_side_and_never_empties_the_rect() {
+        assert_eq!(
+            Rect::new(10, 20, 100, 50).shrink(6),
+            Rect::new(16, 26, 88, 38)
+        );
+        assert_eq!(Rect::new(10, 20, 100, 50).shrink(0), Rect::new(10, 20, 100, 50));
+        // Too small for the margin: it shrinks to what fits, leaving 1 px.
+        let r = Rect::new(0, 0, 5, 3).shrink(100);
+        assert!(r.w >= 1 && r.h >= 1);
+        assert_eq!(Rect::new(0, 0, 1, 1).shrink(5), Rect::new(0, 0, 1, 1));
+        assert_eq!(Rect::new(0, 0, 0, 0).shrink(5).w, 0);
     }
 }

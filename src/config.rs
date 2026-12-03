@@ -3,7 +3,7 @@
 use crate::keys::{
     Action, ButtonBinding, Click, KeyBinding, MenuMode, CONTROL, MODKEY, SHIFT,
     XF86_AUDIO_LOWER_VOLUME, XF86_AUDIO_MUTE, XF86_AUDIO_RAISE_VOLUME, XF86_MON_BRIGHTNESS_DOWN,
-    XF86_MON_BRIGHTNESS_UP, XK_0, XK_1, XK_B, XK_COMMA, XK_F, XK_H, XK_J, XK_K, XK_L, XK_M, XK_O,
+    XF86_MON_BRIGHTNESS_UP, XK_0, XK_1, XK_B, XK_COMMA, XK_F, XK_G, XK_H, XK_J, XK_K, XK_L, XK_M, XK_O,
     XK_P, XK_PERIOD, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T, XK_TAB, XK_Z,
 };
 use crate::layout::LayoutKind;
@@ -225,6 +225,13 @@ const BASE_KEYS: &[KeyBinding] = &[
         key: XK_M,
         action: Action::SetLayout(2),
     },
+    // `g` for gaps, right next to `t`ile and `f`loat: switches between plain
+    // tiling and tiling with 12 px gaps.
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_G,
+        action: Action::ToggleGaps,
+    },
     KeyBinding {
         mods: MODKEY,
         key: XK_SPACE,
@@ -381,6 +388,8 @@ pub const DEFAULT_CONFIG: Config = Config {
         LayoutKind::Clockwise,
         LayoutKind::Floating,
         LayoutKind::Monocle,
+        // Appended last so the indexes of the layouts above never change.
+        LayoutKind::ClockwiseGaps,
     ],
     master_factor: 0.50,
     master_count: 1,
@@ -504,7 +513,7 @@ mod tests {
 
     #[test]
     fn config_matches_upstream_structure() {
-        assert_eq!(DEFAULT_CONFIG.layouts.len(), 3);
+        assert_eq!(DEFAULT_CONFIG.layouts.len(), 4);
         assert_eq!(DEFAULT_CONFIG.tags.len(), NUM_TAGS);
         assert_eq!(DEFAULT_CONFIG.border_px, 1);
         assert_eq!(DEFAULT_CONFIG.dpi, 96.0);
@@ -591,6 +600,26 @@ mod tests {
                 && b.mods == 0
                 && matches!(b.action, Action::Menu(MenuMode::Apps))
         }));
+    }
+
+    #[test]
+    fn mod_g_toggles_the_gapped_tiling_layout() {
+        assert!(DEFAULT_CONFIG.keys.iter().any(|b| {
+            b.mods == MODKEY && b.key == XK_G && b.action == Action::ToggleGaps
+        }));
+        // The gapped layout is configured, after the three original layouts so
+        // their SetLayout indexes are unchanged.
+        assert_eq!(DEFAULT_CONFIG.layouts[3], LayoutKind::ClockwiseGaps);
+        assert_eq!(DEFAULT_CONFIG.layouts[0], LayoutKind::Clockwise);
+        // No other binding uses Mod+g.
+        assert_eq!(
+            DEFAULT_CONFIG
+                .keys
+                .iter()
+                .filter(|b| b.mods == MODKEY && b.key == XK_G)
+                .count(),
+            1
+        );
     }
 
     #[test]

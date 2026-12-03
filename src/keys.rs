@@ -31,6 +31,7 @@ pub const XK_B: u32 = 0x0062;
 pub const XK_C: u32 = 0x0063;
 pub const XK_D: u32 = 0x0064;
 pub const XK_F: u32 = 0x0066;
+pub const XK_G: u32 = 0x0067;
 pub const XK_H: u32 = 0x0068;
 pub const XK_I: u32 = 0x0069;
 pub const XK_J: u32 = 0x006a;
@@ -140,6 +141,9 @@ pub enum Action {
     /// Index into `Config::layouts`.
     SetLayout(usize),
     NextLayout,
+    /// Switch between plain tiling and tiling with window gaps. From any other
+    /// layout it selects the gapped one.
+    ToggleGaps,
     ToggleFloating,
     FocusMon(i32),
     TagMon(i32),
