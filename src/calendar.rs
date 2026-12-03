@@ -36,6 +36,7 @@ use crate::font::{FontSet, POPUP_ICON_SIZE};
 use crate::keys::KeyMap;
 use crate::menu::{exit_when_orphaned, keymap, mix, parse_rect, PopupSession, WorkspaceWatch};
 use crate::network::output_with_timeout;
+use crate::present;
 use crate::util::{wait_for_x_input, Rect};
 
 /// How often an in-flight weather fetch is checked while the calendar idles.
@@ -747,7 +748,7 @@ fn draw(
         return Err(anyhow!("image buffer is unavailable"));
     };
     write_pixels(image, pixels.as_slice());
-    image.put(conn, window, gc, 0, 0)?;
+    present::put_image(conn, window, gc, root_depth, image)?;
     Ok(())
 }
 

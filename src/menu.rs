@@ -29,6 +29,7 @@ use crate::bar::write_pixels;
 use crate::config::DEFAULT_CONFIG;
 use crate::font::FontSet;
 use crate::keys::{KeyMap, MenuMode, CLEANMASK, CONTROL, LOCK, MOD4, SHIFT};
+use crate::present;
 use crate::util::Rect;
 
 const MENU_WM_CLASS: &[u8] = b"dwm-rs-menu\0dwm-rs-menu\0";
@@ -1042,7 +1043,7 @@ fn draw(
         return Err(anyhow!("image buffer is unavailable"));
     };
     write_pixels(image, pixels.as_slice());
-    image.put(conn, window, gc, 0, 0)?;
+    present::put_image(conn, window, gc, root_depth, image)?;
     Ok(())
 }
 

@@ -17,12 +17,12 @@ pub(crate) fn wait_for_x_input(conn: &RustConnection, timeout: Duration) -> rust
         tv_nsec: timeout.subsec_nanos() as _,
     };
     let mut fds = [PollFd::new(conn.stream(), PollFlags::IN)];
-    loop {
-        match poll(&mut fds, Some(&limit)) {
-            Ok(_) => return Ok(()),
-            Err(rustix::io::Errno::INTR) => return Ok(()),
-            Err(error) => return Err(error),
-        }
+    match poll(&mut fds, Some(&limit)) {
+        Ok(_) => Ok(()),
+        // A signal interrupted the wait; treat it like a completed timeout so
+        // callers re-check their own state and X events.
+        Err(rustix::io::Errno::INTR) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -236,7 +236,10 @@ mod tests {
             Rect::new(10, 20, 100, 50).shrink(6),
             Rect::new(16, 26, 88, 38)
         );
-        assert_eq!(Rect::new(10, 20, 100, 50).shrink(0), Rect::new(10, 20, 100, 50));
+        assert_eq!(
+            Rect::new(10, 20, 100, 50).shrink(0),
+            Rect::new(10, 20, 100, 50)
+        );
         // Too small for the margin: it shrinks to what fits, leaving 1 px.
         let r = Rect::new(0, 0, 5, 3).shrink(100);
         assert!(r.w >= 1 && r.h >= 1);

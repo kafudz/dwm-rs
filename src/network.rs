@@ -39,6 +39,7 @@ use crate::keys::{KeyMap, CLEANMASK, CONTROL, LOCK, MOD4, SHIFT};
 use crate::menu::{
     exit_when_orphaned, keymap, keysym_to_char, mix, round_corners, PopupSession, WorkspaceWatch,
 };
+use crate::present;
 use crate::util::{wait_for_x_input, Rect};
 
 const NET_WM_CLASS: &[u8] = b"dwm-rs-network\0dwm-rs-network\0";
@@ -2454,7 +2455,7 @@ fn draw(
 
     let mut image = Image::allocate_native(w as u16, h as u16, root_depth, conn.setup())?;
     write_pixels(&mut image, &pixels);
-    image.put(conn, window, gc, 0, 0)?;
+    present::put_image(conn, window, gc, root_depth, &image)?;
     Ok(())
 }
 
@@ -2895,7 +2896,7 @@ fn draw_prompt(
 
     let mut image = Image::allocate_native(w as u16, h as u16, root_depth, conn.setup())?;
     write_pixels(&mut image, &pixels);
-    image.put(conn, window, gc, 0, 0)?;
+    present::put_image(conn, window, gc, root_depth, &image)?;
     Ok(())
 }
 

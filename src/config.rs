@@ -3,8 +3,8 @@
 use crate::keys::{
     Action, ButtonBinding, Click, KeyBinding, MenuMode, CONTROL, MODKEY, SHIFT,
     XF86_AUDIO_LOWER_VOLUME, XF86_AUDIO_MUTE, XF86_AUDIO_RAISE_VOLUME, XF86_MON_BRIGHTNESS_DOWN,
-    XF86_MON_BRIGHTNESS_UP, XK_0, XK_1, XK_B, XK_COMMA, XK_F, XK_G, XK_H, XK_J, XK_K, XK_L, XK_M, XK_O,
-    XK_P, XK_PERIOD, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T, XK_TAB, XK_Z,
+    XF86_MON_BRIGHTNESS_UP, XK_0, XK_1, XK_B, XK_COMMA, XK_F, XK_G, XK_H, XK_J, XK_K, XK_L, XK_M,
+    XK_O, XK_P, XK_PERIOD, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T, XK_TAB, XK_Z,
 };
 use crate::layout::LayoutKind;
 use crate::rules::Rule;
@@ -525,8 +525,10 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.workspace_font_size, None);
         assert_eq!(DEFAULT_CONFIG.layout_font, "Iosevka Nerd Font:size=16");
         assert_eq!(DEFAULT_CONFIG.systray_icon_size, 14);
-        assert!(DEFAULT_CONFIG.systray_centered);
-        assert!(DEFAULT_CONFIG.dynamic_center_module);
+        const {
+            assert!(DEFAULT_CONFIG.systray_centered);
+            assert!(DEFAULT_CONFIG.dynamic_center_module);
+        }
         assert_eq!(DEFAULT_CONFIG.systray_spacing, 12);
         assert_eq!(DEFAULT_CONFIG.systray_network_gap, 10);
         assert_eq!(DEFAULT_CONFIG.rules.len(), 2);
@@ -604,9 +606,10 @@ mod tests {
 
     #[test]
     fn mod_g_toggles_the_gapped_tiling_layout() {
-        assert!(DEFAULT_CONFIG.keys.iter().any(|b| {
-            b.mods == MODKEY && b.key == XK_G && b.action == Action::ToggleGaps
-        }));
+        assert!(DEFAULT_CONFIG
+            .keys
+            .iter()
+            .any(|b| { b.mods == MODKEY && b.key == XK_G && b.action == Action::ToggleGaps }));
         // The gapped layout is configured, after the three original layouts so
         // their SetLayout indexes are unchanged.
         assert_eq!(DEFAULT_CONFIG.layouts[3], LayoutKind::ClockwiseGaps);

@@ -20,8 +20,8 @@ use anyhow::{anyhow, Result};
 use x11rb::connection::Connection;
 use x11rb::image::{BitsPerPixel, Image, ImageOrder};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gcontext, PropMode, Window,
-    WindowClass,
+    AtomEnum, BackingStore, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
+    PropMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -37,6 +37,7 @@ use crate::modules::{
 };
 use crate::monitor::Monitor;
 use crate::network::{status_label_foreground, status_label_kind, StatusIcon};
+use crate::present;
 
 /// `WM_CLASS` advertised by every bar window, identical to upstream's so
 /// scripts and rules that match the bar keep working.
@@ -798,6 +799,10 @@ impl Bar {
             // picked up by `scan()` and managed (tiled) as a normal client.
             &CreateWindowAux::new()
                 .background_pixel(bg)
+                // Keep the finished frame in the server when the bar is
+                // briefly covered, so an Expose restores it instead of
+                // flashing the background before the next Present.
+                .backing_store(BackingStore::ALWAYS)
                 .override_redirect(1)
                 .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS),
         )?;
@@ -1229,7 +1234,7 @@ impl Bar {
             return Err(anyhow!("bar image buffer is unavailable"));
         };
         write_pixels(image, pixels.as_slice());
-        let _ = image.put(conn, monitor.bar_window, self.gc, 0, 0)?;
+        present::put_image(conn, monitor.bar_window, self.gc, self.depth, image)?;
         Ok(())
     }
 }
@@ -1590,8 +1595,8 @@ mod tests {
     fn popup_overline_finds_the_clicked_status_label() {
         assert_eq!((POPUP_OVERLINE_Y, POPUP_OVERLINE_HEIGHT), (0, 2));
         let text = "WIFI VOL";
-        assert_eq!(status_label_index_for(&text, StatusIcon::Network), Some(0));
-        assert_eq!(status_label_index_for(&text, StatusIcon::Volume), Some(1));
+        assert_eq!(status_label_index_for(text, StatusIcon::Network), Some(0));
+        assert_eq!(status_label_index_for(text, StatusIcon::Volume), Some(1));
     }
 
     #[test]
