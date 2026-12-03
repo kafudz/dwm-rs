@@ -50,6 +50,9 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::present;
 
+/// X Present protocol bit for PresentOptionCopy.
+const PRESENT_OPTION_COPY: u32 = 1 << 1;
+
 /// One full-screen render target. Present keeps the pixmap busy until the
 /// frame has been copied at the next vertical blank.
 struct Buffer {
@@ -338,7 +341,13 @@ impl Compositor {
         // redirected pixmap has completed. A Sync fence lets us wait for those
         // writes before sampling the pixmap into our full-screen back buffer.
         // The extension is optional; older servers retain the normal path.
+        // Set DWM_DISABLE_CLIENT_SYNC_FENCE=1 to compare behavior on drivers
+        // that do not need this extra synchronization barrier.
         self.create_client_sync_fence(conn);
+
+        if env_flag("DWM_PRESENT_FORCE_COPY") {
+            tracing::info!("Present copy mode forced by DWM_PRESENT_FORCE_COPY");
+        }
 
         // From here on the screen is blank until the first frame is presented,
         // so fail hard rather than leaving it redirected.
@@ -353,6 +362,10 @@ impl Compositor {
     /// supports Sync 3.1 fences. Failure is non-fatal: compositing remains
     /// available, but without the extra GPU-completion barrier.
     fn create_client_sync_fence(&mut self, conn: &RustConnection) {
+        if env_flag("DWM_DISABLE_CLIENT_SYNC_FENCE") {
+            tracing::info!("X Sync client-render fence disabled by environment");
+            return;
+        }
         if !matches!(conn.extension_information(sync::X11_EXTENSION_NAME), Ok(Some(_))) {
             tracing::debug!("X Sync extension unavailable; client render fence disabled");
             return;
@@ -587,8 +600,29 @@ impl Compositor {
                     // Initial NotifyMSC response: we now know the server's
                     // presentation clock and can schedule the first frame.
                     self.msc_ready = true;
-                } else if self.pending_serial == Some(e.serial) {
-                    self.pending_serial = None;
+                } else {
+                    if e.kind == present_proto::CompleteKind::PIXMAP {
+                        tracing::debug!(
+                            serial = e.serial,
+                            msc = e.msc,
+                            mode = ?e.mode,
+                            "Present frame completed"
+                        );
+                        if e.mode == present_proto::CompleteMode::SKIP {
+                            // A skipped Present request did not update the
+                            // overlay. Re-render the latest state instead of
+                            // leaving the previously displayed frame visible.
+                            self.dirty = true;
+                            tracing::warn!(
+                                serial = e.serial,
+                                msc = e.msc,
+                                "Present skipped a frame; scheduling a fresh frame"
+                            );
+                        }
+                    }
+                    if self.pending_serial == Some(e.serial) {
+                        self.pending_serial = None;
+                    }
                 }
             }
             Event::PresentIdleNotify(e) => {
@@ -813,20 +847,24 @@ impl Compositor {
         }
 
         self.serial = self.serial.wrapping_add(1).max(1);
-        // Submit against the next eligible refresh. Do not force PresentOption::COPY:
-        // on a compatible fullscreen overlay the X server/driver can page-flip
-        // the completed back buffer instead of copying it into the scanout
-        // target. If flipping is unavailable, Present falls back to its normal
-        // synchronized copy path. Async presentation is deliberately not set.
-        // IdleNotify remains the only signal that permits buffer reuse, for
-        // both copy and flip completion modes.
+        // Submit against the next eligible refresh. By default the X server
+        // chooses its best synchronized path (including page flipping when
+        // the driver and overlay format permit it). Async presentation is
+        // deliberately not enabled. For driver diagnosis only,
+        // DWM_PRESENT_FORCE_COPY=1 forces the synchronized copy path.
+        // IdleNotify remains the only signal that permits buffer reuse.
         let target_msc = self.last_msc.saturating_add(1);
+        let options = if env_flag("DWM_PRESENT_FORCE_COPY") {
+            PRESENT_OPTION_COPY
+        } else {
+            0
+        };
         present::present_pixmap(
             conn,
             self.overlay,
             self.buffers[buffer_idx].pixmap,
             self.serial,
-            0,
+            options,
             target_msc,
         )?;
         self.pending_serial = Some(self.serial);
@@ -1027,6 +1065,18 @@ impl Compositor {
             self.overlay_acquired = false;
         }
     }
+}
+
+/// Read an opt-in diagnostic switch. Only explicit truthy values enable it.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
 fn make_entry(
