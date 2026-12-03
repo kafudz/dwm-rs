@@ -1082,12 +1082,8 @@ fn checked_command(program: &str, args: &[&str]) -> Result<()> {
 /// Wait for a fire-and-forget child on its own thread. A `Child` that is
 /// dropped without `wait` stays a zombie until this process exits, and popups
 /// stay open for a long time.
-pub(crate) fn reap_in_background(mut child: Child) {
-    let _ = thread::Builder::new()
-        .name("dwm-rs-reaper".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
+pub(crate) fn reap_in_background(child: Child) {
+    crate::children::reap(child);
 }
 
 fn start_wifi_rescan() {

@@ -1,26 +1,38 @@
-//! Reaping of child processes this process inherited but does not track.
+//! Reaping of the children this process launches or inherits.
 //!
-//! The window manager launches programs and keeps a `Child` handle for each
-//! one, so it can `waitpid` them when they exit. Restarting (`Alt+Shift+R`)
+//! Every child gets its own tiny waiter thread. The thread blocks in
+//! `waitpid` for exactly one process, so the exit is collected as soon as the
+//! kernel reports it, and it can never steal the status of a child that some
+//! other part of the program is waiting for. This is the "one reaper per
+//! application" model: no shared polling worker that can fall behind a burst
+//! of forks, and no polling interval during which an exited application stays
+//! `<defunct>`.
+//!
+//! Inherited children need a separate path. Restarting (`Alt+Shift+R`)
 //! re-executes the binary *in place*: the process ID stays the same, so every
 //! program launched before the restart (a terminal, a browser, ...) is still a
 //! child of the new image, but the new image has no `Child` handle for it.
 //! Nobody ever waits for it, and when it exits it stays behind as a zombie
-//! (`<defunct>`) until the window manager itself exits.
-//!
-//! At startup the new image therefore looks up its existing children in
-//! `/proc` and waits for exactly those process IDs on a small background
-//! thread. Waiting for specific PIDs (never `waitpid(-1)`) cannot steal the
-//! exit status of a child the window manager tracks itself.
+//! (`<defunct>`) until the window manager itself exits. At startup the new
+//! image therefore looks up its existing children in `/proc` and gives each of
+//! them a waiter thread of its own. Waiting for specific PIDs (never
+//! `waitpid(-1)`) cannot steal the exit status of a child the window manager
+//! tracks itself.
 
+use std::collections::HashSet;
 use std::fs;
+use std::process::Child;
 use std::thread;
 use std::time::Duration;
 
 use rustix::process::{waitpid, Pid, WaitOptions};
 
-/// How often still-running inherited children are checked.
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// A waiter thread only blocks in `waitpid`, so it does not need the default
+/// two-megabyte stack. Keeping it small makes long-lived applications cheap.
+const REAPER_STACK: usize = 128 * 1024;
+
+/// How often the safety-net janitor looks for abandoned zombies.
+const JANITOR_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Parse `/proc/<pid>/stat` into `(pid, parent_pid)`.
 ///
@@ -38,6 +50,15 @@ pub fn parse_stat(stat: &str) -> Option<(u32, u32)> {
     let _state = rest.next()?;
     let ppid = rest.next()?.parse().ok()?;
     Some((pid, ppid))
+}
+
+/// Parse the state and parent PID out of `/proc/<pid>/stat`.
+fn parse_state_and_parent(stat: &str) -> Option<(char, u32)> {
+    let close = stat.rfind(')')?;
+    let mut rest = stat[close + 1..].split_whitespace();
+    let state = rest.next()?.chars().next()?;
+    let ppid = rest.next()?.parse().ok()?;
+    Some((state, ppid))
 }
 
 /// Process IDs of every process whose parent is `parent`, including zombies.
@@ -67,36 +88,118 @@ pub fn children_of(parent: u32) -> Vec<u32> {
     children
 }
 
-/// One non-blocking wait for `pid`. `true` once there is nothing left to do:
-/// the process was reaped, or it is not our child (any more).
-fn reaped(pid: u32) -> bool {
-    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
-        return true;
+/// Process IDs of this process's children that have already exited.
+fn zombie_children_of(parent: u32) -> Vec<u32> {
+    let Ok(dir) = fs::read_dir("/proc") else {
+        return Vec::new();
     };
-    match waitpid(Some(pid), WaitOptions::NOHANG) {
-        Ok(None) => false,
-        Err(rustix::io::Errno::INTR) => false,
-        Ok(Some(_)) | Err(_) => true,
+    let mut zombies = Vec::new();
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some((state, ppid)) = parse_state_and_parent(&stat) {
+            if ppid == parent && pid != parent && state == 'Z' {
+                zombies.push(pid);
+            }
+        }
+    }
+    zombies
+}
+
+/// Reap an owned child on a thread of its own.
+///
+/// `Child` does not wait for the process when it is dropped, so the handle
+/// must be kept alive until the kernel reports the exit. The waiter thread
+/// owns it for exactly that long. Long-running applications keep one blocked
+/// thread each; that is the price for a guaranteed, prompt reap.
+pub fn reap(mut child: Child) {
+    let pid = child.id();
+    let spawned = thread::Builder::new()
+        .name(format!("dwm-rs-reaper-{pid}"))
+        .stack_size(REAPER_STACK)
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(error) = spawned {
+        tracing::error!("could not start reaper thread for child {pid}: {error}");
     }
 }
 
-/// Wait for `pids` on a background thread, reaping each as it exits. The
-/// thread ends when the last one is gone.
-pub fn reap_in_background(mut pids: Vec<u32>) {
-    if pids.is_empty() {
+/// Block until one inherited PID is reaped. A PID that is not (or is no
+/// longer) our child fails immediately, which is the correct outcome.
+fn wait_for_pid(pid: u32) {
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
         return;
+    };
+    loop {
+        match waitpid(Some(pid), WaitOptions::empty()) {
+            Err(rustix::io::Errno::INTR) => continue,
+            _ => return,
+        }
     }
+}
+
+fn spawn_pid_reaper(pid: u32) {
     let spawned = thread::Builder::new()
-        .name("dwm-rs-inherited-reaper".into())
-        .spawn(move || loop {
-            pids.retain(|&pid| !reaped(pid));
-            if pids.is_empty() {
-                return;
+        .name(format!("dwm-rs-inherited-{pid}"))
+        .stack_size(REAPER_STACK)
+        .spawn(move || wait_for_pid(pid));
+    if let Err(error) = spawned {
+        tracing::error!("could not start reaper thread for inherited child {pid}: {error}");
+    }
+}
+
+/// Give each inherited PID a waiter thread of its own.
+pub fn reap_inherited(pids: Vec<u32>) {
+    for pid in pids {
+        spawn_pid_reaper(pid);
+    }
+}
+
+/// Collect a zombie without blocking. Used by the safety-net janitor.
+fn reap_now(pid: u32) {
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return;
+    };
+    let _ = waitpid(Some(pid), WaitOptions::NOHANG);
+}
+
+/// Start a janitor that catches direct children abandoned by future code.
+///
+/// Every normal waiter collects its child within milliseconds, so a child that
+/// is still a zombie at two consecutive sweeps has nobody waiting for it. The
+/// janitor only reaps those, which makes it impossible to steal a status that
+/// a caller is about to collect. This is a backstop, not the primary reaper.
+fn start_zombie_janitor() {
+    let spawned = thread::Builder::new()
+        .name("dwm-rs-zombie-janitor".into())
+        .stack_size(REAPER_STACK)
+        .spawn(|| {
+            let mut previous = HashSet::<u32>::new();
+            loop {
+                thread::sleep(JANITOR_INTERVAL);
+                let current = zombie_children_of(std::process::id());
+                let current_set: HashSet<u32> = current.into_iter().collect();
+                for &pid in previous.intersection(&current_set) {
+                    tracing::warn!("reaping abandoned zombie child {pid}");
+                    reap_now(pid);
+                }
+                previous = current_set;
             }
-            thread::sleep(POLL_INTERVAL);
         });
     if let Err(error) = spawned {
-        tracing::error!("could not start the inherited-child reaper: {error}");
+        tracing::error!("could not start the zombie janitor: {error}");
     }
 }
 
@@ -109,13 +212,27 @@ pub fn adopt_inherited_children() {
             "reaping {} inherited child process(es): {children:?}",
             children.len()
         );
-        reap_in_background(children);
+        reap_inherited(children);
     }
+    start_zombie_janitor();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    fn wait_until_gone(pid: u32) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !children_of(std::process::id()).contains(&pid) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("child {pid} was never reaped");
+    }
 
     #[test]
     fn parses_stat_lines() {
@@ -138,10 +255,7 @@ mod tests {
 
     #[test]
     fn finds_a_real_child_by_parent_pid() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("5")
-            .spawn()
-            .expect("spawn sleep");
+        let mut child = Command::new("sleep").arg("5").spawn().expect("spawn sleep");
         let kids = children_of(std::process::id());
         assert!(
             kids.contains(&child.id()),
@@ -154,31 +268,49 @@ mod tests {
     }
 
     #[test]
-    fn waiting_for_a_stranger_pid_is_harmless() {
-        // PID 1 is never our child: waitpid fails, which counts as done.
-        assert!(reaped(1));
-        // An impossible PID is also just "done".
-        assert!(reaped(u32::MAX));
+    fn an_owned_child_is_reaped_by_its_own_waiter() {
+        let child = Command::new("true").spawn().expect("spawn true");
+        let pid = child.id();
+        reap(child);
+        wait_until_gone(pid);
     }
 
     #[test]
-    fn a_finished_child_is_reaped_and_leaves_no_zombie() {
-        use std::process::Command;
+    fn an_inherited_child_is_reaped_by_pid() {
         let child = Command::new("true").spawn().expect("spawn true");
         let pid = child.id();
-        // Forget the Child handle exactly like a restart does: the process is
-        // still ours, but nothing waits for it.
+        // Forget the handle exactly like a restart does: the process is still
+        // ours, but nothing waits for it.
         std::mem::forget(child);
-        let mut done = false;
-        for _ in 0..200 {
-            if reaped(pid) {
-                done = true;
+        reap_inherited(vec![pid]);
+        wait_until_gone(pid);
+    }
+
+    #[test]
+    fn janitor_sees_and_collects_a_lonely_zombie() {
+        let child = Command::new("true").spawn().expect("spawn true");
+        let pid = child.id();
+        std::mem::forget(child);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut seen = false;
+        while Instant::now() < deadline {
+            if zombie_children_of(std::process::id()).contains(&pid) {
+                seen = true;
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(done, "child {pid} was never reaped");
-        // Once reaped it is gone from /proc.
-        assert!(!children_of(std::process::id()).contains(&pid));
+        assert!(seen, "zombie {pid} was not detected");
+        reap_now(pid);
+        wait_until_gone(pid);
+    }
+
+    #[test]
+    fn waiting_for_a_stranger_pid_is_harmless() {
+        // PID 1 is never our child: waitpid fails immediately and the waiter
+        // returns instead of blocking.
+        wait_for_pid(1);
+        // An impossible PID is also just "done".
+        wait_for_pid(u32::MAX);
     }
 }

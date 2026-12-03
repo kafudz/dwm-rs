@@ -3,8 +3,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
@@ -625,82 +623,14 @@ impl Wm {
         }
     }
 
-    /// Hand a launched program to one shared child-reaper worker.
+    /// Hand a launched program to its own reaper thread.
     ///
-    /// Creating one blocked thread per application scales poorly during a long
-    /// desktop session. The shared worker owns all launched children, waits
-    /// while there are none, and checks active children at a low frequency so
-    /// they are reaped without tying up the X11 event loop.
-    fn track_child(mut child: Child) {
-        static CHILD_REAPER: OnceLock<Option<mpsc::Sender<Child>>> = OnceLock::new();
-
-        let sender = CHILD_REAPER.get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<Child>();
-            let worker = std::thread::Builder::new()
-                .name("dwm-rs-child-reaper".into())
-                .spawn(move || {
-                    let mut children = Vec::<Child>::new();
-                    loop {
-                        if children.is_empty() {
-                            match rx.recv() {
-                                Ok(child) => children.push(child),
-                                Err(_) => return,
-                            }
-                        }
-
-                        // Drain queued launches before checking the active
-                        // children, so bursts do not leave a long queue behind.
-                        while let Ok(child) = rx.try_recv() {
-                            children.push(child);
-                        }
-
-                        children.retain_mut(|child| match child.try_wait() {
-                            Ok(Some(_)) => false,
-                            Ok(None) => true,
-                            Err(error) => {
-                                let pid = child.id();
-                                tracing::warn!(
-                                    "could not inspect child {pid}: {error}; terminating it"
-                                );
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                false
-                            }
-                        });
-
-                        match rx.recv_timeout(Duration::from_millis(250)) {
-                            Ok(child) => children.push(child),
-                            Err(RecvTimeoutError::Timeout) => {}
-                            Err(RecvTimeoutError::Disconnected) => {
-                                for child in &mut children {
-                                    let _ = child.wait();
-                                }
-                                return;
-                            }
-                        }
-                    }
-                });
-
-            match worker {
-                Ok(_worker) => Some(tx),
-                Err(error) => {
-                    tracing::error!("could not start child reaper: {error}");
-                    None
-                }
-            }
-        });
-
-        if let Some(sender) = sender {
-            if let Err(mpsc::SendError(mut child)) = sender.send(child) {
-                let pid = child.id();
-                tracing::warn!("child reaper stopped before child {pid} was queued; waiting here");
-                let _ = child.wait();
-            }
-        } else {
-            let pid = child.id();
-            tracing::warn!("child reaper unavailable for child {pid}; waiting here");
-            let _ = child.wait();
-        }
+    /// One waiter per application means the exit is collected the instant the
+    /// kernel reports it, without a shared polling loop and without any chance
+    /// of the reaper falling behind or of two reapers competing for the same
+    /// exit status.
+    fn track_child(child: Child) {
+        crate::children::reap(child);
     }
 
     /// Terminate the active built-in popup and wait for it to release its X11
