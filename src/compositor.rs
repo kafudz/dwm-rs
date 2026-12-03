@@ -33,7 +33,7 @@ use x11rb::protocol::composite::{self, ConnectionExt as CompositeConnectionExt, 
 use x11rb::protocol::damage::{self, ConnectionExt as DamageConnectionExt, ReportLevel};
 use x11rb::protocol::present::{
     self as present_proto, ConnectionExt as PresentConnectionExt,
-    EventMask as PresentEventMask, Option as PresentOption,
+    EventMask as PresentEventMask,
 };
 use x11rb::protocol::render::{
     self, Color, ConnectionExt as RenderConnectionExt, CreatePictureAux, PictOp, Pictformat,
@@ -105,8 +105,8 @@ pub struct Compositor {
     /// The window tree changed and has to be re-scanned before rendering.
     sync_needed: bool,
     serial: u32,
-    /// Last MSC reported by Present. Frames are scheduled against this clock
-    /// instead of using target_msc=0 (which means ASAP and can tear).
+    /// Last MSC reported by Present. Frames are scheduled against this
+    /// presentation clock to pace submissions to the display refresh cycle.
     last_msc: u64,
     msc_ready: bool,
     /// At most one frame is queued at a time to avoid stale frames building up.
@@ -410,8 +410,13 @@ impl Compositor {
             return Ok(());
         };
 
-        conn.sync_reset_fence(fence)?.check()?;
-        conn.sync_trigger_fence(fence)?.check()?;
+        // Queue reset and trigger in protocol order, then wait once. AwaitFence
+        // cannot complete until the preceding TriggerFence has passed all
+        // rendering already dispatched to this X screen. Checking each void
+        // request separately would add two needless synchronization round trips
+        // to every compositor frame.
+        conn.sync_reset_fence(fence)?;
+        conn.sync_trigger_fence(fence)?;
         conn.sync_await_fence(&[fence])?.check()?;
         Ok(())
     }
@@ -808,19 +813,20 @@ impl Compositor {
         }
 
         self.serial = self.serial.wrapping_add(1).max(1);
-        // Submit for the next refresh, not two refreshes later. Only one
-        // frame is queued at a time, so adding two MSC ticks here would cap
-        // the compositor to roughly half the display refresh rate and make
-        // scrolling and window drags visibly judder. Render requests are
-        // ordered before PresentPixmap on this connection; the server can
-        // schedule the completed rendering for the next eligible vblank.
+        // Submit against the next eligible refresh. Do not force PresentOption::COPY:
+        // on a compatible fullscreen overlay the X server/driver can page-flip
+        // the completed back buffer instead of copying it into the scanout
+        // target. If flipping is unavailable, Present falls back to its normal
+        // synchronized copy path. Async presentation is deliberately not set.
+        // IdleNotify remains the only signal that permits buffer reuse, for
+        // both copy and flip completion modes.
         let target_msc = self.last_msc.saturating_add(1);
         present::present_pixmap(
             conn,
             self.overlay,
             self.buffers[buffer_idx].pixmap,
             self.serial,
-            u32::from(PresentOption::COPY),
+            0,
             target_msc,
         )?;
         self.pending_serial = Some(self.serial);

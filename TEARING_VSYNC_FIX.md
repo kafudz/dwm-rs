@@ -1,22 +1,31 @@
-# Present MSC synchronization fix
+# Present refresh pacing and tear reduction
 
-The built-in compositor previously submitted PresentPixmap with `target_msc = 0`,
-which requests presentation as soon as possible rather than scheduling it against
-the display's vertical-blank counter.
+The built-in compositor presents its full-screen back buffer through the X11
+Present extension. Present requests are submitted without the asynchronous
+presentation option, so the server is asked to synchronize presentation to an
+eligible display refresh. A zero `target_msc` by itself is not an asynchronous
+tearing request; asynchronous presentation is controlled by the Present async
+option.
 
 The compositor now:
 
-- subscribes to Present CompleteNotify and IdleNotify;
-- requests an initial asynchronous MSC notification;
-- schedules rendered frames for the next MSC instead of two refreshes later;
-- allows at most one queued frame, preventing stale frames from accumulating;
-- continues to use IdleNotify as the only signal that a back buffer is reusable.
+- subscribes to Present `CompleteNotify` and `IdleNotify`;
+- obtains an initial MSC notification and paces later submissions against that
+  presentation clock;
+- allows at most one outstanding Present request, avoiding a queue of stale
+  frames;
+- waits for `IdleNotify` before reusing a submitted pixmap;
+- does not force `PresentOption::COPY`, allowing the X server/driver to use a
+  page flip when the overlay target and driver support it, with synchronized
+  copying as the fallback;
+- waits on the X Sync screen fence before sampling client window pixmaps, then
+  queues fence reset/trigger/await in protocol order with a single blocking
+  synchronization point.
 
-The target is one MSC tick beyond the last completed frame. Render and Present
-requests are ordered on the same X11 connection, so the server receives the
-render commands before the presentation request. Scheduling two ticks ahead
-while allowing only one outstanding frame unnecessarily halves the maximum
-frame rate and causes visible judder on scrolling content and window drags.
+The driver may still choose a copy path. Whether a flip is available depends on
+the X server, driver, overlay target, display topology, and pixmap compatibility.
+This change therefore enables a tear-reduction path; it cannot guarantee that
+every X11 driver will expose page flipping for the Composite overlay.
 
 ## Test
 
@@ -27,6 +36,6 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo build --release
 ```
 
-Then test scrolling text in a browser/editor, fast floating-window movement,
-resizing, workspace switching, and multi-monitor operation. Compare with the
-compositor disabled to isolate X server/driver-specific behavior.
+Then test fast window movement, a video with a fast-moving vertical edge, text
+scrolling, resizing, workspace switching, and multi-monitor operation. Compare
+with the compositor disabled to isolate X server/driver-specific behavior.
