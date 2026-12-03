@@ -84,6 +84,7 @@ pub fn present_pixmap(
     pixmap: Pixmap,
     serial: u32,
     options: u32,
+    target_msc: u64,
 ) -> Result<()> {
     conn.present_pixmap(
         window,
@@ -97,7 +98,7 @@ pub fn present_pixmap(
         0,
         0,
         options,
-        0,
+        target_msc,
         0,
         0,
         &[],

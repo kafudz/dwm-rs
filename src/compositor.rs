@@ -104,6 +104,12 @@ pub struct Compositor {
     /// The window tree changed and has to be re-scanned before rendering.
     sync_needed: bool,
     serial: u32,
+    /// Last MSC reported by Present. Frames are scheduled against this clock
+    /// instead of using target_msc=0 (which means ASAP and can tear).
+    last_msc: u64,
+    msc_ready: bool,
+    /// At most one frame is queued at a time to avoid stale frames building up.
+    pending_serial: Option<u32>,
     buffers: [Buffer; 2],
     root_background: Option<RootBackground>,
     root_damage: damage::Damage,
@@ -205,6 +211,9 @@ impl Compositor {
             dirty: true,
             sync_needed: true,
             serial: 0,
+            last_msc: 0,
+            msc_ready: false,
+            pending_serial: None,
             buffers: [
                 Buffer {
                     pixmap: x11rb::NONE,
@@ -309,12 +318,16 @@ impl Compositor {
         conn.present_select_input(
             event_id,
             self.overlay,
-            // Only IdleNotify proves the server has stopped reading the
-            // pixmap. CompleteNotify can arrive earlier and is not a safe
-            // buffer-reuse signal, even when COPY presentation is requested.
-            PresentEventMask::IDLE_NOTIFY,
+            // CompleteNotify supplies the display MSC used to schedule the
+            // next frame at a future vblank. IdleNotify remains the only safe
+            // signal for reusing a submitted pixmap.
+            PresentEventMask::COMPLETE_NOTIFY | PresentEventMask::IDLE_NOTIFY,
         )?
         .check()?;
+        // Ask Present for the current MSC asynchronously. Serial zero is
+        // reserved for this bootstrap notification; rendered frames use 1+.
+        conn.present_notify_msc(self.overlay, 0, 0, 0, 0)?
+            .check()?;
 
         // From here on the screen is blank until the first frame is presented,
         // so fail hard rather than leaving it redirected.
@@ -485,6 +498,16 @@ impl Compositor {
                     let _ = conn.damage_subtract(e.damage, x11rb::NONE, x11rb::NONE);
                 }
             }
+            Event::PresentCompleteNotify(e) => {
+                self.last_msc = self.last_msc.max(e.msc);
+                if e.serial == 0 {
+                    // Initial NotifyMSC response: we now know the server's
+                    // presentation clock and can schedule the first frame.
+                    self.msc_ready = true;
+                } else if self.pending_serial == Some(e.serial) {
+                    self.pending_serial = None;
+                }
+            }
             Event::PresentIdleNotify(e) => {
                 // Do not recycle a pixmap on CompleteNotify: the server may
                 // still be reading it. IdleNotify is the protocol's explicit
@@ -569,6 +592,13 @@ impl Compositor {
     }
 
     fn render(&mut self, conn: &RustConnection) -> Result<()> {
+        // target_msc=0 means "as soon as possible", not "next vblank".
+        // Wait for the initial MSC notification and serialize frames so
+        // damage bursts cannot queue stale frames behind the current one.
+        if !self.msc_ready || self.pending_serial.is_some() {
+            return Ok(());
+        }
+
         let geom = conn.get_geometry(self.root)?.reply()?;
         if geom.width != self.width || geom.height != self.height {
             // A Present request may still be scanning/copying from either
@@ -695,14 +725,23 @@ impl Compositor {
             )?;
         }
 
-        self.serial = self.serial.wrapping_add(1);
+        self.serial = self.serial.wrapping_add(1).max(1);
+        // Submit for the next refresh, not two refreshes later. Only one
+        // frame is queued at a time, so adding two MSC ticks here would cap
+        // the compositor to roughly half the display refresh rate and make
+        // scrolling and window drags visibly judder. Render requests are
+        // ordered before PresentPixmap on this connection; the server can
+        // schedule the completed rendering for the next eligible vblank.
+        let target_msc = self.last_msc.saturating_add(1);
         present::present_pixmap(
             conn,
             self.overlay,
             self.buffers[buffer_idx].pixmap,
             self.serial,
             u32::from(PresentOption::COPY),
+            target_msc,
         )?;
+        self.pending_serial = Some(self.serial);
         self.buffers[buffer_idx].serial = self.serial;
         self.buffers[buffer_idx].in_use = true;
         self.dirty = missing_surface;
