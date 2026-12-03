@@ -453,6 +453,18 @@ impl Compositor {
         self.active
     }
 
+    /// True when another frame can be submitted without waiting for Present.
+    ///
+    /// Interactive move/resize uses this to apply a new geometry only after
+    /// the previous frame completed, which keeps every request a full refresh
+    /// away from the vblank instead of drifting toward it.
+    pub fn ready(&self) -> bool {
+        self.active
+            && self.msc_ready
+            && self.pending_serial.is_none()
+            && self.buffers.iter().any(|buffer| !buffer.in_use)
+    }
+
     /// Ask for a frame after something changed. Safe to call at any time.
     pub fn mark_dirty(&mut self) {
         if self.active {

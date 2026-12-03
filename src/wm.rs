@@ -3178,12 +3178,13 @@ impl Wm {
         };
         let mut last_frame = Instant::now();
 
-        // Smooth dragging: coalesce queued motion events and cap geometry
-        // updates to the configured refresh rate. The short frame wait lets
-        // the X server accumulate the latest pointer position instead of
-        // flooding it with one configure request per high-rate mouse sample.
-        // Each wake-up still drains queued events and keeps only the newest
-        // pointer position. The final position is applied on release.
+        // Smooth dragging: coalesce queued motion events and let Present's
+        // completion notification pace geometry updates. Applying the window
+        // move immediately after a frame completes keeps the next request a
+        // full refresh away from the vblank; a wall-clock sleep can instead
+        // land the request just before it, where the server may fall back to
+        // an unsynchronized copy. The final position is applied on release.
+        let mut applied = (start.x, start.y);
         let mut released = false;
         while !released {
             let Ok(first) = self.conn.wait_for_event() else {
@@ -3205,47 +3206,57 @@ impl Wm {
                 }
                 next = self.conn.poll_for_event().ok().flatten();
             }
-            let Some(e) = motion else {
-                // A Present idle event may have freed a buffer while no
-                // pointer movement arrived. Keep the pending frame moving.
-                self.present_compositor();
-                let _ = self.conn.flush();
-                if !released {
-                    pace_mouse_frame(frame_interval, &mut last_frame);
-                }
-                continue;
-            };
-            let moved = {
+            if let Some(e) = motion {
                 let Some(c) = self.clients.get_mut(key) else {
                     break;
                 };
                 let x = start.x + (e.root_x as i32 - px);
                 let y = start.y + (e.root_y as i32 - py);
-                if x == c.geom.x && y == c.geom.y {
-                    false
-                } else {
+                if x != c.geom.x || y != c.geom.y {
                     c.geom.x = x;
                     c.geom.y = y;
                     if floating {
                         c.remember_floating_geom();
                     }
-                    true
                 }
+            }
+            let desired = match self.clients.get(key) {
+                Some(client) => (client.geom.x, client.geom.y),
+                None => break,
             };
-            if moved {
-                let x = self.clients[key].geom.x;
-                let y = self.clients[key].geom.y;
+            // Wait for the compositor to accept another frame before moving
+            // the real window. With a compositor, Present completion is the
+            // pacing clock and no wall-clock sleep is needed. Without one, the
+            // old refresh-rate cap still protects direct rendering.
+            let compositor_active = self.compositor.as_ref().is_some_and(Compositor::is_active);
+            let ready =
+                !compositor_active || self.compositor.as_ref().is_some_and(Compositor::ready);
+            if ready && desired != applied {
                 self.conn
-                    .configure_window(win, &ConfigureWindowAux::new().x(x).y(y))
+                    .configure_window(win, &ConfigureWindowAux::new().x(desired.0).y(desired.1))
                     .ok();
                 if let Some(compositor) = self.compositor.as_mut() {
-                    compositor.move_window(win, x, y);
+                    compositor.move_window(win, desired.0, desired.1);
                 }
+                applied = desired;
             }
             self.present_compositor();
             let _ = self.conn.flush();
-            if !released {
+            if !released && !compositor_active {
                 pace_mouse_frame(frame_interval, &mut last_frame);
+            }
+        }
+        // Apply the final position even if a frame was still in flight when
+        // the button was released.
+        if let Some(client) = self.clients.get(key) {
+            let desired = (client.geom.x, client.geom.y);
+            if desired != applied {
+                self.conn
+                    .configure_window(win, &ConfigureWindowAux::new().x(desired.0).y(desired.1))
+                    .ok();
+                if let Some(compositor) = self.compositor.as_mut() {
+                    compositor.move_window(win, desired.0, desired.1);
+                }
             }
         }
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
@@ -3310,9 +3321,10 @@ impl Wm {
         };
         let mut last_frame = Instant::now();
 
-        // Smooth resizing: coalesce queued motion events and cap geometry
-        // updates to the configured refresh rate, preserving the final size
-        // when the release event arrives.
+        // Smooth resizing: coalesce queued motion events and let Present's
+        // completion notification pace geometry updates. The final size is
+        // applied on release, even if a frame was still in flight.
+        let mut applied = (start.w, start.h);
         let mut released = false;
         while !released {
             let Ok(first) = self.conn.wait_for_event() else {
@@ -3334,15 +3346,7 @@ impl Wm {
                 }
                 next = self.conn.poll_for_event().ok().flatten();
             }
-            let Some(e) = motion else {
-                self.present_compositor();
-                let _ = self.conn.flush();
-                if !released {
-                    pace_mouse_frame(frame_interval, &mut last_frame);
-                }
-                continue;
-            };
-            let resized = {
+            if let Some(e) = motion {
                 let Some(c) = self.clients.get_mut(key) else {
                     break;
                 };
@@ -3354,36 +3358,67 @@ impl Wm {
                 } else {
                     proposed
                 };
-                if rect.w == c.geom.w && rect.h == c.geom.h {
-                    None
-                } else {
+                if rect.w != c.geom.w || rect.h != c.geom.h {
                     c.geom.w = rect.w;
                     c.geom.h = rect.h;
                     if floating {
                         c.remember_floating_geom();
                     }
-                    Some(rect)
                 }
+            }
+            let desired = match self.clients.get(key) {
+                Some(client) => (client.geom.w, client.geom.h),
+                None => break,
             };
-            if let Some(rect) = resized {
+            let compositor_active = self.compositor.as_ref().is_some_and(Compositor::is_active);
+            let ready =
+                !compositor_active || self.compositor.as_ref().is_some_and(Compositor::ready);
+            if ready && desired != applied {
                 self.conn
-                    .configure_window(win, &ConfigureWindowAux::new().width(rect.w).height(rect.h))
+                    .configure_window(
+                        win,
+                        &ConfigureWindowAux::new().width(desired.0).height(desired.1),
+                    )
                     .ok();
                 let bw = self.clients[key].border_width;
                 if let Some(compositor) = self.compositor.as_mut() {
                     compositor.resize_window(
                         &self.conn,
                         win,
-                        rect.w.min(u32::from(u16::MAX)) as u16,
-                        rect.h.min(u32::from(u16::MAX)) as u16,
+                        desired.0.min(u32::from(u16::MAX)) as u16,
+                        desired.1.min(u32::from(u16::MAX)) as u16,
                         bw,
                     );
                 }
+                applied = desired;
             }
             self.present_compositor();
             let _ = self.conn.flush();
-            if !released {
+            if !released && !compositor_active {
                 pace_mouse_frame(frame_interval, &mut last_frame);
+            }
+        }
+        // Apply the final size even if a frame was still in flight when the
+        // button was released.
+        if let Some(client) = self.clients.get(key) {
+            let desired = (client.geom.w, client.geom.h);
+            if desired != applied {
+                self.conn
+                    .configure_window(
+                        win,
+                        &ConfigureWindowAux::new().width(desired.0).height(desired.1),
+                    )
+                    .ok();
+                let bw = client.border_width;
+                if let Some(compositor) = self.compositor.as_mut() {
+                    compositor.resize_window(
+                        &self.conn,
+                        win,
+                        desired.0.min(u32::from(u16::MAX)) as u16,
+                        desired.1.min(u32::from(u16::MAX)) as u16,
+                        bw,
+                    );
+                }
             }
         }
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();

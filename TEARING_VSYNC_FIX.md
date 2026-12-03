@@ -14,6 +14,11 @@ The compositor now:
   presentation clock;
 - allows at most one outstanding Present request, avoiding a queue of stale
   frames;
+- paces interactive move/resize from Present completion rather than a
+  wall-clock sleep. Applying the next geometry immediately after a frame
+  completes keeps the next request a full refresh away from the vblank instead
+  of drifting toward it, where the server can fall back to an unsynchronized
+  copy;
 - waits for `IdleNotify` before reusing a submitted pixmap;
 - forces `PresentOption::COPY` by default, so the server performs a synchronized
   copy into the overlay at the vertical blank instead of a driver page flip
