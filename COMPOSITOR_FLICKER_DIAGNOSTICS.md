@@ -1,11 +1,17 @@
-# Compositor top-edge flicker diagnostics
+# Compositor presentation diagnostics
 
-The compositor keeps synchronized Present as its default. It does **not** enable asynchronous presentation.
+The built-in compositor uses Present's **synchronized copy** by default. The
+server updates the Composite overlay during the vertical blank without relying
+on a driver page flip, which is the path that produced the top-edge tearing on
+the i915/modesetting machine this compositor was developed on. Asynchronous
+presentation is never enabled.
 
-Two opt-in environment switches are available for controlled A/B testing:
+Page flipping is available as an explicit opt-in for hardware or drivers where
+it is known to be tear-free:
 
-- `DWM_PRESENT_FORCE_COPY=1` forces Present's synchronized copy mode instead of letting the server choose a flip when possible.
-- `DWM_DISABLE_CLIENT_SYNC_FENCE=1` disables the optional X Sync client-render barrier.
+```sh
+DWM_PRESENT_ALLOW_FLIP=1 ./target/release/dwm-rs
+```
 
 Run the normal build first to establish the default behavior:
 
@@ -13,30 +19,19 @@ Run the normal build first to establish the default behavior:
 ./target/release/dwm-rs
 ```
 
-Compare the copy path:
-
-```sh
-DWM_PRESENT_FORCE_COPY=1 ./target/release/dwm-rs
-```
-
-Compare without the client-render fence:
-
-```sh
-DWM_DISABLE_CLIENT_SYNC_FENCE=1 ./target/release/dwm-rs
-```
-
-Compare both diagnostic switches together:
-
-```sh
-DWM_PRESENT_FORCE_COPY=1 DWM_DISABLE_CLIENT_SYNC_FENCE=1 ./target/release/dwm-rs
-```
-
-Present completion events log their mode at debug level (`COPY`, `FLIP`, `SKIP`, or `SUBOPTIMAL_COPY`). A skipped frame now marks the compositor dirty so the latest frame is rendered again.
-
 Interpretation:
 
-- Flicker disappears only in forced-copy mode: likely driver/page-flip/scanout path.
-- Flicker disappears only when the Sync fence is disabled: likely client-render fence interaction or unnecessary synchronization on this driver.
-- Flicker remains in both tests: investigate bar/window painting, overlay geometry, and driver output scanout rather than the Present flip path alone.
+- Default (copy) is smooth: keep the default. Page flipping was the tearing
+  path on this driver.
+- Only `DWM_PRESENT_ALLOW_FLIP=1` tears: the driver's flip/scanout path is at
+  fault; leave the opt-in unused.
+- Copy also tears: investigate bar/window painting, overlay geometry, or the
+  driver's synchronized-copy implementation rather than the flip path alone.
 
-These switches are diagnostic; the normal default path remains unchanged except for retrying skipped frames and logging Present modes when debug logging is enabled.
+Present completion events log their mode at debug level (`COPY`, `FLIP`, `SKIP`,
+or `SUBOPTIMAL_COPY`). A skipped frame marks the compositor dirty so the latest
+state is rendered again.
+
+The compositor keeps its own root child list up to date from structure and
+stacking events, so ordinary frames do not issue a `QueryTree` or
+`GetGeometry` round trip before rendering.

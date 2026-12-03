@@ -32,15 +32,13 @@ use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::composite::{self, ConnectionExt as CompositeConnectionExt, Redirect};
 use x11rb::protocol::damage::{self, ConnectionExt as DamageConnectionExt, ReportLevel};
 use x11rb::protocol::present::{
-    self as present_proto, ConnectionExt as PresentConnectionExt,
-    EventMask as PresentEventMask,
+    self as present_proto, ConnectionExt as PresentConnectionExt, EventMask as PresentEventMask,
 };
 use x11rb::protocol::render::{
     self, Color, ConnectionExt as RenderConnectionExt, CreatePictureAux, PictOp, Pictformat,
     Picture, Repeat,
 };
 use x11rb::protocol::shape::{self, ConnectionExt as ShapeConnectionExt, SK, SO};
-use x11rb::protocol::sync::{self, ConnectionExt as SyncConnectionExt};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConnectionExt as XprotoConnectionExt,
     CreateWindowAux, EventMask, MapState, Pixmap, Rectangle, Visualid, Window, WindowClass,
@@ -114,9 +112,12 @@ pub struct Compositor {
     msc_ready: bool,
     /// At most one frame is queued at a time to avoid stale frames building up.
     pending_serial: Option<u32>,
-    /// X Sync fence used to wait for client rendering to finish before reading
-    /// redirected window pixmaps. Available on Sync 3.1+ servers.
-    client_sync_fence: Option<sync::Fence>,
+    /// New root size reported by ConfigureNotify, applied once both back
+    /// buffers are idle. Avoids a geometry round trip on every frame.
+    pending_size: Option<(u16, u16)>,
+    /// Root children in bottom-to-top stacking order, refreshed only when the
+    /// window tree actually changes instead of on every frame.
+    children: Vec<Window>,
     buffers: [Buffer; 2],
     root_background: Option<RootBackground>,
     root_damage: damage::Damage,
@@ -221,7 +222,8 @@ impl Compositor {
             last_msc: 0,
             msc_ready: false,
             pending_serial: None,
-            client_sync_fence: None,
+            pending_size: None,
+            children: Vec::new(),
             buffers: [
                 Buffer {
                     pixmap: x11rb::NONE,
@@ -334,19 +336,13 @@ impl Compositor {
         .check()?;
         // Ask Present for the current MSC asynchronously. Serial zero is
         // reserved for this bootstrap notification; rendered frames use 1+.
-        conn.present_notify_msc(self.overlay, 0, 0, 0, 0)?
-            .check()?;
+        conn.present_notify_msc(self.overlay, 0, 0, 0, 0)?.check()?;
 
-        // Explicit-sync clients may report Damage before GPU rendering to the
-        // redirected pixmap has completed. A Sync fence lets us wait for those
-        // writes before sampling the pixmap into our full-screen back buffer.
-        // The extension is optional; older servers retain the normal path.
-        // Set DWM_DISABLE_CLIENT_SYNC_FENCE=1 to compare behavior on drivers
-        // that do not need this extra synchronization barrier.
-        self.create_client_sync_fence(conn);
-
-        if env_flag("DWM_PRESENT_FORCE_COPY") {
-            tracing::info!("Present copy mode forced by DWM_PRESENT_FORCE_COPY");
+        // The safe default is Present's synchronized copy, which updates the
+        // overlay during the vertical blank. Page flipping is opt-in because
+        // on some drivers it tears the top edge of the scan-out frame.
+        if env_flag("DWM_PRESENT_ALLOW_FLIP") {
+            tracing::info!("Present page flipping enabled by DWM_PRESENT_ALLOW_FLIP");
         }
 
         // From here on the screen is blank until the first frame is presented,
@@ -355,82 +351,6 @@ impl Compositor {
             .check()?;
         self.redirected = true;
         self.active = true;
-        Ok(())
-    }
-
-    /// Enable client-render completion synchronization when the X server
-    /// supports Sync 3.1 fences. Failure is non-fatal: compositing remains
-    /// available, but without the extra GPU-completion barrier.
-    fn create_client_sync_fence(&mut self, conn: &RustConnection) {
-        if env_flag("DWM_DISABLE_CLIENT_SYNC_FENCE") {
-            tracing::info!("X Sync client-render fence disabled by environment");
-            return;
-        }
-        if !matches!(conn.extension_information(sync::X11_EXTENSION_NAME), Ok(Some(_))) {
-            tracing::debug!("X Sync extension unavailable; client render fence disabled");
-            return;
-        }
-
-        let cookie = match conn.sync_initialize(3, 1) {
-            Ok(cookie) => cookie,
-            Err(error) => {
-                tracing::debug!("could not send X Sync negotiation request: {error}");
-                return;
-            }
-        };
-        let version = match cookie.reply() {
-            Ok(version) => version,
-            Err(error) => {
-                tracing::debug!("could not negotiate X Sync: {error}");
-                return;
-            }
-        };
-        if version.major_version < 3
-            || (version.major_version == 3 && version.minor_version < 1)
-        {
-            tracing::debug!(
-                "X Sync {}.{} has no fence support; client render fence disabled",
-                version.major_version,
-                version.minor_version
-            );
-            return;
-        }
-
-        let fence = match conn.generate_id() {
-            Ok(fence) => fence,
-            Err(error) => {
-                tracing::debug!("could not allocate X Sync fence ID: {error}");
-                return;
-            }
-        };
-        match conn.sync_create_fence(self.root, fence, true) {
-            Ok(cookie) => match cookie.check() {
-                Ok(()) => {
-                    self.client_sync_fence = Some(fence);
-                    tracing::info!("X Sync client-render fence enabled");
-                }
-                Err(error) => tracing::debug!("could not create X Sync fence: {error}"),
-            },
-            Err(error) => tracing::debug!("could not send X Sync fence request: {error}"),
-        }
-    }
-
-    /// Wait until X server rendering requests submitted before this fence
-    /// have completed on this screen. This is only used when Sync 3.1 is
-    /// available and prevents sampling a client pixmap mid-update.
-    fn wait_for_client_rendering(&self, conn: &RustConnection) -> Result<()> {
-        let Some(fence) = self.client_sync_fence else {
-            return Ok(());
-        };
-
-        // Queue reset and trigger in protocol order, then wait once. AwaitFence
-        // cannot complete until the preceding TriggerFence has passed all
-        // rendering already dispatched to this X screen. Checking each void
-        // request separately would add two needless synchronization round trips
-        // to every compositor frame.
-        conn.sync_reset_fence(fence)?;
-        conn.sync_trigger_fence(fence)?;
-        conn.sync_await_fence(&[fence])?.check()?;
         Ok(())
     }
 
@@ -636,9 +556,17 @@ impl Compositor {
                 }
             }
             Event::ConfigureNotify(e) => {
+                if e.window == self.root {
+                    // The overlay is resized by the server; only the back
+                    // buffers have to follow, and only once they are idle.
+                    self.pending_size = Some((e.width, e.height));
+                    self.dirty = true;
+                    return;
+                }
                 if e.window == self.overlay {
                     return;
                 }
+                let tracked = self.windows.contains_key(&e.window);
                 if let Some(entry) = self.windows.get_mut(&e.window) {
                     let resized =
                         entry.w != e.width || entry.h != e.height || entry.bw != e.border_width;
@@ -651,6 +579,11 @@ impl Compositor {
                         release_surface(conn, entry);
                     }
                 }
+                if tracked {
+                    // `above` carries the current sibling order, so restacking
+                    // is applied without another QueryTree round trip.
+                    self.restack_child(e.window, e.above_sibling);
+                }
                 self.dirty = true;
             }
             Event::MapNotify(e) => {
@@ -662,6 +595,7 @@ impl Compositor {
             Event::UnmapNotify(e) => {
                 if e.window != self.overlay {
                     self.remove_window(conn, e.window);
+                    self.children.retain(|&window| window != e.window);
                     self.dirty = true;
                 }
             }
@@ -669,6 +603,7 @@ impl Compositor {
                 if e.window != self.overlay {
                     self.remove_window(conn, e.window);
                     self.remove_watched(conn, e.window);
+                    self.children.retain(|&window| window != e.window);
                     self.dirty = true;
                 }
             }
@@ -696,6 +631,35 @@ impl Compositor {
         }
     }
 
+    /// Apply a stacking change reported by `ConfigureNotify` without asking
+    /// the server for the child list again. `children` is kept in X order,
+    /// bottom to top.
+    fn restack_child(&mut self, window: Window, above: Window) {
+        let Some(position) = self.children.iter().position(|&child| child == window) else {
+            // A newly created or reparented top-level: rescan the tree.
+            self.sync_needed = true;
+            return;
+        };
+        let target = if above == x11rb::NONE {
+            0
+        } else {
+            let Some(above_position) = self.children.iter().position(|&child| child == above)
+            else {
+                self.sync_needed = true;
+                return;
+            };
+            above_position + 1
+        };
+        let window = self.children.remove(position);
+        let target = if position < target {
+            target - 1
+        } else {
+            target
+        };
+        self.children
+            .insert(target.min(self.children.len()), window);
+    }
+
     /// Render and present a frame if one is pending and a buffer is free.
     pub fn present_if_dirty(&mut self, conn: &RustConnection) {
         if !self.active || !self.dirty {
@@ -715,19 +679,22 @@ impl Compositor {
             return Ok(());
         }
 
-        let geom = conn.get_geometry(self.root)?.reply()?;
-        if geom.width != self.width || geom.height != self.height {
-            // A Present request may still be scanning/copying from either
-            // back buffer. Never free or resize those pixmaps until the server
-            // sends IdleNotify; doing so can produce stale frames, flicker,
-            // and asynchronous BadPixmap errors during RandR changes.
-            if self.buffers.iter().any(|buffer| buffer.in_use) {
-                self.dirty = true;
-                return Ok(());
+        if let Some((width, height)) = self.pending_size {
+            if width != self.width || height != self.height {
+                // A Present request may still be scanning/copying from either
+                // back buffer. Never free or resize those pixmaps until the
+                // server sends IdleNotify; doing so can produce stale frames,
+                // flicker, and asynchronous BadPixmap errors during RandR
+                // changes.
+                if self.buffers.iter().any(|buffer| buffer.in_use) {
+                    self.dirty = true;
+                    return Ok(());
+                }
+                self.width = width;
+                self.height = height;
+                self.create_buffers(conn)?;
             }
-            self.width = geom.width;
-            self.height = geom.height;
-            self.create_buffers(conn)?;
+            self.pending_size = None;
         }
 
         let Some(buffer_idx) = self.buffers.iter().position(|buffer| !buffer.in_use) else {
@@ -740,26 +707,8 @@ impl Compositor {
             self.sync_needed = false;
             self.sync_tree(conn)?
         } else {
-            let children = conn.query_tree(self.root)?.reply()?.children;
-            // A window that was reparented out of the root no longer needs a
-            // top-level surface, but it stays watched as a descendant.
-            let live: HashSet<Window> = children.iter().copied().collect();
-            let stale: Vec<Window> = self
-                .windows
-                .keys()
-                .filter(|window| !live.contains(*window))
-                .copied()
-                .collect();
-            for window in stale {
-                self.remove_window(conn, window);
-            }
-            children
+            self.children.clone()
         };
-
-        // Damage can be delivered before an explicit-sync GPU client has
-        // finished writing its redirected pixmap. Wait at the screen fence
-        // before any RenderComposite reads those pixmaps.
-        self.wait_for_client_rendering(conn)?;
 
         let buffer_picture = self.buffers[buffer_idx].picture;
         match &self.root_background {
@@ -847,17 +796,17 @@ impl Compositor {
         }
 
         self.serial = self.serial.wrapping_add(1).max(1);
-        // Submit against the next eligible refresh. By default the X server
-        // chooses its best synchronized path (including page flipping when
-        // the driver and overlay format permit it). Async presentation is
-        // deliberately not enabled. For driver diagnosis only,
-        // DWM_PRESENT_FORCE_COPY=1 forces the synchronized copy path.
-        // IdleNotify remains the only signal that permits buffer reuse.
+        // Submit against the next eligible refresh. Synchronized copy is the
+        // default: the server updates the overlay during the vertical blank
+        // without depending on a driver page flip, which is what produced the
+        // top-edge tearing on this machine. Page flipping is opt-in. Async
+        // presentation is never enabled. IdleNotify remains the only signal
+        // that permits buffer reuse.
         let target_msc = self.last_msc.saturating_add(1);
-        let options = if env_flag("DWM_PRESENT_FORCE_COPY") {
-            PRESENT_OPTION_COPY
-        } else {
+        let options = if env_flag("DWM_PRESENT_ALLOW_FLIP") {
             0
+        } else {
+            PRESENT_OPTION_COPY
         };
         present::present_pixmap(
             conn,
@@ -875,8 +824,8 @@ impl Compositor {
     }
 
     /// Walk the whole window tree and synchronise damage watches and
-    /// top-level surfaces with it. Only runs after structure changes, so the
-    /// per-frame path stays at one `QueryTree`.
+    /// top-level surfaces with it. Only runs after structure changes; ordinary
+    /// frames paint the cached child list without any round trip.
     fn sync_tree(&mut self, conn: &RustConnection) -> Result<Vec<Window>> {
         let root_children = conn.query_tree(self.root)?.reply()?.children;
         let mut visited: HashSet<Window> = HashSet::new();
@@ -942,6 +891,7 @@ impl Compositor {
             self.remove_window(conn, window);
         }
 
+        self.children = root_children.clone();
         Ok(root_children)
     }
 
@@ -1035,9 +985,7 @@ impl Compositor {
             buffer.in_use = false;
         }
         self.release_root_background(conn);
-        if let Some(fence) = self.client_sync_fence.take() {
-            let _ = conn.sync_destroy_fence(fence);
-        }
+        self.children.clear();
         if self.selection_owned {
             // SelectionClear means another compositor has already taken
             // ownership. Do not clear its selection while shutting ourselves
@@ -1048,11 +996,7 @@ impl Compositor {
                 .and_then(|cookie| cookie.reply().ok())
                 .is_some_and(|reply| reply.owner == self.selection_window);
             if still_owner {
-                let _ = conn.set_selection_owner(
-                    x11rb::NONE,
-                    self.cm_atom,
-                    x11rb::CURRENT_TIME,
-                );
+                let _ = conn.set_selection_owner(x11rb::NONE, self.cm_atom, x11rb::CURRENT_TIME);
             }
             self.selection_owned = false;
         }
