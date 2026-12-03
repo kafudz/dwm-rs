@@ -2101,6 +2101,32 @@ fn power_action_at(
     })
 }
 
+/// A rounded box with an outline: `edge` colour `thickness` pixels wide around
+/// a `face` fill. `outside` is the colour behind the box, which shows through
+/// the cut corners.
+#[allow(clippy::too_many_arguments)]
+fn draw_bordered_box(
+    pixels: &mut [u32],
+    w: u32,
+    h: u32,
+    (x, y, bw, bh): (i32, i32, u32, u32),
+    thickness: u32,
+    face: u32,
+    edge: u32,
+    outside: u32,
+) {
+    FontSet::fill_rect(pixels, w, h, x, y, bw, bh, edge);
+    let t = thickness.min(bw / 2).min(bh / 2);
+    if bw > 2 * t && bh > 2 * t {
+        let (ix, iy) = (x + t as i32, y + t as i32);
+        let (iw, ih) = (bw - 2 * t, bh - 2 * t);
+        FontSet::fill_rect(pixels, w, h, ix, iy, iw, ih, face);
+        // The inner corners fade into the outline instead of the background.
+        round_corners(pixels, w, h, ix, iy, iw, ih, edge);
+    }
+    round_corners(pixels, w, h, x, y, bw, bh, outside);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     conn: &RustConnection,
@@ -2131,6 +2157,9 @@ fn draw(
     let action_bg = mix(bg, colors.norm_fg, 0.09);
     let empty = mix(bg, colors.norm_fg, 0.22);
     let bright_fill = mix(accent, colors.sel_fg, 0.5);
+    // Outline of the buttons and switches, so they read as controls.
+    let control_edge = mix(bg, colors.norm_fg, 0.4);
+    let edge_px = ui_px(1).max(1);
     let (w, h) = (m.width, m.height);
 
     let mut pixels = vec![bg; w as usize * h as usize];
@@ -2241,8 +2270,17 @@ fn draw(
                 } else {
                     action_bg
                 };
-                FontSet::fill_rect(&mut pixels, w, h, bx, by, bw, bh, button_bg);
-                round_corners(&mut pixels, w, h, bx, by, bw, bh, bg);
+                let button_edge = if active { DANGER } else { control_edge };
+                draw_bordered_box(
+                    &mut pixels,
+                    w,
+                    h,
+                    (bx, by, bw, bh),
+                    edge_px,
+                    button_bg,
+                    button_edge,
+                    bg,
+                );
                 let fg = if active { 0x00ff_ffff } else { colors.sel_fg };
                 let label = if active { "Confirm?" } else { action.label() };
                 let icon_w = font.text_width(action.icon());
@@ -2352,8 +2390,17 @@ fn draw(
             } else {
                 mix(bg, colors.norm_fg, 0.3)
             };
-            FontSet::fill_rect(&mut pixels, w, h, sx, sy, switch_w, switch_h, track);
-            round_corners(&mut pixels, w, h, sx, sy, switch_w, switch_h, bg);
+            let switch_edge = if on { bright_fill } else { control_edge };
+            draw_bordered_box(
+                &mut pixels,
+                w,
+                h,
+                (sx, sy, switch_w, switch_h),
+                edge_px,
+                track,
+                switch_edge,
+                bg,
+            );
             let inset = ui_px(3).max(1);
             let knob = switch_h.saturating_sub(inset * 2).max(1);
             let kx = if on {
@@ -3782,5 +3829,46 @@ mod process_tests {
         .expect_err("unbounded command output should be rejected");
 
         assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn bordered_box_has_an_outline_a_face_and_cut_corners() {
+        const BG: u32 = 0x0010_1010;
+        const EDGE: u32 = 0x00aa_aaaa;
+        const FACE: u32 = 0x0033_3333;
+        let (w, h) = (24u32, 20u32);
+        let mut px = vec![BG; (w * h) as usize];
+        draw_bordered_box(&mut px, w, h, (2, 2, 20, 16), 1, FACE, EDGE, BG);
+        let at = |x: u32, y: u32| px[(y * w + x) as usize];
+        // Outline on all four sides, face inside, background outside.
+        assert_eq!(at(12, 2), EDGE, "top edge");
+        assert_eq!(at(12, 17), EDGE, "bottom edge");
+        assert_eq!(at(2, 10), EDGE, "left edge");
+        assert_eq!(at(21, 10), EDGE, "right edge");
+        assert_eq!(at(12, 10), FACE, "face");
+        assert_eq!(at(1, 10), BG, "outside left");
+        assert_eq!(at(12, 1), BG, "outside above");
+        // The outer corner pixel is cut to the background.
+        assert_eq!(at(2, 2), BG, "corner");
+        // The face does not reach the outline.
+        assert_eq!(at(3, 3), EDGE, "inner corner blends into the outline");
+        // A thicker outline grows inward.
+        let mut px = vec![BG; (w * h) as usize];
+        draw_bordered_box(&mut px, w, h, (2, 2, 20, 16), 2, FACE, EDGE, BG);
+        assert_eq!(px[(3 * w + 12) as usize], EDGE);
+        assert_eq!(px[(4 * w + 12) as usize], FACE);
+    }
+
+    #[test]
+    fn bordered_box_survives_tiny_sizes() {
+        let (w, h) = (8u32, 8u32);
+        let mut px = vec![0u32; (w * h) as usize];
+        // Thicker than the box: everything becomes outline, nothing panics.
+        draw_bordered_box(&mut px, w, h, (1, 1, 3, 3), 5, 1, 2, 0);
+        draw_bordered_box(&mut px, w, h, (6, 6, 5, 5), 1, 1, 2, 0);
+        draw_bordered_box(&mut px, w, h, (-3, -3, 4, 4), 1, 1, 2, 0);
+        // A 3 px box has a 1 px outline around a single face pixel.
+        assert_eq!(px[(w + 1) as usize], 2);
+        assert_eq!(px[(2 * w + 2) as usize], 1);
     }
 }
