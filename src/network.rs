@@ -3714,7 +3714,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
 
 #[cfg(test)]
 mod process_tests {
-    use super::output_with_timeout;
+    use super::{draw_bordered_box, output_with_timeout};
     use std::io::ErrorKind;
     use std::process::Command;
     use std::time::Duration;
