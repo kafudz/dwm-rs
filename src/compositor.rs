@@ -48,7 +48,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::present;
 
-/// X Present protocol bit for PresentOptionCopy.
+/// X Present protocol bit for PresentOptionCopy, used only by the
+/// `DWM_PRESENT_FORCE_COPY` diagnostic switch.
 const PRESENT_OPTION_COPY: u32 = 1 << 1;
 
 /// One full-screen render target. Present keeps the pixmap busy until the
@@ -106,12 +107,14 @@ pub struct Compositor {
     /// The window tree changed and has to be re-scanned before rendering.
     sync_needed: bool,
     serial: u32,
-    /// Last MSC reported by Present. Frames are scheduled against this
-    /// presentation clock to pace submissions to the display refresh cycle.
-    last_msc: u64,
     msc_ready: bool,
     /// At most one frame is queued at a time to avoid stale frames building up.
     pending_serial: Option<u32>,
+    /// Set after warning once that the server downgraded a requested flip to a
+    /// copy, which is the path that tears.
+    copy_fallback_warned: bool,
+    /// Diagnostic override: ask Present for a copy instead of a flip.
+    force_copy: bool,
     /// New root size reported by ConfigureNotify, applied once both back
     /// buffers are idle. Avoids a geometry round trip on every frame.
     pending_size: Option<(u16, u16)>,
@@ -205,6 +208,8 @@ impl Compositor {
             return Err(anyhow!("another compositor is already running"));
         }
 
+        let force_copy = env_flag("DWM_PRESENT_FORCE_COPY");
+
         let mut comp = Self {
             root,
             depth: geom.depth,
@@ -219,9 +224,10 @@ impl Compositor {
             dirty: true,
             sync_needed: true,
             serial: 0,
-            last_msc: 0,
             msc_ready: false,
             pending_serial: None,
+            copy_fallback_warned: false,
+            force_copy,
             pending_size: None,
             children: Vec::new(),
             buffers: [
@@ -338,11 +344,16 @@ impl Compositor {
         // reserved for this bootstrap notification; rendered frames use 1+.
         conn.present_notify_msc(self.overlay, 0, 0, 0, 0)?.check()?;
 
-        // The safe default is Present's synchronized copy, which updates the
-        // overlay during the vertical blank. Page flipping is opt-in because
-        // on some drivers it tears the top edge of the scan-out frame.
-        if env_flag("DWM_PRESENT_ALLOW_FLIP") {
-            tracing::info!("Present page flipping enabled by DWM_PRESENT_ALLOW_FLIP");
+        // Present is asked for flip whenever the driver allows it. A driver
+        // page flip swaps the scan-out buffer at the vertical blank and is the
+        // only path that is guaranteed tear-free. Present falls back to a
+        // synchronized copy on its own when a flip is not possible. The
+        // synchronized copy updates the scan-out buffer in place during the
+        // blank, which cannot cover the whole frame in time and therefore
+        // tears near the top of the screen; it exists only as a fallback and
+        // as the `DWM_PRESENT_FORCE_COPY` diagnostic.
+        if self.force_copy {
+            tracing::info!("Present copy mode forced by DWM_PRESENT_FORCE_COPY");
         }
 
         // From here on the screen is blank until the first frame is presented,
@@ -527,13 +538,29 @@ impl Compositor {
                 }
             }
             Event::PresentCompleteNotify(e) => {
-                self.last_msc = self.last_msc.max(e.msc);
                 if e.serial == 0 {
                     // Initial NotifyMSC response: we now know the server's
                     // presentation clock and can schedule the first frame.
                     self.msc_ready = true;
                 } else {
                     if e.kind == present_proto::CompleteKind::PIXMAP {
+                        if matches!(
+                            e.mode,
+                            present_proto::CompleteMode::COPY
+                                | present_proto::CompleteMode::SUBOPTIMAL_COPY
+                        ) && !self.force_copy
+                            && !self.copy_fallback_warned
+                        {
+                            // A requested flip was downgraded. The copy path
+                            // updates the scan-out buffer in place and can
+                            // tear, so surface the reason once instead of
+                            // leaving the user with unexplained tearing.
+                            self.copy_fallback_warned = true;
+                            tracing::warn!(
+                                mode = ?e.mode,
+                                "Present could not flip; frames are being copied and may tear"
+                            );
+                        }
                         tracing::debug!(
                             serial = e.serial,
                             msc = e.msc,
@@ -568,6 +595,14 @@ impl Compositor {
                 }
             }
             Event::ConfigureNotify(e) => {
+                // ICCCM synthetic ConfigureNotify events are sent by the WM to
+                // its clients and always carry `above_sibling = None`. They do
+                // not describe a real restack, so treating one as "move to the
+                // bottom" would drop a window behind its neighbours the moment
+                // a drag ends.
+                if event.sent_event() {
+                    return;
+                }
                 if e.window == self.root {
                     // The overlay is resized by the server; only the back
                     // buffers have to follow, and only once they are idle.
@@ -808,17 +843,18 @@ impl Compositor {
         }
 
         self.serial = self.serial.wrapping_add(1).max(1);
-        // Submit against the next eligible refresh. Synchronized copy is the
-        // default: the server updates the overlay during the vertical blank
-        // without depending on a driver page flip, which is what produced the
-        // top-edge tearing on this machine. Page flipping is opt-in. Async
-        // presentation is never enabled. IdleNotify remains the only signal
-        // that permits buffer reuse.
-        let target_msc = self.last_msc.saturating_add(1);
-        let options = if env_flag("DWM_PRESENT_ALLOW_FLIP") {
-            0
-        } else {
+        // `target_msc = 0` and `divisor = 0` ask Present for the next vertical
+        // blank, calculated by the server from its own current clock. Passing
+        // an absolute MSC derived from the last completion is subtly wrong:
+        // by the time the request is processed a vblank may already have
+        // elapsed, and Present must then re-target the request. Letting the
+        // server pick keeps the request unambiguously in the future so it is
+        // executed as a page flip instead of being downgraded to a copy.
+        // Empty options allow a flip; async presentation is never requested.
+        let options = if self.force_copy {
             PRESENT_OPTION_COPY
+        } else {
+            0
         };
         present::present_pixmap(
             conn,
@@ -826,7 +862,7 @@ impl Compositor {
             self.buffers[buffer_idx].pixmap,
             self.serial,
             options,
-            target_msc,
+            0,
         )?;
         self.pending_serial = Some(self.serial);
         self.buffers[buffer_idx].serial = self.serial;

@@ -10,29 +10,34 @@ option.
 The compositor now:
 
 - subscribes to Present `CompleteNotify` and `IdleNotify`;
-- obtains an initial MSC notification and paces later submissions against that
-  presentation clock;
+- obtains an initial MSC notification before the first frame;
 - allows at most one outstanding Present request, avoiding a queue of stale
   frames;
+- asks Present for the next vertical blank with `target_msc = 0` and an empty
+  option mask. The server calculates the target from its own current clock, so
+  the request is always in the future and is executed as a driver page flip
+  rather than being downgraded to an in-place copy;
 - paces interactive move/resize from Present completion rather than a
   wall-clock sleep. Applying the next geometry immediately after a frame
-  completes keeps the next request a full refresh away from the vblank instead
-  of drifting toward it, where the server can fall back to an unsynchronized
-  copy;
+  completes keeps submissions on the refresh cadence instead of drifting
+  relative to the vblank;
 - waits for `IdleNotify` before reusing a submitted pixmap;
-- forces `PresentOption::COPY` by default, so the server performs a synchronized
-  copy into the overlay at the vertical blank instead of a driver page flip
-  (page flipping was the tearing path on i915/modesetting and is now opt-in via
-  `DWM_PRESENT_ALLOW_FLIP=1`);
+- keeps page flipping enabled by default. A flip swaps the scan-out buffer
+  atomically at the vertical blank, which is the only presentation mode that is
+  guaranteed tear-free. Present still falls back to a synchronized copy when
+  the driver cannot flip a given pixmap;
+- offers `DWM_PRESENT_FORCE_COPY=1` to force `PresentOption::COPY` for
+  diagnostics. A full-screen copy has to finish inside the vertical blank;
+  when it does not, the scan-out catches up with the copy and the seam appears
+  near the top of the screen;
 - caches the root child list and screen geometry from structure events, so a
   normal frame paints without `QueryTree` or `GetGeometry` round trips;
 - does not block on a per-frame X Sync fence. That fence only ordered this
   client's own requests, not other clients' GPU rendering, so it added latency
   without preventing mid-update sampling.
 
-Tear-free presentation still depends on the X server and driver implementing the
-synchronized copy correctly. Composition itself guarantees that a frame is
-complete before it is handed to Present.
+Tear-free presentation still depends on the X server and driver. Composition
+itself guarantees that a frame is complete before it is handed to Present.
 
 ## Test
 
@@ -45,4 +50,6 @@ cargo build --release
 
 Then test fast window movement, a video with a fast-moving vertical edge, text
 scrolling, resizing, workspace switching, and multi-monitor operation. Compare
-with the compositor disabled to isolate X server/driver-specific behavior.
+with the compositor disabled to isolate X server/driver-specific behavior. If a
+seam remains, `DWM_PRESENT_FORCE_COPY=1` isolates the copy fallback from the
+flip path.
