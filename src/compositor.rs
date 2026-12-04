@@ -602,7 +602,7 @@ impl Compositor {
             if self.fences {
                 if let Ok(id) = conn.generate_id() {
                     if conn
-                        .sync_create_fence(pixmap, false)
+                        .sync_create_fence(pixmap, id, false)
                         .map(|cookie| cookie.check().is_ok())
                         .unwrap_or(false)
                     {
