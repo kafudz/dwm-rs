@@ -17,15 +17,15 @@
 //!    embedded tray icons, for example).
 //! 3. Paint the root background and every visible window into one of two
 //!    full-screen back buffers with `Render`.
-//! 4. Order that rendering before presentation with a Sync fence, then hand
-//!    the buffer to Present, synchronized to the next vertical blank.
+//! 4. Order that rendering before presentation, then hand the buffer to
+//!    Present, synchronized to the next vertical blank.
 //!
 //! Two invariants are load-bearing and must not be relaxed:
 //!
 //! * Render requests only QUEUE GPU work. Both a page flip and a Present copy
 //!   read the buffer at the vertical blank, so rendering must be fenced ahead
-//!   of them in BOTH paths. Skipping the fence in copy mode is what produced a
-//!   torn seam near the top of the screen.
+//!   of them in BOTH paths. Skipping the barrier in copy mode is what produced
+//!   a torn seam near the top of the screen.
 //! * A submitted pixmap belongs to the server until `PresentIdleNotify`.
 //!   `CompleteNotify` is NOT that signal; releasing a buffer on completion let
 //!   the next frame's background pass overwrite pixels a copy was still
@@ -890,7 +890,9 @@ impl Compositor {
         self.dirty = true;
     }
 
-    /// Feed one X event to the compositor.
+    /// Feed one X event to the compositor. Call this exactly once per event:
+    /// the grab loops observe events themselves and must hand them to the
+    /// policy-only dispatcher afterwards, not back through `dispatch`.
     pub fn observe(&mut self, conn: &RustConnection, event: &Event) {
         if !self.active {
             return;
