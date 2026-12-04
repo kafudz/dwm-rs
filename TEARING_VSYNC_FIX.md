@@ -101,3 +101,16 @@ running.
   rectangles, so no damaged pixel is lost.
 - Border colour changes (focus in/out) produce no Damage event. The WM now
   tells the compositor to repaint that window.
+
+## Artifact fix: keep the old window image while a resize settles
+
+When a window is resized (dragging a tiled window out into floating mode makes
+the others re-tile), the compositor used to free the window's image and name a
+fresh one. That fresh pixmap is blank until the client repaints, so the
+wallpaper (or garbage) showed through the window, most visibly for transparent
+terminals. It also composited the window at its new size from the old pixmap,
+which left black or transparent bands.
+
+Now the previous image stays on screen until the client repaints (a Damage
+event) or 150 ms have passed, and every window is drawn at the exact size of
+its pixmap, which is read back from the server when it is named.

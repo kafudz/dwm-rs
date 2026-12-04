@@ -26,6 +26,7 @@
 //! compositor stays disabled and dwm keeps its normal direct-rendering path.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use x11rb::connection::{Connection, RequestConnection};
@@ -54,6 +55,12 @@ use crate::present;
 /// X Present protocol bit for PresentOptionCopy, used only by the
 /// `DWM_PRESENT_FORCE_COPY` diagnostic switch.
 const PRESENT_OPTION_COPY: u32 = 1 << 1;
+
+/// After a window is resized its previous image stays on screen until the
+/// client repaints at the new size, or this long has passed. The freshly named
+/// pixmap of a resized window is blank, and showing it flashes the wallpaper
+/// (or garbage) through the window for transparent and slow-to-repaint clients.
+const RESIZE_REPAINT_GRACE: Duration = Duration::from_millis(150);
 
 /// Axis-aligned rectangle in root coordinates, stored as two corners so that
 /// unions and clipping are plain min/max arithmetic.
@@ -180,6 +187,14 @@ struct WindowEntry {
     picture: Option<Picture>,
     format: Pictformat,
     depth: u8,
+    /// Outer size (border included) of the pixmap behind `picture`. It can
+    /// differ from the window's current size while a resize is settling.
+    surface_w: u16,
+    surface_h: u16,
+    /// Set when the window was resized but its old image is still shown.
+    stale_since: Option<Instant>,
+    /// The client painted something after the resize.
+    repainted: bool,
     /// Outer top-left corner in root coordinates, as reported by X.
     x: i16,
     y: i16,
@@ -758,7 +773,7 @@ impl Compositor {
     /// before the next `NameWindowPixmap` on the same connection.
     pub fn resize_window(
         &mut self,
-        conn: &RustConnection,
+        _conn: &RustConnection,
         window: Window,
         w: u16,
         h: u16,
@@ -773,7 +788,7 @@ impl Compositor {
                 entry.w = w;
                 entry.h = h;
                 entry.bw = bw;
-                release_surface(conn, entry);
+                mark_resized(entry);
                 let new = entry.outer_area();
                 self.add_damage(old.union(new));
             }
@@ -914,7 +929,7 @@ impl Compositor {
                     entry.h = e.height;
                     entry.bw = e.border_width;
                     if resized {
-                        release_surface(conn, entry);
+                        mark_resized(entry);
                     }
                 }
                 if tracked {
@@ -1003,6 +1018,14 @@ impl Compositor {
             self.damage_everything();
             return;
         };
+        let top = if self.windows.contains_key(&window) {
+            Some(window)
+        } else {
+            self.top_level.get(&window).copied()
+        };
+        if let Some(entry) = top.and_then(|top| self.windows.get_mut(&top)) {
+            entry.repainted = true;
+        }
         if let Some(entry) = self.windows.get(&window) {
             // Damage areas are relative to the window interior.
             let origin_x = i32::from(entry.x) + i32::from(entry.bw);
@@ -1171,6 +1194,8 @@ impl Compositor {
         }
 
         let mut missing_surface = false;
+        let mut waiting_for_repaint = false;
+        let mut stale_areas: Vec<Area> = Vec::new();
         for &window in &children {
             if window == self.overlay || window == self.selection_window {
                 continue;
@@ -1181,6 +1206,20 @@ impl Compositor {
             if !region.intersects(entry.outer_area()) {
                 continue;
             }
+            if entry.stale_since.is_some() {
+                let settled = entry.repainted
+                    || entry
+                        .stale_since
+                        .is_some_and(|since| since.elapsed() >= RESIZE_REPAINT_GRACE);
+                if settled {
+                    release_surface(conn, entry);
+                } else {
+                    // Keep cycling frames until the client repaints or the
+                    // grace period ends.
+                    waiting_for_repaint = true;
+                    stale_areas.push(entry.outer_area());
+                }
+            }
             if entry.picture.is_none() && create_surface(conn, window, entry).is_err() {
                 // The window may have been unmapped or resized between the
                 // query and NameWindowPixmap. Retry on the next damage.
@@ -1190,14 +1229,13 @@ impl Compositor {
             let Some(picture) = entry.picture else {
                 continue;
             };
-            let border = u32::from(entry.bw) * 2;
-            let width = u32::from(entry.w).saturating_add(border);
-            let height = u32::from(entry.h).saturating_add(border);
+            // Draw exactly the pixmap that exists. Using the window's current
+            // size here read past a not-yet-replaced old pixmap and left black
+            // or transparent bands.
+            let (width, height) = (entry.surface_w, entry.surface_h);
             if width == 0 || height == 0 {
                 continue;
             }
-            let width = width.min(u32::from(u16::MAX)) as u16;
-            let height = height.min(u32::from(u16::MAX)) as u16;
             let op = if entry.depth == 32 {
                 PictOp::OVER
             } else {
@@ -1280,7 +1318,10 @@ impl Compositor {
         self.pending_serial = Some(self.serial);
         self.buffers[buffer_idx].serial = self.serial;
         self.buffers[buffer_idx].in_use = true;
-        self.dirty = missing_surface;
+        self.dirty = missing_surface || waiting_for_repaint;
+        for area in stale_areas {
+            self.add_damage(area);
+        }
         if missing_surface && self.copy_mode {
             // Retry the same rectangle once the surface exists.
             self.add_damage(region);
@@ -1544,6 +1585,10 @@ fn make_entry(
         picture: None,
         format,
         depth: geom.depth,
+        surface_w: 0,
+        surface_h: 0,
+        stale_since: None,
+        repainted: false,
         x: geom.x,
         y: geom.y,
         w: geom.width,
@@ -1563,9 +1608,35 @@ fn create_surface(conn: &RustConnection, window: Window, entry: &mut WindowEntry
         let _ = conn.free_pixmap(pixmap);
         return Err(err.into());
     }
+    // The named pixmap has the window's size at this moment; ask the server
+    // instead of trusting the cached geometry, which may lag behind events.
+    let (surface_w, surface_h) = conn
+        .get_geometry(pixmap)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|geom| (geom.width, geom.height))
+        .unwrap_or_else(|| {
+            let border = u32::from(entry.bw) * 2;
+            (
+                (u32::from(entry.w) + border).min(u32::from(u16::MAX)) as u16,
+                (u32::from(entry.h) + border).min(u32::from(u16::MAX)) as u16,
+            )
+        });
     entry.pixmap = Some(pixmap);
     entry.picture = Some(picture);
+    entry.surface_w = surface_w;
+    entry.surface_h = surface_h;
+    entry.stale_since = None;
+    entry.repainted = false;
     Ok(())
+}
+
+/// A resize happened: keep drawing the old image until the client repaints.
+fn mark_resized(entry: &mut WindowEntry) {
+    if entry.picture.is_some() && entry.stale_since.is_none() {
+        entry.stale_since = Some(Instant::now());
+        entry.repainted = false;
+    }
 }
 
 fn release_surface(conn: &RustConnection, entry: &mut WindowEntry) {
@@ -1575,11 +1646,50 @@ fn release_surface(conn: &RustConnection, entry: &mut WindowEntry) {
     if let Some(pixmap) = entry.pixmap.take() {
         let _ = conn.free_pixmap(pixmap);
     }
+    entry.surface_w = 0;
+    entry.surface_h = 0;
+    entry.stale_since = None;
+    entry.repainted = false;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry_with_surface(has_surface: bool) -> WindowEntry {
+        WindowEntry {
+            pixmap: has_surface.then_some(1),
+            picture: has_surface.then_some(2),
+            format: 0,
+            depth: 24,
+            surface_w: 100,
+            surface_h: 80,
+            stale_since: None,
+            repainted: false,
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 80,
+            bw: 0,
+        }
+    }
+
+    #[test]
+    fn resize_keeps_the_old_surface_until_repaint() {
+        let mut entry = entry_with_surface(true);
+        mark_resized(&mut entry);
+        assert!(entry.stale_since.is_some());
+        assert!(entry.picture.is_some());
+        assert_eq!((entry.surface_w, entry.surface_h), (100, 80));
+        // A second resize must not restart the grace period.
+        let first = entry.stale_since;
+        mark_resized(&mut entry);
+        assert_eq!(entry.stale_since, first);
+        // Nothing to keep when there was no surface yet.
+        let mut empty = entry_with_surface(false);
+        mark_resized(&mut empty);
+        assert!(empty.stale_since.is_none());
+    }
 
     #[test]
     fn area_union_clamp_and_intersection() {
