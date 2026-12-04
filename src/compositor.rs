@@ -20,6 +20,17 @@
 //! 4. Order that rendering before presentation with a Sync fence, then hand
 //!    the buffer to Present, synchronized to the next vertical blank.
 //!
+//! Two invariants are load-bearing and must not be relaxed:
+//!
+//! * Render requests only QUEUE GPU work. Both a page flip and a Present copy
+//!   read the buffer at the vertical blank, so rendering must be fenced ahead
+//!   of them in BOTH paths. Skipping the fence in copy mode is what produced a
+//!   torn seam near the top of the screen.
+//! * A submitted pixmap belongs to the server until `PresentIdleNotify`.
+//!   `CompleteNotify` is NOT that signal; releasing a buffer on completion let
+//!   the next frame's background pass overwrite pixels a copy was still
+//!   reading, which showed the wallpaper through opaque windows.
+//!
 //! The overlay window has an empty input shape, so pointer and keyboard input
 //! still reach the redirected windows underneath it. If any required
 //! extension is missing (or another compositor already owns the screen), the
@@ -53,7 +64,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::present;
 
-/// X Present protocol bit for PresentOptionCopy.
+/// X Present protocol bit for `PresentOptionCopy`.
 const PRESENT_OPTION_COPY: u32 = 1 << 1;
 
 /// Precise damage rectangles are kept up to this count. Beyond it the frame
@@ -64,6 +75,10 @@ const MAX_DAMAGE_RECTS: usize = 32;
 /// A submitted frame that never completes must not wedge the pipeline. Two
 /// seconds is far beyond any plausible vertical blank interval.
 const PENDING_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Consecutive frames abandoned because a window surface was missing. Bounded
+/// so a genuinely dead window cannot stall presentation forever.
+const MAX_HOLE_RETRIES: u8 = 3;
 
 /// Axis-aligned rectangle in root coordinates, stored as two corners so that
 /// unions and clipping are plain min/max arithmetic.
@@ -126,6 +141,16 @@ impl Area {
     }
 }
 
+/// What the accumulated damage means for the next copy-mode frame.
+enum FrameDamage {
+    /// Everything that changed is off-screen: nothing to present.
+    OffScreen,
+    /// Paint and copy exactly these rectangles.
+    Region(Area, Vec<Rectangle>),
+    /// No damage was recorded (a structural change set `dirty`): repaint all.
+    Full,
+}
+
 /// How the compositor hands frames to Present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PresentPolicy {
@@ -162,12 +187,13 @@ fn distinct_crtc_boxes(boxes: &[(i16, i16, u16, u16)]) -> usize {
 }
 
 /// One full-screen render target. Present keeps the pixmap busy until the
-/// frame has been copied or flipped and the server reports it idle.
+/// server reports it idle.
 struct Buffer {
     pixmap: Pixmap,
     picture: Picture,
     /// Sync fence on `pixmap`. Present waits on it before reading the buffer,
     /// which is what orders the Render work ahead of the copy or flip.
+    /// `NONE` when fences are unavailable; `render` then uses a readback.
     fence: Fence,
     /// Serial of the frame currently using this buffer.
     serial: u32,
@@ -247,15 +273,14 @@ pub struct Compositor {
     pending_serial: Option<u32>,
     /// When the pending frame was submitted, for the completion watchdog.
     pending_since: Option<Instant>,
-    /// Set after warning once that the server downgraded a requested flip to a
-    /// copy, which is the path that tears.
+    /// Consecutive frames abandoned because a surface could not be named.
+    hole_retries: u8,
+    /// Set after warning once that the server downgraded a requested flip.
     copy_fallback_warned: bool,
     /// Diagnostic override: ask Present for a copy instead of a flip.
     force_copy: bool,
     policy: PresentPolicy,
-    /// Frames are rendered and copied only where something changed. Used when
-    /// a page flip is impossible: a copy that covers the whole screen cannot
-    /// finish inside the vertical blank and tears, a small one can.
+    /// Frames are rendered and copied only where something changed.
     copy_mode: bool,
     /// Back buffer that holds the persistent image in copy mode.
     copy_buffer: Option<usize>,
@@ -270,14 +295,11 @@ pub struct Compositor {
     damage_rects: Vec<Area>,
     /// Too many rectangles: fall back to the bounding box.
     damage_overflow: bool,
-    /// Descendant window -> its top-level ancestor, so damage inside an
-    /// embedded child maps to the right on-screen rectangle.
+    /// Descendant window -> its top-level ancestor.
     top_level: HashMap<Window, Window>,
-    /// New root size reported by ConfigureNotify, applied once both back
-    /// buffers are idle.
+    /// New root size reported by ConfigureNotify, applied once buffers are idle.
     pending_size: Option<(u16, u16)>,
-    /// Root children in bottom-to-top stacking order, refreshed only when the
-    /// window tree actually changes instead of on every frame.
+    /// Root children in bottom-to-top stacking order.
     children: Vec<Window>,
     buffers: [Buffer; 2],
     root_background: Option<RootBackground>,
@@ -285,10 +307,7 @@ pub struct Compositor {
     /// Scratch XFixes region that receives the exact damaged parts.
     damage_parts: Region,
     root_format: Pictformat,
-    /// Top-level windows that are painted from a named pixmap.
     windows: HashMap<Window, WindowEntry>,
-    /// Damage object for every window in the tree. Paint events on descendants
-    /// matter because their pixels are part of the top-level's storage.
     watched: HashMap<Window, damage::Damage>,
     damage_index: HashMap<damage::Damage, Window>,
     visual_formats: HashMap<Visualid, Pictformat>,
@@ -387,6 +406,7 @@ impl Compositor {
             msc_ready: false,
             pending_serial: None,
             pending_since: None,
+            hole_retries: 0,
             copy_fallback_warned: false,
             force_copy,
             policy: PresentPolicy::from_env(),
@@ -516,7 +536,7 @@ impl Compositor {
         // Fences let the SERVER wait for our rendering to finish before it
         // copies or flips. Without them the only way to order GPU work ahead
         // of Present is a blocking readback, and skipping that ordering is
-        // what produces a torn frame.
+        // what produces a torn frame. Fences need Sync 3.1.
         self.fences = matches!(
             conn.extension_information(sync::X11_EXTENSION_NAME),
             Ok(Some(_))
@@ -544,9 +564,8 @@ impl Compositor {
         conn.present_select_input(
             event_id,
             self.overlay,
-            // CompleteNotify supplies the display MSC used to schedule the
-            // next frame at a future vblank. IdleNotify is the signal for
-            // reusing a submitted pixmap after a flip.
+            // CompleteNotify supplies the display MSC. IdleNotify is the ONLY
+            // safe signal for reusing a submitted pixmap.
             PresentEventMask::COMPLETE_NOTIFY | PresentEventMask::IDLE_NOTIFY,
         )?
         .check()?;
@@ -598,16 +617,20 @@ impl Compositor {
                 return Err(err.into());
             }
 
+            // The fence XID is supplied by the client:
+            //   sync_create_fence(drawable, fence, initially_triggered)
+            // It is created on the buffer pixmap so the server can order our
+            // Render work ahead of the Present copy or flip. If creation fails
+            // the buffer keeps `NONE` and `render()` falls back to the 1x1
+            // readback barrier, so correctness never depends on fences.
             let mut fence = x11rb::NONE;
             if self.fences {
                 if let Ok(id) = conn.generate_id() {
-                    if conn
+                    let created = conn
                         .sync_create_fence(pixmap, id, false)
                         .map(|cookie| cookie.check().is_ok())
-                        .unwrap_or(false)
-                    {
-                        // `sync_create_fence` takes the id from the request
-                        // order, so re-create it explicitly with `id`.
+                        .unwrap_or(false);
+                    if created {
                         fence = id;
                     }
                 }
@@ -745,24 +768,29 @@ impl Compositor {
     }
 
     /// Consume the accumulated damage, clipped to the current screen.
-    /// Returns the bounding box plus the precise rectangles to paint.
-    fn take_damage(&mut self) -> Option<(Area, Vec<Rectangle>)> {
-        let area = self.damage_area.take()?.clamp(self.width, self.height)?;
+    fn take_damage(&mut self) -> FrameDamage {
+        let Some(area) = self.damage_area.take() else {
+            self.damage_rects.clear();
+            self.damage_overflow = false;
+            return FrameDamage::Full;
+        };
+        let raw = std::mem::take(&mut self.damage_rects);
+        let overflow = std::mem::replace(&mut self.damage_overflow, false);
+        let Some(area) = area.clamp(self.width, self.height) else {
+            return FrameDamage::OffScreen;
+        };
         let mut rects = Vec::new();
-        if !self.damage_overflow {
-            for candidate in self.damage_rects.drain(..) {
+        if !overflow {
+            for candidate in raw {
                 if let Some(clamped) = candidate.clamp(self.width, self.height) {
                     rects.push(clamped.rectangle());
                 }
             }
-        } else {
-            self.damage_rects.clear();
         }
-        self.damage_overflow = false;
         if rects.is_empty() {
             rects.push(area.rectangle());
         }
-        Some((area, rects))
+        FrameDamage::Region(area, rects)
     }
 
     /// Damage the on-screen rectangle of a top-level window, or everything
@@ -802,10 +830,6 @@ impl Compositor {
     }
 
     /// True when another frame can be submitted without waiting for Present.
-    ///
-    /// Interactive move/resize uses this to apply a new geometry only after
-    /// the previous frame completed, which keeps every request a full refresh
-    /// away from the vblank instead of drifting toward it.
     pub fn ready(&self) -> bool {
         self.active
             && self.msc_ready
@@ -824,9 +848,7 @@ impl Compositor {
         }
     }
 
-    /// Update the cached position of a window that the WM just moved. Doing
-    /// this immediately avoids a frame at the old position while the
-    /// ConfigureNotify is still in flight.
+    /// Update the cached position of a window that the WM just moved.
     pub fn move_window(&mut self, window: Window, x: i32, y: i32) {
         if !self.active {
             return;
@@ -842,8 +864,7 @@ impl Compositor {
     }
 
     /// Update the cached size of a window that the WM just resized and drop
-    /// the now-stale named pixmap. The configure request is already ordered
-    /// before the next `NameWindowPixmap` on the same connection.
+    /// the now-stale named pixmap.
     pub fn resize_window(
         &mut self,
         conn: &RustConnection,
@@ -869,8 +890,7 @@ impl Compositor {
         self.dirty = true;
     }
 
-    /// Feed one X event to the compositor. Events from the normal dispatch
-    /// loop and from the nested move/resize loops both end up here.
+    /// Feed one X event to the compositor.
     pub fn observe(&mut self, conn: &RustConnection, event: &Event) {
         if !self.active {
             return;
@@ -878,10 +898,9 @@ impl Compositor {
         match event {
             Event::DamageNotify(e) => {
                 if e.damage == self.root_damage || self.damage_index.contains_key(&e.damage) {
-                    // Windows parked off-screen (hidden tags, or clients that
-                    // keep animating while hidden) must not force a full
-                    // render and flip every refresh. Their damage still has to
-                    // be subtracted so the watch re-arms when they return.
+                    // Windows parked off-screen must not force a full render
+                    // every refresh. Their damage still has to be subtracted
+                    // so the watch re-arms when they return.
                     let visible = e.damage == self.root_damage
                         || self
                             .damage_index
@@ -889,12 +908,10 @@ impl Compositor {
                             .and_then(|window| self.windows.get(window))
                             .is_none_or(|entry| !entry.off_screen(self.width, self.height));
 
-                    // Clear the accumulated region so NON_EMPTY fires again on
-                    // the next paint. In copy mode the exact damaged parts are
-                    // fetched first: the event's `area` covers only what was
-                    // damaged when the event was generated, and everything a
-                    // client paints before this subtract would otherwise never
-                    // be repainted (stale blocks behind a dragged window).
+                    // In copy mode the exact damaged parts are fetched first:
+                    // the event's `area` covers only what was damaged when the
+                    // event was generated, and everything a client paints
+                    // before this subtract would otherwise never be repainted.
                     let parts = self.subtract_damage(conn, e.damage);
                     if visible {
                         match parts {
@@ -910,8 +927,8 @@ impl Compositor {
             }
             Event::PresentCompleteNotify(e) => {
                 if e.serial == 0 {
-                    // Initial NotifyMSC response: we now know the server's
-                    // presentation clock and can schedule the first frame.
+                    // Initial NotifyMSC response: the presentation clock is
+                    // known and the first frame may be scheduled.
                     self.msc_ready = true;
                 } else {
                     if e.kind == present_proto::CompleteKind::PIXMAP {
@@ -922,14 +939,12 @@ impl Compositor {
                         ) && !self.force_copy
                             && !self.copy_mode;
                         if downgraded && self.policy == PresentPolicy::Auto {
-                            // The driver refuses to flip. A full-screen copy
-                            // tears; copying only what changed does not.
                             self.enter_copy_mode("the driver downgraded a page flip to a copy");
                         } else if downgraded && !self.copy_fallback_warned {
                             self.copy_fallback_warned = true;
                             tracing::warn!(
                                 mode = ?e.mode,
-                                "Present could not flip; frames are being copied and may tear"
+                                "Present could not flip; frames are being copied"
                             );
                         }
                         tracing::debug!(
@@ -938,35 +953,8 @@ impl Compositor {
                             mode = ?e.mode,
                             "Present frame completed"
                         );
-
-                        // A copy (or a skip) is finished with the source
-                        // pixmap the moment it completes. Releasing it here
-                        // means a lost IdleNotify cannot wedge the pipeline
-                        // with both buffers permanently marked busy. A flip
-                        // still has to wait for IdleNotify: the display engine
-                        // keeps scanning out of that pixmap.
-                        if matches!(
-                            e.mode,
-                            present_proto::CompleteMode::COPY
-                                | present_proto::CompleteMode::SUBOPTIMAL_COPY
-                                | present_proto::CompleteMode::SKIP
-                        ) {
-                            for buffer in &mut self.buffers {
-                                if buffer.serial == e.serial && buffer.pixmap != x11rb::NONE {
-                                    buffer.in_use = false;
-                                }
-                            }
-                        }
-
                         if e.mode == present_proto::CompleteMode::SKIP {
-                            // A skipped Present request did not update the
-                            // overlay. Re-render the latest state instead of
-                            // leaving the previously displayed frame visible.
                             self.dirty = true;
-                            tracing::warn!(
-                                serial = e.serial,
-                                "Present skipped a frame; scheduling a fresh frame"
-                            );
                         }
                     }
                     if self.pending_serial == Some(e.serial) {
@@ -974,11 +962,14 @@ impl Compositor {
                         self.pending_since = None;
                     }
                 }
+                // NOTE: never clear `buffer.in_use` here. CompleteNotify does
+                // not mean the server stopped reading the source pixmap; only
+                // IdleNotify guarantees that. Releasing early let the next
+                // frame's background pass overwrite pixels a copy was still
+                // reading, which showed the wallpaper through opaque windows.
             }
             Event::PresentIdleNotify(e) => {
-                // Do not recycle a flipped pixmap on CompleteNotify: the
-                // server may still be scanning it out. IdleNotify is the
-                // protocol's explicit guarantee that it is no longer in use.
+                // The protocol's explicit guarantee that the pixmap is free.
                 for buffer in &mut self.buffers {
                     if buffer.pixmap == e.pixmap {
                         buffer.in_use = false;
@@ -988,18 +979,13 @@ impl Compositor {
             Event::ConfigureNotify(e) => {
                 // ICCCM synthetic ConfigureNotify events are sent by the WM to
                 // its clients and always carry `above_sibling = None`. They do
-                // not describe a real restack, so treating one as "move to the
-                // bottom" would drop a window behind its neighbours the moment
-                // a drag ends.
+                // not describe a real restack.
                 if event.sent_event() {
                     return;
                 }
                 if e.window == self.root {
-                    // The overlay is resized by the server; only the back
-                    // buffers have to follow, and only once they are idle.
                     self.pending_size = Some((e.width, e.height));
                     self.damage_everything();
-                    // A hot-plugged monitor can make flipping impossible.
                     self.choose_present_mode(conn);
                     return;
                 }
@@ -1023,8 +1009,6 @@ impl Compositor {
                     }
                 }
                 if tracked {
-                    // `above` carries the current sibling order, so restacking
-                    // is applied without another QueryTree round trip.
                     self.restack_child(e.window, e.above_sibling);
                     self.damage_window(e.window);
                 }
@@ -1069,7 +1053,7 @@ impl Compositor {
                 }
             }
             // A CRTC change can alter whether a page flip is possible even
-            // when the root window size does not change (mirroring, cloning).
+            // when the root size does not change (mirroring, cloning).
             Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
                 self.choose_present_mode(conn);
                 self.sync_needed = true;
@@ -1111,7 +1095,6 @@ impl Compositor {
     /// Translate a Damage report into root coordinates and accumulate it.
     fn record_damage(&mut self, damage: damage::Damage, area: Rectangle) {
         let Some(&window) = self.damage_index.get(&damage) else {
-            // The root's own damage carries no usable offset.
             self.damage_everything();
             return;
         };
@@ -1127,8 +1110,6 @@ impl Compositor {
             );
             self.add_damage(area);
         } else if let Some(top) = self.top_level.get(&window).copied() {
-            // A descendant (an embedded tray icon, say): repaint the whole
-            // top-level, whose storage contains it.
             self.damage_window(top);
         } else {
             self.damage_everything();
@@ -1136,11 +1117,9 @@ impl Compositor {
     }
 
     /// Apply a stacking change reported by `ConfigureNotify` without asking
-    /// the server for the child list again. `children` is kept in X order,
-    /// bottom to top.
+    /// the server for the child list again.
     fn restack_child(&mut self, window: Window, above: Window) {
         let Some(position) = self.children.iter().position(|&child| child == window) else {
-            // A newly created or reparented top-level: rescan the tree.
             self.sync_needed = true;
             return;
         };
@@ -1167,8 +1146,7 @@ impl Compositor {
         }
         // A frame that never completes must not block every later frame. Only
         // the pipeline slot is released here; a pixmap still marked busy is
-        // never recycled, so this cannot hand the server a buffer it is
-        // reading.
+        // never recycled, so this cannot hand the server a buffer it reads.
         if let Some(since) = self.pending_since {
             if since.elapsed() > PENDING_FRAME_TIMEOUT {
                 tracing::warn!("Present did not complete a frame in 2 s; releasing the slot");
@@ -1188,19 +1166,14 @@ impl Compositor {
     }
 
     fn render(&mut self, conn: &RustConnection) -> Result<()> {
-        // Wait for the initial MSC notification and serialize frames so
-        // damage bursts cannot queue stale frames behind the current one.
         if !self.msc_ready || self.pending_serial.is_some() {
             return Ok(());
         }
 
         if let Some((width, height)) = self.pending_size {
             if width != self.width || height != self.height {
-                // A Present request may still be scanning/copying from either
-                // back buffer. Never free or resize those pixmaps until the
-                // server reports them idle; doing so can produce stale frames,
-                // flicker, and asynchronous BadPixmap errors during RandR
-                // changes.
+                // Never free or resize a pixmap the server may still be
+                // scanning or copying from.
                 if self.buffers.iter().any(|buffer| buffer.in_use) {
                     self.dirty = true;
                     return Ok(());
@@ -1228,20 +1201,18 @@ impl Compositor {
             self.buffers.iter().position(|buffer| !buffer.in_use)
         };
         let Some(buffer_idx) = buffer_idx else {
-            // The buffer is still being scanned out or copied. Keep `dirty`
-            // set; the idle event will trigger another attempt.
             return Ok(());
         };
 
         let full = Area::new(0, 0, u32::from(self.width), u32::from(self.height));
         let (region, rects) = if self.copy_mode {
             match self.take_damage() {
-                Some(pair) => pair,
-                None => {
-                    // Everything that changed is off-screen: nothing to present.
+                FrameDamage::OffScreen => {
                     self.dirty = false;
                     return Ok(());
                 }
+                FrameDamage::Region(area, rects) => (area, rects),
+                FrameDamage::Full => (full, vec![full.rectangle()]),
             }
         } else {
             self.damage_area = None;
@@ -1258,13 +1229,13 @@ impl Compositor {
         };
 
         let buffer_picture = self.buffers[buffer_idx].picture;
-        // The server clips every composite below to the frame's rectangles, so
-        // a small update costs a small amount of drawing and copying.
+        // Clip to the exact rectangles: a small update costs a small amount of
+        // drawing AND a small copy, which is what lets the copy finish inside
+        // the vertical blank instead of tearing.
         conn.render_set_picture_clip_rectangles(buffer_picture, 0, 0, &rects)?;
 
         match &self.root_background {
             Some(background) => {
-                // `Repeat::NORMAL` tiles wallpapers smaller than the screen.
                 // Source and destination offsets match per rectangle so the
                 // wallpaper stays aligned across partial updates.
                 for rect in &rects {
@@ -1311,8 +1282,6 @@ impl Compositor {
                 continue;
             }
             if entry.picture.is_none() && create_surface(conn, window, entry).is_err() {
-                // The window may have been unmapped or resized between the
-                // query and NameWindowPixmap. Retry on the next damage.
                 missing_surface = true;
                 continue;
             }
@@ -1348,12 +1317,25 @@ impl Compositor {
             )?;
         }
 
-        // Render requests only queue GPU work; the server does not wait for it
-        // to finish. Present reads this buffer at the next vertical blank, so
-        // without an explicit barrier an unfinished composite is copied or
-        // scanned out and the previous frame shows through as a horizontal
-        // seam. This applies to BOTH paths: a copy is a GPU blit just like a
-        // flip is a GPU scan-out, and request order alone does not order them.
+        // A window whose surface could not be named would leave the freshly
+        // painted background visible inside its rectangle. Presenting that is
+        // exactly the "wallpaper through the window" artifact, so abandon the
+        // frame and retry instead. Bounded: a window that really is gone must
+        // not block presentation forever.
+        if missing_surface && self.hole_retries < MAX_HOLE_RETRIES {
+            self.hole_retries = self.hole_retries.saturating_add(1);
+            self.sync_needed = true;
+            self.dirty = true;
+            self.add_damage(region);
+            return Ok(());
+        }
+
+        // Render requests only queue GPU work; the server does not wait for it.
+        // Present reads this buffer at the next vertical blank, so without an
+        // explicit barrier an unfinished composite is copied or scanned out and
+        // the previous frame shows through as a horizontal seam. This applies
+        // to BOTH paths: a copy is a GPU blit just like a flip is a GPU
+        // scan-out, and request order alone does not order them.
         //
         // A Sync fence is preferred: the server waits on it before touching the
         // buffer, with no client stall. Without fences, fall back to a 1x1
@@ -1371,8 +1353,6 @@ impl Compositor {
             1,
             !0,
         ) {
-            // A failed read only costs the sync; the frame is still presented,
-            // so do not tear the compositor down over it.
             if cookie.reply().is_err() {
                 tracing::debug!("could not synchronize the composited frame");
             }
@@ -1382,11 +1362,8 @@ impl Compositor {
 
         // `target_msc = 0` and `divisor = 0` ask Present for the next vertical
         // blank, calculated by the server from its own current clock. Passing
-        // an absolute MSC derived from the last completion is subtly wrong:
-        // by the time the request is processed a vblank may already have
-        // elapsed, and Present must then re-target the request. Letting the
-        // server pick keeps the request unambiguously in the future so it is
-        // executed as a page flip instead of being downgraded to a copy.
+        // an absolute MSC derived from the last completion is subtly wrong: by
+        // the time the request is processed a vblank may already have elapsed.
         let options = if self.force_copy || self.copy_mode {
             PRESENT_OPTION_COPY
         } else {
@@ -1419,25 +1396,23 @@ impl Compositor {
         .check()?;
 
         if update != x11rb::NONE {
-            // Present copied the region when it queued the request.
             let _ = conn.xfixes_destroy_region(update);
         }
 
         self.pending_serial = Some(self.serial);
         self.pending_since = Some(Instant::now());
+        self.hole_retries = 0;
         self.buffers[buffer_idx].serial = self.serial;
         self.buffers[buffer_idx].in_use = true;
         self.dirty = missing_surface;
         if missing_surface && self.copy_mode {
-            // Retry the same rectangle once the surface exists.
             self.add_damage(region);
         }
         Ok(())
     }
 
     /// Walk the whole window tree and synchronise damage watches and
-    /// top-level surfaces with it. Only runs after structure changes; ordinary
-    /// frames paint the cached child list without any round trip.
+    /// top-level surfaces with it.
     fn sync_tree(&mut self, conn: &RustConnection) -> Result<Vec<Window>> {
         let root_children = conn.query_tree(self.root)?.reply()?.children;
         let mut visited: HashSet<Window> = HashSet::new();
@@ -1606,18 +1581,19 @@ impl Compositor {
                 buffer.pixmap = x11rb::NONE;
             }
             buffer.in_use = false;
+            buffer.serial = 0;
         }
         self.copy_buffer = None;
         self.pending_serial = None;
         self.pending_since = None;
+        self.hole_retries = 0;
 
         self.release_root_background(conn);
         self.children.clear();
 
         if self.selection_owned {
-            // SelectionClear means another compositor has already taken
-            // ownership. Do not clear its selection while shutting ourselves
-            // down; only release the selection if it is still ours.
+            // SelectionClear means another compositor already took ownership.
+            // Only release the selection if it is still ours.
             let still_owner = conn
                 .get_selection_owner(self.cm_atom)
                 .ok()
