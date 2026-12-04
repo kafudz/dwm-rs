@@ -25,7 +25,7 @@
 //! * Render requests only QUEUE GPU work. Both a page flip and a Present copy
 //!   read the buffer at the vertical blank, so rendering must be fenced ahead
 //!   of them in BOTH paths. Skipping the barrier in copy mode is what produced
-//!   a torn seam near the top of the screen.
+//!   a torn seam during fast drags and video playback.
 //! * A submitted pixmap belongs to the server until `PresentIdleNotify`.
 //!   `CompleteNotify` is NOT that signal; releasing a buffer on completion let
 //!   the next frame's background pass overwrite pixels a copy was still
@@ -1378,6 +1378,9 @@ impl Compositor {
             x11rb::NONE
         };
 
+        // Issue PresentPixmap directly so `wait_fence` is actually transmitted.
+        // The `present::present_pixmap_region` helper hard-codes it to NONE,
+        // which silently discards the GPU ordering established above.
         conn.present_pixmap(
             self.overlay,
             self.buffers[buffer_idx].pixmap,
