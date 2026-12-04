@@ -91,3 +91,13 @@ real flip avoids that.
 `damage-copy` (always copy), anything else is automatic. The log line
 `Present damage-limited copy mode enabled: <reason>` tells you which mode is
 running.
+
+## Artifact fix: exact damage and border changes (copy mode)
+
+- A Damage event's `area` only covers what was damaged when the event was
+  generated; subtracting the whole damage afterwards discarded anything a
+  client painted in between, so a dragged window left stale blocks behind it.
+  Copy mode now subtracts into an XFixes region and fetches the exact
+  rectangles, so no damaged pixel is lost.
+- Border colour changes (focus in/out) produce no Damage event. The WM now
+  tells the compositor to repaint that window.

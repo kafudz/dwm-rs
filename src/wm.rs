@@ -1232,6 +1232,10 @@ impl Wm {
                         .border_pixel(opaque_border(self.config.colors.norm_border)),
                 )
                 .ok();
+            // A border colour change sends no Damage event.
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.mark_window_dirty(old_win);
+            }
         }
         if let Some(pk) = previous_key {
             // Upstream `unfocus()`: the old client goes back to click-to-focus.
@@ -1254,6 +1258,9 @@ impl Wm {
                     .border_pixel(opaque_border(self.config.colors.sel_border)),
             )
             .ok();
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.mark_window_dirty(window);
+        }
         self.conn
             .configure_window(
                 window,
@@ -1360,6 +1367,9 @@ impl Wm {
                                 .border_pixel(opaque_border(self.config.colors.norm_border)),
                         )
                         .ok();
+                    if let Some(compositor) = self.compositor.as_mut() {
+                        compositor.mark_window_dirty(window);
+                    }
                 }
                 self.grab_buttons(k, false).ok();
             }

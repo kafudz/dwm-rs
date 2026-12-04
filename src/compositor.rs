@@ -263,6 +263,8 @@ pub struct Compositor {
     buffers: [Buffer; 2],
     root_background: Option<RootBackground>,
     root_damage: damage::Damage,
+    /// Scratch XFixes region that receives the exact damaged parts.
+    damage_parts: Region,
     root_format: Pictformat,
     /// Top-level windows that are painted from a named pixmap.
     windows: HashMap<Window, WindowEntry>,
@@ -391,6 +393,7 @@ impl Compositor {
             ],
             root_background: None,
             root_damage: x11rb::NONE,
+            damage_parts: x11rb::NONE,
             root_format,
             windows: HashMap::new(),
             watched: HashMap::new(),
@@ -477,6 +480,12 @@ impl Compositor {
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .is_some();
+        if self.xfixes {
+            let parts = conn.generate_id()?;
+            if conn.xfixes_create_region(parts, &[])?.check().is_ok() {
+                self.damage_parts = parts;
+            }
+        }
         self.choose_present_mode(conn);
 
         self.load_root_background(conn);
@@ -791,12 +800,23 @@ impl Compositor {
                             .get(&e.damage)
                             .and_then(|window| self.windows.get(window))
                             .is_none_or(|entry| !entry.off_screen(self.width, self.height));
+                    // Clear the accumulated region so NON_EMPTY fires again on
+                    // the next paint. In copy mode the exact damaged parts are
+                    // fetched first: the event's `area` covers only what was
+                    // damaged when the event was generated, and everything a
+                    // client paints before this subtract would otherwise never
+                    // be repainted (stale blocks behind a dragged window).
+                    let parts = self.subtract_damage(conn, e.damage);
                     if visible {
-                        self.record_damage(e.damage, e.area);
+                        match parts {
+                            Some(rects) if !rects.is_empty() => {
+                                for rect in rects {
+                                    self.record_damage(e.damage, rect);
+                                }
+                            }
+                            _ => self.record_damage(e.damage, e.area),
+                        }
                     }
-                    // Clear the accumulated region so NON_EMPTY fires again
-                    // on the next paint.
-                    let _ = conn.damage_subtract(e.damage, x11rb::NONE, x11rb::NONE);
                 }
             }
             Event::PresentCompleteNotify(e) => {
@@ -950,6 +970,30 @@ impl Compositor {
             }
             _ => {}
         }
+    }
+
+    /// Subtract the whole accumulated damage of `damage`. In copy mode the
+    /// subtracted rectangles are returned so none of them is lost.
+    fn subtract_damage(
+        &self,
+        conn: &RustConnection,
+        damage: damage::Damage,
+    ) -> Option<Vec<Rectangle>> {
+        if self.copy_mode && self.damage_parts != x11rb::NONE && damage != self.root_damage {
+            if conn
+                .damage_subtract(damage, x11rb::NONE, self.damage_parts)
+                .is_ok()
+            {
+                return conn
+                    .xfixes_fetch_region(self.damage_parts)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .map(|reply| reply.rectangles);
+            }
+            return None;
+        }
+        let _ = conn.damage_subtract(damage, x11rb::NONE, x11rb::NONE);
+        None
     }
 
     /// Translate a Damage report into root coordinates and accumulate it.
@@ -1391,6 +1435,10 @@ impl Compositor {
         let watched: Vec<Window> = self.watched.keys().copied().collect();
         for window in watched {
             self.remove_watched(conn, window);
+        }
+        if self.damage_parts != x11rb::NONE {
+            let _ = conn.xfixes_destroy_region(self.damage_parts);
+            self.damage_parts = x11rb::NONE;
         }
         if self.root_damage != x11rb::NONE {
             let _ = conn.damage_destroy(self.root_damage);
