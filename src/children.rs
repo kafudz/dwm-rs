@@ -9,19 +9,26 @@
 //! `<defunct>`.
 //!
 //! Inherited children need a separate path. Restarting (`Alt+Shift+R`)
-//! re-executes the binary *in place*: the process ID stays the same, so every
+//! re-executes the binary in place: the process ID stays the same, so every
 //! program launched before the restart (a terminal, a browser, ...) is still a
 //! child of the new image, but the new image has no `Child` handle for it.
 //! Nobody ever waits for it, and when it exits it stays behind as a zombie
-//! (`<defunct>`) until the window manager itself exits. At startup the new
-//! image therefore looks up its existing children in `/proc` and gives each of
-//! them a waiter thread of its own. Waiting for specific PIDs (never
-//! `waitpid(-1)`) cannot steal the exit status of a child the window manager
-//! tracks itself.
+//! until the window manager itself exits. At startup the new image therefore
+//! looks up its existing children in `/proc` and gives each of them a waiter
+//! thread of its own. Waiting for specific PIDs (never `waitpid(-1)`) cannot
+//! steal the exit status of a child the window manager tracks itself.
+//!
+//! CPU discipline: the janitor is a *backstop*, not the primary reaper. Normal
+//! children are collected by their own blocked waiter within milliseconds, so
+//! the janitor only has to catch a child whose waiter thread could not be
+//! created. It therefore sweeps slowly while nothing is known to be orphaned
+//! and only speeds up when that actually happens.
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -31,14 +38,24 @@ use rustix::process::{waitpid, Pid, WaitOptions};
 /// two-megabyte stack. Keeping it small makes long-lived applications cheap.
 const REAPER_STACK: usize = 128 * 1024;
 
-/// How often the safety-net janitor looks for abandoned zombies.
-const JANITOR_INTERVAL: Duration = Duration::from_secs(5);
+/// Sweep interval while no child is known to be unwaited. The primary reapers
+/// are blocked in the kernel, so this only bounds how long a *failed* waiter
+/// spawn could leave a zombie behind, and scanning all of `/proc` is not free.
+const JANITOR_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Sweep interval once a waiter thread could not be created. Two consecutive
+/// sightings are required before reaping, so an orphan is collected in ~4 s.
+const JANITOR_FAST_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Set when a child is known to have no waiter of its own. Cleared as soon as
+/// a sweep finds no zombies at all.
+static ORPHANS_POSSIBLE: AtomicBool = AtomicBool::new(false);
 
 /// Parse `/proc/<pid>/stat` into `(pid, parent_pid)`.
 ///
 /// The format is `pid (comm) state ppid ...`. `comm` is the program name and
 /// may itself contain spaces and parentheses, so the fields after it are found
-/// by splitting at the *last* `)`.
+/// by splitting at the **last** `)`.
 pub fn parse_stat(stat: &str) -> Option<(u32, u32)> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
@@ -52,9 +69,16 @@ pub fn parse_stat(stat: &str) -> Option<(u32, u32)> {
     Some((pid, ppid))
 }
 
-/// Parse the state and parent PID out of `/proc/<pid>/stat`.
+/// Parse the state character and parent PID out of `/proc/<pid>/stat`.
+///
+/// Uses the same `comm`-aware split as [`parse_stat`]; validating both
+/// delimiters keeps a truncated or malformed line from yielding a bogus parent.
 fn parse_state_and_parent(stat: &str) -> Option<(char, u32)> {
+    let open = stat.find('(')?;
     let close = stat.rfind(')')?;
+    if close < open {
+        return None;
+    }
     let mut rest = stat[close + 1..].split_whitespace();
     let state = rest.next()?.chars().next()?;
     let ppid = rest.next()?.parse().ok()?;
@@ -67,6 +91,7 @@ pub fn children_of(parent: u32) -> Vec<u32> {
         return Vec::new();
     };
     let mut children = Vec::new();
+    let mut stat = String::with_capacity(256);
     for entry in dir.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -75,9 +100,9 @@ pub fn children_of(parent: u32) -> Vec<u32> {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+        if read_stat(&entry.path(), &mut stat).is_none() {
             continue;
-        };
+        }
         if let Some((pid, ppid)) = parse_stat(&stat) {
             if ppid == parent && pid != parent {
                 children.push(pid);
@@ -88,12 +113,24 @@ pub fn children_of(parent: u32) -> Vec<u32> {
     children
 }
 
+/// Read `/proc/<pid>/stat` into a reused buffer.
+///
+/// A sweep touches every process on the system; allocating a fresh `String`
+/// per entry made the janitor a steady source of allocator churn.
+fn read_stat(dir: &std::path::Path, buf: &mut String) -> Option<()> {
+    buf.clear();
+    let mut file = fs::File::open(dir.join("stat")).ok()?;
+    file.read_to_string(buf).ok()?;
+    Some(())
+}
+
 /// Process IDs of this process's children that have already exited.
 fn zombie_children_of(parent: u32) -> Vec<u32> {
     let Ok(dir) = fs::read_dir("/proc") else {
         return Vec::new();
     };
     let mut zombies = Vec::new();
+    let mut stat = String::with_capacity(256);
     for entry in dir.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -105,11 +142,14 @@ fn zombie_children_of(parent: u32) -> Vec<u32> {
         let Ok(pid) = name.parse::<u32>() else {
             continue;
         };
-        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+        if pid == parent {
             continue;
-        };
+        }
+        if read_stat(&entry.path(), &mut stat).is_none() {
+            continue;
+        }
         if let Some((state, ppid)) = parse_state_and_parent(&stat) {
-            if ppid == parent && pid != parent && state == 'Z' {
+            if ppid == parent && state == 'Z' {
                 zombies.push(pid);
             }
         }
@@ -123,6 +163,9 @@ fn zombie_children_of(parent: u32) -> Vec<u32> {
 /// must be kept alive until the kernel reports the exit. The waiter thread
 /// owns it for exactly that long. Long-running applications keep one blocked
 /// thread each; that is the price for a guaranteed, prompt reap.
+///
+/// If the thread cannot be created the child would otherwise be dropped
+/// unwaited, so the janitor is told to look for it.
 pub fn reap(mut child: Child) {
     let pid = child.id();
     let spawned = thread::Builder::new()
@@ -132,7 +175,11 @@ pub fn reap(mut child: Child) {
             let _ = child.wait();
         });
     if let Err(error) = spawned {
-        tracing::error!("could not start reaper thread for child {pid}: {error}");
+        ORPHANS_POSSIBLE.store(true, Ordering::Relaxed);
+        tracing::error!(
+            "could not start reaper thread for child {pid}: {error}; \
+             the janitor will collect it"
+        );
     }
 }
 
@@ -156,7 +203,11 @@ fn spawn_pid_reaper(pid: u32) {
         .stack_size(REAPER_STACK)
         .spawn(move || wait_for_pid(pid));
     if let Err(error) = spawned {
-        tracing::error!("could not start reaper thread for inherited child {pid}: {error}");
+        ORPHANS_POSSIBLE.store(true, Ordering::Relaxed);
+        tracing::error!(
+            "could not start reaper thread for inherited child {pid}: {error}; \
+             the janitor will collect it"
+        );
     }
 }
 
@@ -168,6 +219,9 @@ pub fn reap_inherited(pids: Vec<u32>) {
 }
 
 /// Collect a zombie without blocking. Used by the safety-net janitor.
+///
+/// `NOHANG` means a PID that has been recycled into a still-running child is
+/// left alone rather than waited on.
 fn reap_now(pid: u32) {
     let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
         return;
@@ -188,14 +242,28 @@ fn start_zombie_janitor() {
         .spawn(|| {
             let mut previous = HashSet::<u32>::new();
             loop {
-                thread::sleep(JANITOR_INTERVAL);
-                let current = zombie_children_of(std::process::id());
-                let current_set: HashSet<u32> = current.into_iter().collect();
-                for &pid in previous.intersection(&current_set) {
+                let interval = if ORPHANS_POSSIBLE.load(Ordering::Relaxed) {
+                    JANITOR_FAST_INTERVAL
+                } else {
+                    JANITOR_INTERVAL
+                };
+                thread::sleep(interval);
+
+                let zombies = zombie_children_of(std::process::id());
+                if zombies.is_empty() {
+                    // Nothing outstanding: drop the previous snapshot so a
+                    // recycled PID can never be matched against a stale one,
+                    // and return to the cheap, slow sweep.
+                    previous.clear();
+                    ORPHANS_POSSIBLE.store(false, Ordering::Relaxed);
+                    continue;
+                }
+                let current: HashSet<u32> = zombies.into_iter().collect();
+                for &pid in previous.intersection(&current) {
                     tracing::warn!("reaping abandoned zombie child {pid}");
                     reap_now(pid);
                 }
-                previous = current_set;
+                previous = current;
             }
         });
     if let Err(error) = spawned {
@@ -239,6 +307,7 @@ mod tests {
         let stat =
             "339207 (st) Z 663 339207 339207 34817 339207 4228108 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0";
         assert_eq!(parse_stat(stat), Some((339207, 663)));
+        assert_eq!(parse_state_and_parent(stat), Some(('Z', 663)));
     }
 
     #[test]
@@ -251,6 +320,17 @@ mod tests {
         assert_eq!(parse_stat("42 (x) S"), None);
         assert_eq!(parse_stat("x (st) Z 663"), None);
         assert_eq!(parse_stat("42 (st) Z notanumber"), None);
+    }
+
+    #[test]
+    fn state_parsing_rejects_malformed_lines() {
+        // Both delimiters must be present and ordered, exactly as in
+        // `parse_stat`; a stray ')' alone must not yield a parent PID.
+        assert_eq!(parse_state_and_parent("42 st) Z 663"), None);
+        assert_eq!(parse_state_and_parent("42 )st( Z 663"), None);
+        assert_eq!(parse_state_and_parent(""), None);
+        assert_eq!(parse_state_and_parent("42 (x) Z"), None);
+        assert_eq!(parse_state_and_parent("42 (x) Z abc"), None);
     }
 
     #[test]
