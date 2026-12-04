@@ -106,6 +106,38 @@ pub fn present_pixmap(
     Ok(())
 }
 
+/// Like [`present_pixmap`], but only `update` (an XFixes region, or `NONE` for
+/// the whole pixmap) is copied to the window. A partial update can never be a
+/// page flip, so callers pass `PresentOption::Copy` with it.
+pub fn present_pixmap_region(
+    conn: &RustConnection,
+    window: Window,
+    pixmap: Pixmap,
+    serial: u32,
+    update: u32,
+    options: u32,
+    target_msc: u64,
+) -> Result<()> {
+    conn.present_pixmap(
+        window,
+        pixmap,
+        serial,
+        0,
+        update,
+        0,
+        0,
+        0,
+        0,
+        0,
+        options,
+        target_msc,
+        0,
+        0,
+        &[],
+    )?;
+    Ok(())
+}
+
 /// Mark whether this process owns an active compositor.
 ///
 /// The WM sets this as soon as its compositor is running, so its own drawing

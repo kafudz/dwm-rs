@@ -62,3 +62,32 @@ scrolling, resizing, workspace switching, and multi-monitor operation. Compare
 with the compositor disabled to isolate X server/driver-specific behavior. If a
 seam remains, `DWM_PRESENT_FORCE_COPY=1` isolates the copy fallback from the
 flip path.
+
+## Damage-limited copy mode (when a page flip is impossible)
+
+Present can page-flip a window only when that window matches one CRTC exactly
+and nothing clips it. The compositor presents to the overlay window, which
+spans the whole screen, so on a multi-monitor desktop a flip is never possible
+and every frame was a **full-screen copy**. A full-screen copy cannot finish
+inside the vertical blank, so the scan-out overtakes it and the screen tears.
+Some drivers also downgrade flips to copies on a single monitor.
+
+The compositor now switches to *copy mode* automatically when
+
+- RandR reports more than one distinct active CRTC rectangle (also re-checked
+  when the screen size changes), or
+- a completed frame reports `COPY`/`SUBOPTIMAL_COPY` although a flip was
+  requested.
+
+In copy mode it keeps one persistent back buffer, accumulates the bounding box
+of what changed (Damage events, window moves/resizes, map/unmap, bar redraws),
+repaints only that rectangle (picture clip), and presents it with
+`PresentOption::Copy` and an XFixes update region. A small update (clock tick,
+cursor, a moving window's old+new rectangles) is copied well inside the blank.
+Large updates, such as full-screen video, can still tear in this mode; only a
+real flip avoids that.
+
+`DWM_PRESENT_MODE` overrides the choice: `flip` (never switch),
+`damage-copy` (always copy), anything else is automatic. The log line
+`Present damage-limited copy mode enabled: <reason>` tells you which mode is
+running.

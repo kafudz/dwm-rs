@@ -34,11 +34,13 @@ use x11rb::protocol::damage::{self, ConnectionExt as DamageConnectionExt, Report
 use x11rb::protocol::present::{
     self as present_proto, ConnectionExt as PresentConnectionExt, EventMask as PresentEventMask,
 };
+use x11rb::protocol::randr::ConnectionExt as RandrConnectionExt;
 use x11rb::protocol::render::{
     self, Color, ConnectionExt as RenderConnectionExt, CreatePictureAux, PictOp, Pictformat,
     Picture, Repeat,
 };
 use x11rb::protocol::shape::{self, ConnectionExt as ShapeConnectionExt, SK, SO};
+use x11rb::protocol::xfixes::{ConnectionExt as XfixesConnectionExt, Region};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConnectionExt as XprotoConnectionExt,
     CreateWindowAux, EventMask, ImageFormat, MapState, Pixmap, Rectangle, Visualid, Window,
@@ -52,6 +54,102 @@ use crate::present;
 /// X Present protocol bit for PresentOptionCopy, used only by the
 /// `DWM_PRESENT_FORCE_COPY` diagnostic switch.
 const PRESENT_OPTION_COPY: u32 = 1 << 1;
+
+/// Axis-aligned rectangle in root coordinates, stored as two corners so that
+/// unions and clipping are plain min/max arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Area {
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+}
+
+impl Area {
+    fn new(x: i32, y: i32, w: u32, h: u32) -> Self {
+        let w = i32::try_from(w).unwrap_or(i32::MAX);
+        let h = i32::try_from(h).unwrap_or(i32::MAX);
+        Self {
+            x1: x,
+            y1: y,
+            x2: x.saturating_add(w),
+            y2: y.saturating_add(h),
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            x1: self.x1.min(other.x1),
+            y1: self.y1.min(other.y1),
+            x2: self.x2.max(other.x2),
+            y2: self.y2.max(other.y2),
+        }
+    }
+
+    fn intersects(self, other: Self) -> bool {
+        self.x1 < other.x2 && other.x1 < self.x2 && self.y1 < other.y2 && other.y1 < self.y2
+    }
+
+    /// Clip to the screen. `None` when nothing visible remains.
+    fn clamp(self, width: u16, height: u16) -> Option<Self> {
+        let area = Self {
+            x1: self.x1.max(0),
+            y1: self.y1.max(0),
+            x2: self.x2.min(i32::from(width)),
+            y2: self.y2.min(i32::from(height)),
+        };
+        (area.x1 < area.x2 && area.y1 < area.y2).then_some(area)
+    }
+
+    fn covers(self, width: u16, height: u16) -> bool {
+        self.x1 <= 0 && self.y1 <= 0 && self.x2 >= i32::from(width) && self.y2 >= i32::from(height)
+    }
+
+    /// Convert an already clamped area to an X rectangle.
+    fn rectangle(self) -> Rectangle {
+        Rectangle {
+            x: i16::try_from(self.x1).unwrap_or(0),
+            y: i16::try_from(self.y1).unwrap_or(0),
+            width: u16::try_from(self.x2 - self.x1).unwrap_or(u16::MAX),
+            height: u16::try_from(self.y2 - self.y1).unwrap_or(u16::MAX),
+        }
+    }
+}
+
+/// How the compositor hands frames to Present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentPolicy {
+    /// Page flip while the driver allows it; switch to damage-limited copies
+    /// when a flip is impossible or was downgraded.
+    Auto,
+    /// Always request page flips (the previous behaviour).
+    Flip,
+    /// Always use damage-limited copies.
+    DamageCopy,
+}
+
+impl PresentPolicy {
+    fn from_env() -> Self {
+        match std::env::var("DWM_PRESENT_MODE")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Ok("flip") => Self::Flip,
+            Ok("damage-copy") | Ok("copy") => Self::DamageCopy,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Number of distinct active CRTC rectangles. Present can page-flip a window
+/// only when it matches one CRTC exactly; the overlay spans the whole screen,
+/// so more than one distinct rectangle means a flip is never possible.
+fn distinct_crtc_boxes(boxes: &[(i16, i16, u16, u16)]) -> usize {
+    let mut unique: Vec<(i16, i16, u16, u16)> = boxes.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    unique.len()
+}
 
 /// One full-screen render target. Present keeps the pixmap busy until the
 /// frame has been copied at the next vertical blank.
@@ -92,6 +190,17 @@ struct WindowEntry {
 }
 
 impl WindowEntry {
+    /// Outer rectangle (border included) in root coordinates.
+    fn outer_area(&self) -> Area {
+        let border = u32::from(self.bw) * 2;
+        Area::new(
+            i32::from(self.x),
+            i32::from(self.y),
+            u32::from(self.w) + border,
+            u32::from(self.h) + border,
+        )
+    }
+
     /// True when the whole outer rectangle lies outside the screen. Damage
     /// from such a window cannot change any visible pixel.
     fn off_screen(&self, width: u16, height: u16) -> bool {
@@ -129,6 +238,22 @@ pub struct Compositor {
     copy_fallback_warned: bool,
     /// Diagnostic override: ask Present for a copy instead of a flip.
     force_copy: bool,
+    policy: PresentPolicy,
+    /// Frames are rendered and copied only where something changed. Used when
+    /// a page flip is impossible: a copy that covers the whole screen cannot
+    /// finish inside the vertical blank and tears, a small one can.
+    copy_mode: bool,
+    /// Back buffer that holds the persistent image in copy mode. Chosen as the
+    /// first free buffer, because a buffer that was just page-flipped stays
+    /// busy until something else is displayed.
+    copy_buffer: Option<usize>,
+    /// XFixes is available, so partial update regions can be sent to Present.
+    xfixes: bool,
+    /// Bounding box of everything that changed since the last frame.
+    damage_area: Option<Area>,
+    /// Descendant window -> its top-level ancestor, so damage inside an
+    /// embedded child maps to the right on-screen rectangle.
+    top_level: HashMap<Window, Window>,
     /// New root size reported by ConfigureNotify, applied once both back
     /// buffers are idle. Avoids a geometry round trip on every frame.
     pending_size: Option<(u16, u16)>,
@@ -242,6 +367,12 @@ impl Compositor {
             pending_serial: None,
             copy_fallback_warned: false,
             force_copy,
+            policy: PresentPolicy::from_env(),
+            copy_mode: false,
+            copy_buffer: None,
+            xfixes: false,
+            damage_area: None,
+            top_level: HashMap::new(),
             pending_size: None,
             children: Vec::new(),
             buffers: [
@@ -336,6 +467,18 @@ impl Compositor {
             return Err(anyhow!("another compositor took the screen selection"));
         }
 
+        // Partial update regions need XFixes. It is optional: without it the
+        // copy path still works, only with full-screen updates.
+        self.xfixes = matches!(
+            conn.extension_information(x11rb::protocol::xfixes::X11_EXTENSION_NAME),
+            Ok(Some(_))
+        ) && conn
+            .xfixes_query_version(5, 0)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some();
+        self.choose_present_mode(conn);
+
         self.load_root_background(conn);
         self.create_buffers(conn)?;
 
@@ -390,6 +533,7 @@ impl Compositor {
                 buffer.pixmap = x11rb::NONE;
             }
             buffer.in_use = false;
+            self.copy_buffer = None;
 
             let pixmap = conn.generate_id()?;
             conn.create_pixmap(self.depth, pixmap, self.root, self.width, self.height)?
@@ -478,6 +622,88 @@ impl Compositor {
         self.active
     }
 
+    /// Pick flip or damage-limited copy from the policy and the CRTC layout.
+    fn choose_present_mode(&mut self, conn: &RustConnection) {
+        match self.policy {
+            PresentPolicy::Flip => {}
+            PresentPolicy::DamageCopy => self.enter_copy_mode("DWM_PRESENT_MODE requested it"),
+            PresentPolicy::Auto => {
+                if active_crtc_boxes(conn, self.root)
+                    .is_some_and(|boxes| distinct_crtc_boxes(&boxes) > 1)
+                {
+                    self.enter_copy_mode("the screen spans several CRTCs, so a flip is impossible");
+                }
+            }
+        }
+    }
+
+    fn enter_copy_mode(&mut self, reason: &str) {
+        if self.copy_mode {
+            return;
+        }
+        self.copy_mode = true;
+        self.copy_buffer = None;
+        // The copy buffer must hold a complete image before partial updates
+        // make sense, so the first copy-mode frame repaints everything.
+        self.damage_area = Some(Area::new(
+            0,
+            0,
+            u32::from(self.width),
+            u32::from(self.height),
+        ));
+        self.dirty = true;
+        tracing::info!("Present damage-limited copy mode enabled: {reason}");
+    }
+
+    /// Record that `area` (root coordinates) changed.
+    fn add_damage(&mut self, area: Area) {
+        self.damage_area = Some(match self.damage_area {
+            Some(current) => current.union(area),
+            None => area,
+        });
+        self.dirty = true;
+    }
+
+    fn damage_everything(&mut self) {
+        self.add_damage(Area::new(
+            0,
+            0,
+            u32::from(self.width),
+            u32::from(self.height),
+        ));
+    }
+
+    /// Damage the on-screen rectangle of a top-level window, or everything
+    /// when the window is not tracked.
+    fn damage_window(&mut self, window: Window) {
+        match self.windows.get(&window).map(WindowEntry::outer_area) {
+            Some(area) => self.add_damage(area),
+            None => self.damage_everything(),
+        }
+    }
+
+    /// The WM redrew `window` (a bar): repaint just that window.
+    pub fn mark_window_dirty(&mut self, window: Window) {
+        if self.active {
+            self.damage_window(window);
+        }
+    }
+
+    /// Build an XFixes region for a Present update, or `NONE` for the whole
+    /// pixmap.
+    fn make_update_region(&self, conn: &RustConnection, area: Area) -> Region {
+        if !self.xfixes || area.covers(self.width, self.height) {
+            return x11rb::NONE;
+        }
+        let Ok(id) = conn.generate_id() else {
+            return x11rb::NONE;
+        };
+        match conn.xfixes_create_region(id, &[area.rectangle()]) {
+            Ok(_) => id,
+            Err(_) => x11rb::NONE,
+        }
+    }
+
     /// True when another frame can be submitted without waiting for Present.
     ///
     /// Interactive move/resize uses this to apply a new geometry only after
@@ -487,13 +713,17 @@ impl Compositor {
         self.active
             && self.msc_ready
             && self.pending_serial.is_none()
-            && self.buffers.iter().any(|buffer| !buffer.in_use)
+            && if let Some(index) = self.copy_buffer.filter(|_| self.copy_mode) {
+                !self.buffers[index].in_use
+            } else {
+                self.buffers.iter().any(|buffer| !buffer.in_use)
+            }
     }
 
     /// Ask for a frame after something changed. Safe to call at any time.
     pub fn mark_dirty(&mut self) {
         if self.active {
-            self.dirty = true;
+            self.damage_everything();
         }
     }
 
@@ -505,8 +735,11 @@ impl Compositor {
             return;
         }
         if let Some(entry) = self.windows.get_mut(&window) {
+            let old = entry.outer_area();
             entry.x = x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
             entry.y = y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            let new = entry.outer_area();
+            self.add_damage(old.union(new));
         }
         self.dirty = true;
     }
@@ -527,10 +760,13 @@ impl Compositor {
         }
         if let Some(entry) = self.windows.get_mut(&window) {
             if entry.w != w || entry.h != h || entry.bw != bw {
+                let old = entry.outer_area();
                 entry.w = w;
                 entry.h = h;
                 entry.bw = bw;
                 release_surface(conn, entry);
+                let new = entry.outer_area();
+                self.add_damage(old.union(new));
             }
         }
         self.dirty = true;
@@ -556,7 +792,7 @@ impl Compositor {
                             .and_then(|window| self.windows.get(window))
                             .is_none_or(|entry| !entry.off_screen(self.width, self.height));
                     if visible {
-                        self.dirty = true;
+                        self.record_damage(e.damage, e.area);
                     }
                     // Clear the accumulated region so NON_EMPTY fires again
                     // on the next paint.
@@ -570,13 +806,17 @@ impl Compositor {
                     self.msc_ready = true;
                 } else {
                     if e.kind == present_proto::CompleteKind::PIXMAP {
-                        if matches!(
+                        let downgraded = matches!(
                             e.mode,
                             present_proto::CompleteMode::COPY
                                 | present_proto::CompleteMode::SUBOPTIMAL_COPY
                         ) && !self.force_copy
-                            && !self.copy_fallback_warned
-                        {
+                            && !self.copy_mode;
+                        if downgraded && self.policy == PresentPolicy::Auto {
+                            // The driver refuses to flip. A full-screen copy
+                            // tears; copying only what changed does not.
+                            self.enter_copy_mode("the driver downgraded a page flip to a copy");
+                        } else if downgraded && !self.copy_fallback_warned {
                             // A requested flip was downgraded. The copy path
                             // updates the scan-out buffer in place and can
                             // tear, so surface the reason once instead of
@@ -633,13 +873,18 @@ impl Compositor {
                     // The overlay is resized by the server; only the back
                     // buffers have to follow, and only once they are idle.
                     self.pending_size = Some((e.width, e.height));
-                    self.dirty = true;
+                    self.damage_everything();
+                    // A hot-plugged monitor can make flipping impossible.
+                    self.choose_present_mode(conn);
                     return;
                 }
                 if e.window == self.overlay {
                     return;
                 }
                 let tracked = self.windows.contains_key(&e.window);
+                if tracked {
+                    self.damage_window(e.window);
+                }
                 if let Some(entry) = self.windows.get_mut(&e.window) {
                     let resized =
                         entry.w != e.width || entry.h != e.height || entry.bw != e.border_width;
@@ -656,17 +901,19 @@ impl Compositor {
                     // `above` carries the current sibling order, so restacking
                     // is applied without another QueryTree round trip.
                     self.restack_child(e.window, e.above_sibling);
+                    self.damage_window(e.window);
                 }
                 self.dirty = true;
             }
             Event::MapNotify(e) => {
                 if e.window != self.overlay {
                     self.sync_needed = true;
-                    self.dirty = true;
+                    self.damage_everything();
                 }
             }
             Event::UnmapNotify(e) => {
                 if e.window != self.overlay {
+                    self.damage_window(e.window);
                     self.remove_window(conn, e.window);
                     self.children.retain(|&window| window != e.window);
                     self.dirty = true;
@@ -674,6 +921,7 @@ impl Compositor {
             }
             Event::DestroyNotify(e) => {
                 if e.window != self.overlay {
+                    self.damage_window(e.window);
                     self.remove_window(conn, e.window);
                     self.remove_watched(conn, e.window);
                     self.children.retain(|&window| window != e.window);
@@ -682,17 +930,17 @@ impl Compositor {
             }
             Event::CreateNotify(_) | Event::ReparentNotify(_) => {
                 self.sync_needed = true;
-                self.dirty = true;
+                self.damage_everything();
             }
             Event::Expose(e) => {
                 if e.window == self.overlay {
-                    self.dirty = true;
+                    self.damage_everything();
                 }
             }
             Event::PropertyNotify(e) => {
                 if e.window == self.root && self.root_pixmap_atoms.contains(&e.atom) {
                     self.load_root_background(conn);
-                    self.dirty = true;
+                    self.damage_everything();
                 }
             }
             Event::SelectionClear(e) if e.selection == self.cm_atom => {
@@ -701,6 +949,33 @@ impl Compositor {
                 present::set_compositor_active(false);
             }
             _ => {}
+        }
+    }
+
+    /// Translate a Damage report into root coordinates and accumulate it.
+    fn record_damage(&mut self, damage: damage::Damage, area: Rectangle) {
+        let Some(&window) = self.damage_index.get(&damage) else {
+            // The root's own damage carries no usable offset.
+            self.damage_everything();
+            return;
+        };
+        if let Some(entry) = self.windows.get(&window) {
+            // Damage areas are relative to the window interior.
+            let origin_x = i32::from(entry.x) + i32::from(entry.bw);
+            let origin_y = i32::from(entry.y) + i32::from(entry.bw);
+            let area = Area::new(
+                origin_x + i32::from(area.x),
+                origin_y + i32::from(area.y),
+                u32::from(area.width),
+                u32::from(area.height),
+            );
+            self.add_damage(area);
+        } else if let Some(top) = self.top_level.get(&window).copied() {
+            // A descendant (an embedded tray icon, say): repaint the whole
+            // top-level, whose storage contains it.
+            self.damage_window(top);
+        } else {
+            self.damage_everything();
         }
     }
 
@@ -770,9 +1045,39 @@ impl Compositor {
             self.pending_size = None;
         }
 
-        let Some(buffer_idx) = self.buffers.iter().position(|buffer| !buffer.in_use) else {
-            // Both buffers are still being scanned out. Keep `dirty` set; the
-            // idle event will trigger another attempt.
+        // Copy mode keeps one persistent image and updates it incrementally, so
+        // it must wait for that single buffer; flip mode alternates two.
+        let buffer_idx = if self.copy_mode {
+            match self.copy_buffer {
+                Some(index) => (!self.buffers[index].in_use).then_some(index),
+                None => {
+                    let free = self.buffers.iter().position(|buffer| !buffer.in_use);
+                    self.copy_buffer = free;
+                    free
+                }
+            }
+        } else {
+            self.buffers.iter().position(|buffer| !buffer.in_use)
+        };
+        let Some(buffer_idx) = buffer_idx else {
+            // The buffer is still being scanned out or copied. Keep `dirty`
+            // set; the idle event will trigger another attempt.
+            return Ok(());
+        };
+
+        let full = Area::new(0, 0, u32::from(self.width), u32::from(self.height));
+        let region = if self.copy_mode {
+            match self.damage_area.take() {
+                Some(area) => area.clamp(self.width, self.height),
+                None => Some(full),
+            }
+        } else {
+            self.damage_area = None;
+            Some(full)
+        };
+        let Some(region) = region else {
+            // Everything that changed is off-screen: nothing to present.
+            self.dirty = false;
             return Ok(());
         };
 
@@ -784,22 +1089,26 @@ impl Compositor {
         };
 
         let buffer_picture = self.buffers[buffer_idx].picture;
+        // The server clips every composite below to the frame's region, so a
+        // small update costs a small amount of drawing and copying.
+        conn.render_set_picture_clip_rectangles(buffer_picture, 0, 0, &[region.rectangle()])?;
         match &self.root_background {
             Some(background) => {
                 // `Repeat::NORMAL` tiles wallpapers smaller than the screen.
+                let rect = region.rectangle();
                 conn.render_composite(
                     PictOp::SRC,
                     background.picture,
                     x11rb::NONE,
                     buffer_picture,
+                    rect.x,
+                    rect.y,
                     0,
                     0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    self.width,
-                    self.height,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
                 )?;
             }
             None => {
@@ -812,12 +1121,7 @@ impl Compositor {
                         blue: 0,
                         alpha: u16::MAX,
                     },
-                    &[Rectangle {
-                        x: 0,
-                        y: 0,
-                        width: self.width,
-                        height: self.height,
-                    }],
+                    &[region.rectangle()],
                 )?;
             }
         }
@@ -830,6 +1134,9 @@ impl Compositor {
             let Some(entry) = self.windows.get_mut(&window) else {
                 continue;
             };
+            if !region.intersects(entry.outer_area()) {
+                continue;
+            }
             if entry.picture.is_none() && create_surface(conn, window, entry).is_err() {
                 // The window may have been unmapped or resized between the
                 // query and NameWindowPixmap. Retry on the next damage.
@@ -875,7 +1182,7 @@ impl Compositor {
         // one pixel back to force the server to complete the queued rendering
         // before the Present request is processed. The synchronized copy path
         // already orders its copy after the rendering, so it skips this.
-        if !self.force_copy {
+        if !self.force_copy && !self.copy_mode {
             if let Ok(cookie) = conn.get_image(
                 ImageFormat::Z_PIXMAP,
                 self.buffers[buffer_idx].pixmap,
@@ -902,23 +1209,38 @@ impl Compositor {
         // server pick keeps the request unambiguously in the future so it is
         // executed as a page flip instead of being downgraded to a copy.
         // Empty options allow a flip; async presentation is never requested.
-        let options = if self.force_copy {
+        let options = if self.force_copy || self.copy_mode {
             PRESENT_OPTION_COPY
         } else {
             0
         };
-        present::present_pixmap(
+        let update = if self.copy_mode {
+            self.make_update_region(conn, region)
+        } else {
+            x11rb::NONE
+        };
+        let presented = present::present_pixmap_region(
             conn,
             self.overlay,
             self.buffers[buffer_idx].pixmap,
             self.serial,
+            update,
             options,
             0,
-        )?;
+        );
+        if update != x11rb::NONE {
+            // Present copied the region when it queued the request.
+            let _ = conn.xfixes_destroy_region(update);
+        }
+        presented?;
         self.pending_serial = Some(self.serial);
         self.buffers[buffer_idx].serial = self.serial;
         self.buffers[buffer_idx].in_use = true;
         self.dirty = missing_surface;
+        if missing_surface && self.copy_mode {
+            // Retry the same rectangle once the surface exists.
+            self.add_damage(region);
+        }
         Ok(())
     }
 
@@ -948,10 +1270,10 @@ impl Compositor {
                     self.windows.insert(window, entry);
                 }
             }
-            stack.push(window);
+            stack.push((window, window));
         }
 
-        while let Some(parent) = stack.pop() {
+        while let Some((parent, top)) = stack.pop() {
             let Ok(cookie) = conn.query_tree(parent) else {
                 continue;
             };
@@ -964,7 +1286,8 @@ impl Compositor {
                 }
                 if visited.insert(window) {
                     self.ensure_watched(conn, window);
-                    stack.push(window);
+                    self.top_level.insert(window, top);
+                    stack.push((window, top));
                 }
             }
         }
@@ -1038,6 +1361,7 @@ impl Compositor {
             return;
         };
         self.damage_index.remove(&damage);
+        self.top_level.remove(&window);
         let _ = conn.damage_destroy(damage);
     }
 
@@ -1110,6 +1434,29 @@ impl Compositor {
     }
 }
 
+/// Rectangles of the CRTCs that currently drive a display.
+fn active_crtc_boxes(conn: &RustConnection, root: Window) -> Option<Vec<(i16, i16, u16, u16)>> {
+    let resources = conn
+        .randr_get_screen_resources_current(root)
+        .ok()?
+        .reply()
+        .ok()?;
+    let mut boxes = Vec::new();
+    for &crtc in &resources.crtcs {
+        let Some(info) = conn
+            .randr_get_crtc_info(crtc, resources.config_timestamp)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        else {
+            continue;
+        };
+        if info.mode != 0 && info.width > 0 && info.height > 0 {
+            boxes.push((info.x, info.y, info.width, info.height));
+        }
+    }
+    Some(boxes)
+}
+
 /// Read an opt-in diagnostic switch. Only explicit truthy values enable it.
 fn env_flag(name: &str) -> bool {
     std::env::var(name)
@@ -1179,5 +1526,46 @@ fn release_surface(conn: &RustConnection, entry: &mut WindowEntry) {
     }
     if let Some(pixmap) = entry.pixmap.take() {
         let _ = conn.free_pixmap(pixmap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn area_union_clamp_and_intersection() {
+        let a = Area::new(10, 10, 20, 20);
+        let b = Area::new(25, 5, 30, 10);
+        let u = a.union(b);
+        assert_eq!((u.x1, u.y1, u.x2, u.y2), (10, 5, 55, 30));
+        assert!(a.intersects(b));
+        assert!(!a.intersects(Area::new(30, 10, 5, 5)));
+        assert_eq!(
+            Area::new(-10, -10, 30, 30).clamp(100, 100),
+            Some(Area::new(0, 0, 20, 20))
+        );
+        assert_eq!(Area::new(200, 0, 10, 10).clamp(100, 100), None);
+        assert_eq!(Area::new(-50, 0, 10, 10).clamp(100, 100), None);
+    }
+
+    #[test]
+    fn area_rectangle_and_coverage() {
+        let area = Area::new(4, 6, 100, 50);
+        let rect = area.rectangle();
+        assert_eq!((rect.x, rect.y, rect.width, rect.height), (4, 6, 100, 50));
+        assert!(Area::new(0, 0, 1920, 1080).covers(1920, 1080));
+        assert!(!area.covers(1920, 1080));
+    }
+
+    #[test]
+    fn crtc_layout_detection() {
+        let one = [(0, 0, 1920, 1080)];
+        let mirrored = [(0, 0, 1920, 1080), (0, 0, 1920, 1080)];
+        let extended = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)];
+        assert_eq!(distinct_crtc_boxes(&one), 1);
+        assert_eq!(distinct_crtc_boxes(&mirrored), 1);
+        assert_eq!(distinct_crtc_boxes(&extended), 2);
+        assert_eq!(distinct_crtc_boxes(&[]), 0);
     }
 }

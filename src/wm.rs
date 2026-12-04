@@ -1961,8 +1961,10 @@ impl Wm {
         // is created and kept below floating windows by `restack()`.
         // The upload was queued on this connection, so rendering now is
         // ordered after it and shows the new bar without waiting for Damage.
-        if let Some(compositor) = self.compositor.as_mut() {
-            compositor.mark_dirty();
+        if let Some(bar_window) = self.monitors.get(mon_idx).map(|mon| mon.bar_window) {
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.mark_window_dirty(bar_window);
+            }
         }
     }
 
