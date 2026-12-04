@@ -8,6 +8,7 @@ use crate::layout::LayoutKind;
 use crate::network::StatusIcon;
 use crate::wm::Wm;
 
+/// Observe an event in the compositor, then run WM policy.
 pub fn dispatch(wm: &mut Wm, event: Event) {
     // Damage, Present idle, structure and stacking events drive the built-in
     // compositor. Forward them before normal WM policy runs so a frame can be
@@ -15,15 +16,28 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
     if let Some(compositor) = wm.compositor.as_mut() {
         compositor.observe(&wm.conn, &event);
     }
+    dispatch_policy(wm, event);
+}
+
+/// Policy-only dispatch, for events the pointer-grab loops already fed to the
+/// compositor.
+///
+/// Observing such an event a second time is not harmless: `DamageSubtract`
+/// finds the damage already cleared, returns no parts, and the fallback path
+/// re-adds the event's whole bounding rectangle. That inflates the copy region
+/// back toward full-screen precisely while a window is being dragged, which is
+/// when a large copy cannot finish inside the vertical blank.
+pub fn dispatch_policy(wm: &mut Wm, event: Event) {
     match event {
         Event::MapRequest(e) => {
             let _ = wm.manage(e.window);
         }
         Event::ResizeRequest(e) => {
             let config = wm.config;
-            let resized = wm.systray.as_mut().is_some_and(|tray| {
-                tray.handle_resize_request(e.window, e.width, e.height, config)
-            });
+            let resized = wm
+                .systray
+                .as_mut()
+                .is_some_and(|tray| tray.handle_resize_request(e.window, e.width, e.height, config));
             if resized {
                 let _ = wm.refresh_systray();
                 wm.draw_all_bars();

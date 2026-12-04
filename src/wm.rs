@@ -62,10 +62,9 @@ fn mouse_frame_interval(refresh_rate: u32) -> Duration {
 }
 
 /// Keep interactive geometry updates on a steady cadence without adding a full
-/// frame of latency after every pointer event. The previous unconditional
-/// sleep was added *after* blocking for the next X event, so event wait time
-/// and the sleep accumulated (for example, a 10 ms event wait plus a 16 ms
-/// sleep produced an irregular ~38 Hz drag).
+/// frame of latency after every pointer event. An unconditional sleep added
+/// after blocking for the next X event accumulates both waits (a 10 ms event
+/// wait plus a 16 ms sleep produced an irregular ~38 Hz drag).
 fn pace_mouse_frame(interval: Option<Duration>, last_frame: &mut Instant) {
     if let Some(interval) = interval {
         if let Some(remaining) = interval.checked_sub(last_frame.elapsed()) {
@@ -92,7 +91,6 @@ fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
 /// current locked modifiers instead of tracking presses by hand.
 fn caps_lock_active(conn: &RustConnection) -> Option<bool> {
     use x11rb::protocol::xkb;
-
     xkb::get_state(conn, u16::from(xkb::ID::USE_CORE_KBD))
         .ok()
         .and_then(|cookie| cookie.reply().ok())
@@ -104,7 +102,6 @@ fn caps_lock_active(conn: &RustConnection) -> Option<bool> {
 /// `XkbStateNotify` is delivered directly to clients that select it.
 fn watch_caps_lock(conn: &RustConnection) -> bool {
     use x11rb::protocol::xkb;
-
     // The extension must be initialised before event selection is honoured;
     // without this the server accepts the request but sends no notifications.
     if !xkb::use_extension(conn, 1, 0)
@@ -114,7 +111,6 @@ fn watch_caps_lock(conn: &RustConnection) -> bool {
     {
         return false;
     }
-
     let state = xkb::StatePart::MODIFIER_LOCK | xkb::StatePart::MODIFIER_STATE;
     let selected = xkb::select_events(
         conn,
@@ -188,7 +184,8 @@ pub struct Wm {
     active_popup: Option<(usize, PopupAnchor)>,
     /// Events that arrived while a pointer grab was active. The nested grab
     /// loop consumes motion/release events and defers everything else so the
-    /// main dispatch loop still sees it.
+    /// main dispatch loop still sees it. Those events have already been fed to
+    /// the compositor and must use the policy-only dispatcher.
     deferred_events: VecDeque<Event>,
     /// A root-window click grab is installed while a dismissible popup is
     /// mapped, so a click outside it can close it.
@@ -333,6 +330,7 @@ impl Wm {
             keymap.keysyms_per_keycode,
             keymap.keysyms.clone(),
         );
+
         // Initialise XKB before querying its state so the first bar draw is
         // already correct, then subscribe to later lock-modifier changes.
         let _ = watch_caps_lock(&conn);
@@ -384,6 +382,7 @@ impl Wm {
             system_modules: decode_modules(&initial_system_text).unwrap_or_default(),
             system_text: initial_system_text,
         };
+
         let _clock_ticker = crate::clock::spawn_ticker(
             root,
             wm.atoms.clock_tick,
@@ -415,11 +414,11 @@ impl Wm {
         wm.restoring = true;
         wm.scan()?;
         wm.restoring = false;
-
         wm.update_client_list()?;
         wm.update_focus()?;
         wm.update_status();
         wm.conn.flush()?;
+
         wm.start_compositor();
         if wm.compositor.is_some() {
             // The bar was painted before redirection. Repaint it into the
@@ -618,7 +617,16 @@ impl Wm {
     pub fn run(&mut self) -> Result<()> {
         while self.running {
             let evt = match self.deferred_events.pop_front() {
-                Some(evt) => evt,
+                Some(evt) => {
+                    // The grab loop already observed this event in the
+                    // compositor. Observing it again would re-subtract an
+                    // empty Damage and re-add the whole bounding rectangle.
+                    event::dispatch_policy(self, evt);
+                    self.poll_popup_child();
+                    self.present_compositor();
+                    let _ = self.conn.flush();
+                    continue;
+                }
                 None => self.next_event()?,
             };
             event::dispatch(self, evt);
@@ -640,11 +648,9 @@ impl Wm {
             if let Some(event) = self.conn.poll_for_event()? {
                 return Ok(event);
             }
-
             if self.popup_child.is_none() {
                 return Ok(self.conn.wait_for_event()?);
             }
-
             let mut fds = [PollFd::new(self.conn.stream(), PollFlags::IN)];
             loop {
                 match poll(&mut fds, Some(&CHILD_CLEANUP_INTERVAL)) {
@@ -653,10 +659,10 @@ impl Wm {
                     Err(error) => return Err(error.into()),
                 }
             }
-
             // A timeout is a normal wake-up: try_wait() performs waitpid(WNOHANG)
             // and reaps an exited child without blocking the X11 event loop.
             self.poll_popup_child();
+            self.present_compositor();
             let _ = self.conn.flush();
         }
     }
@@ -794,12 +800,8 @@ impl Wm {
             &[self.current_desktop_index()],
         )?;
         let selected: Vec<u32> = self.monitors.iter().map(|m| m.selected_tags).collect();
-        self.atoms.set_u32(
-            &self.conn,
-            self.root,
-            self.atoms.dwm_selected_tags,
-            &selected,
-        )?;
+        self.atoms
+            .set_u32(&self.conn, self.root, self.atoms.dwm_selected_tags, &selected)?;
         let workareas: Vec<u32> = self
             .monitors
             .iter()
@@ -865,7 +867,6 @@ impl Wm {
         );
 
         let (instance, class) = self.atoms.get_wm_class(&self.conn, window);
-
         let result = if cfg!(feature = "rules") {
             rules::apply(self.config.rules, &self.atoms, &self.conn, window)
         } else {
@@ -932,9 +933,7 @@ impl Wm {
             }
         }
 
-        let key = self
-            .clients
-            .insert(Client::new(window, mon_idx, tags, rect));
+        let key = self.clients.insert(Client::new(window, mon_idx, tags, rect));
         self.client_index.insert(window, key);
 
         let client = &mut self.clients[key];
@@ -1215,9 +1214,7 @@ impl Wm {
         // `scan()` and tag switches the stack has already changed before this
         // call; deriving it from the stack left visible clients without their
         // click-to-focus grab.
-        let previous_key = self
-            .focused
-            .filter(|&k| k != key && self.clients.contains(k));
+        let previous_key = self.focused.filter(|&k| k != key && self.clients.contains(k));
         let previous = previous_key.and_then(|k| self.clients.get(k).map(|c| c.window));
         let (window, never_focus, was_urgent) = match self.clients.get(key) {
             Some(c) => (c.window, c.never_focus, c.is_urgent),
@@ -1346,8 +1343,11 @@ impl Wm {
 
     pub fn focus_visible(&mut self) {
         let idx = self.focused_monitor;
-        let selected = self.monitors[idx].selected_tags;
-        let next = self.monitors[idx].stack.iter().copied().find(|&k| {
+        let Some(mon) = self.monitors.get(idx) else {
+            return;
+        };
+        let selected = mon.selected_tags;
+        let next = mon.stack.iter().copied().find(|&k| {
             self.clients
                 .get(k)
                 .is_some_and(|c| c.is_visible_on(selected))
@@ -1969,6 +1969,7 @@ impl Wm {
         // Do not raise the bar here: restacking it on every redraw generates
         // events that trigger another redraw. The bar is stacked once when it
         // is created and kept below floating windows by `restack()`.
+        //
         // The upload was queued on this connection, so rendering now is
         // ordered after it and shows the new bar without waiting for Damage.
         if let Some(bar_window) = self.monitors.get(mon_idx).map(|mon| mon.bar_window) {
@@ -2372,7 +2373,6 @@ impl Wm {
         let symbol = monitor.layout().symbol();
         left = left
             .saturating_add((self.bar.layout_text_width(symbol) + self.bar.layout_lrpad()) as i32);
-
         let mut right = self.status_x(mon_idx)?;
         if let Some((network_x, _)) = self.network_span(mon_idx) {
             right = right.min(network_x);
@@ -2381,7 +2381,6 @@ impl Wm {
         if let Some((caps_x, _)) = caps {
             right = right.min(caps_x);
         }
-
         // Preserve the legacy before-status tray reservation in non-centered
         // systray modes. This matches Bar::draw and the previous event
         // hit-test geometry exactly.
@@ -2397,7 +2396,6 @@ impl Wm {
                 .saturating_sub(tray_gap);
             right = right.min(tray_left.saturating_sub(tray_gap).max(0));
         }
-
         if self.config.dynamic_center_module && self.config.systray_centered {
             let tray_width = if self.config.show_systray {
                 tray_width
@@ -2470,9 +2468,7 @@ impl Wm {
     /// The status label under bar x coordinate `x` on monitor `mon_idx`.
     pub fn status_label_at(&self, mon_idx: usize, x: i32) -> Option<StatusIcon> {
         let span = self.network_span(mon_idx)?;
-        let index = self
-            .bar
-            .status_label_index_at(span, &self.network_text, x)?;
+        let index = self.bar.status_label_index_at(span, &self.network_text, x)?;
         self.network_text
             .split_whitespace()
             .nth(index)
@@ -2529,11 +2525,15 @@ impl Wm {
         self.set_caps_lock(locked_mods & LOCK != 0);
     }
 
-    /// Fallback for clients without XKB state notifications: use the modifier
+    /// Fallback for servers without XKB state notifications: use the modifier
     /// bits carried by a keyboard event.
+    ///
+    /// This must not query the server. `XkbStateNotify` is subscribed at startup
+    /// and is authoritative for the Caps key itself, so the event's own bit is
+    /// enough here; asking XKB cost a synchronous round trip on every key press
+    /// and every key release.
     pub fn update_caps_lock_from_event(&mut self, event_state: u16) {
-        let caps = caps_lock_active(&self.conn).unwrap_or(event_state & LOCK != 0);
-        self.set_caps_lock(caps);
+        self.set_caps_lock(event_state & LOCK != 0);
     }
 
     fn set_caps_lock(&mut self, caps: bool) {
@@ -2546,7 +2546,6 @@ impl Wm {
         self.draw_all_bars();
     }
 
-    /// The ticker thread published a new network label on the root window.
     /// Refresh built-in system modules after the ticker publishes a snapshot.
     pub fn update_system_status(&mut self) {
         let text = self
@@ -2561,6 +2560,7 @@ impl Wm {
         self.update_status();
     }
 
+    /// The ticker thread published a new network label on the root window.
     pub fn update_network(&mut self) {
         let text = self
             .atoms
@@ -2640,7 +2640,7 @@ impl Wm {
         self.spawn_status_popup(PopupKind::System, "--system", StatusIcon::Battery);
     }
 
-    /// Bluetooth controls and connected-device details, opened from the network popup.
+    /// Bluetooth controls, opened from the network popup's bar entry.
     pub fn spawn_bluetooth(&mut self) {
         self.spawn_status_popup(PopupKind::Network, "--network", StatusIcon::Bluetooth);
     }
@@ -2680,7 +2680,6 @@ impl Wm {
                 return;
             }
         }
-
         let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
         let exe = strip_deleted_suffix(exe);
         let area = self
@@ -2767,15 +2766,12 @@ impl Wm {
         } else {
             false
         };
-
         if menu_is_running {
             self.stop_popup_child();
             return;
         }
-
         // Only one built-in popup/menu child may be active at a time.
         self.stop_popup_child();
-
         let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
         let exe = strip_deleted_suffix(exe);
         let mode = mode.as_arg().to_owned();
@@ -3183,6 +3179,7 @@ impl Wm {
         if !grabbed {
             return;
         }
+
         let frame_interval = if cfg!(feature = "refresh-rate") {
             Some(mouse_frame_interval(self.config.refresh_rate))
         } else {
@@ -3239,7 +3236,7 @@ impl Wm {
             // Wait for the compositor to accept another frame before moving
             // the real window. With a compositor, Present completion is the
             // pacing clock and no wall-clock sleep is needed. Without one, the
-            // old refresh-rate cap still protects direct rendering.
+            // refresh-rate cap still protects direct rendering.
             let compositor_active = self.compositor.as_ref().is_some_and(Compositor::is_active);
             let ready =
                 !compositor_active || self.compositor.as_ref().is_some_and(Compositor::ready);
@@ -3258,6 +3255,7 @@ impl Wm {
                 pace_mouse_frame(frame_interval, &mut last_frame);
             }
         }
+
         // Apply the final position even if a frame was still in flight when
         // the button was released.
         if let Some(client) = self.clients.get(key) {
@@ -3306,8 +3304,8 @@ impl Wm {
             || self.monitors[mon_idx].layout() == LayoutKind::Floating;
         let hints = self.clients[key].hints;
 
-        // A failed grab (e.g. `AlreadyGrabbed`) must not enter the nested loop:
-        // no ButtonRelease would ever arrive and the WM would hang.
+        // A failed grab must not enter the nested loop: no ButtonRelease would
+        // ever arrive and the WM would hang.
         let grabbed = self
             .conn
             .grab_pointer(
@@ -3326,6 +3324,7 @@ impl Wm {
         if !grabbed {
             return;
         }
+
         let frame_interval = if cfg!(feature = "refresh-rate") {
             Some(mouse_frame_interval(self.config.refresh_rate))
         } else {
@@ -3392,7 +3391,11 @@ impl Wm {
                         &ConfigureWindowAux::new().width(desired.0).height(desired.1),
                     )
                     .ok();
-                let bw = self.clients[key].border_width;
+                let bw = self
+                    .clients
+                    .get(key)
+                    .map(|c| c.border_width)
+                    .unwrap_or(self.config.border_px);
                 if let Some(compositor) = self.compositor.as_mut() {
                     compositor.resize_window(
                         &self.conn,
@@ -3410,6 +3413,7 @@ impl Wm {
                 pace_mouse_frame(frame_interval, &mut last_frame);
             }
         }
+
         // Apply the final size even if a frame was still in flight when the
         // button was released.
         if let Some(client) = self.clients.get(key) {
@@ -3478,6 +3482,9 @@ impl Drop for Wm {
         // A popup owns a separate X11 connection and its own input grabs, so
         // dropping the WM connection alone would not close that window.
         self.stop_popup_child();
+        // Release the Composite overlay and the screen selection on every exit
+        // path, not just the explicit quit/restart ones.
+        self.stop_compositor();
     }
 }
 
@@ -3559,7 +3566,7 @@ pub(crate) fn read_size_hints(atoms: &Atoms, conn: &RustConnection, window: Wind
 }
 
 /// Next layout in configured order. `NextLayout` used to flip between two
-/// remembered slots, which could never reach all three configured layouts.
+/// remembered slots, which could never reach all configured layouts.
 fn next_layout_kind(layouts: &[LayoutKind], current: LayoutKind) -> LayoutKind {
     if layouts.is_empty() {
         return current;
