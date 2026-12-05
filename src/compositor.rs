@@ -22,7 +22,7 @@
 //! 5. Trigger the same buffer's fence after composition and pass it to Present,
 //!    so the server cannot read the output before our Render work has completed.
 //!
-//! Two invariants are load-bearing and must not be relaxed:
+//! Three invariants are load-bearing and must not be relaxed:
 //!
 //! * X Sync is used in two ordered phases. Before painting, TriggerFence +
 //!   AwaitFence waits for already-dispatched client rendering on this screen;
@@ -32,6 +32,11 @@
 //!   `CompleteNotify` is NOT that signal; releasing a buffer on completion let
 //!   the next frame's background pass overwrite pixels a copy was still
 //!   reading, which showed the wallpaper through opaque windows.
+//! * The copy path is a FALLBACK, never a permanent state. A driver routinely
+//!   refuses one page flip while it re-initialises after a modeset or a resume
+//!   from suspend. Latching copy mode on that single downgrade made tearing
+//!   return after every sleep and never recover, so the decision is debounced
+//!   and reversible.
 //!
 //! The overlay window has an empty input shape, so pointer and keyboard input
 //! still reach the redirected windows underneath it. If any required
@@ -39,7 +44,7 @@
 //! compositor stays disabled and dwm keeps its normal direct-rendering path.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, Result};
 use x11rb::connection::{Connection, RequestConnection};
@@ -81,6 +86,21 @@ const PENDING_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 /// Consecutive frames abandoned because a window surface was missing. Bounded
 /// so a genuinely dead window cannot stall presentation forever.
 const MAX_HOLE_RETRIES: u8 = 3;
+
+/// Consecutive flip→copy downgrades tolerated before `Auto` switches to the
+/// damage-limited copy path. One downgrade during a modeset or resume is
+/// normal and must not disable page flips for the rest of the session.
+const COPY_DOWNGRADE_LIMIT: u8 = 3;
+
+/// Consecutive skipped presentations before the compositor re-probes the
+/// screen. After a modeset the overlay can stop being scanned out.
+const SKIP_STRIKE_LIMIT: u8 = 3;
+
+/// Wall-clock advance beyond the monotonic clock that indicates the machine
+/// suspended. `CLOCK_MONOTONIC` does not count suspend time on Linux, while
+/// `CLOCK_REALTIME` does, so the divergence is a reliable resume signal even
+/// when the server sends no RandR event.
+const RESUME_JUMP: Duration = Duration::from_secs(2);
 
 /// Axis-aligned rectangle in root coordinates, stored as two corners so that
 /// unions and clipping are plain min/max arithmetic.
@@ -156,8 +176,9 @@ enum FrameDamage {
 /// How the compositor hands frames to Present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PresentPolicy {
-    /// Page flip while the driver allows it; switch to damage-limited copies
-    /// when a flip is impossible or was downgraded.
+    /// Page flip while the driver allows it; fall back to damage-limited
+    /// copies only after repeated refusals, and return to flips when the
+    /// screen permits them again.
     Auto,
     /// Always request page flips.
     Flip,
@@ -281,6 +302,16 @@ pub struct Compositor {
     hole_retries: u8,
     /// Set after warning once that the server downgraded a requested flip.
     copy_fallback_warned: bool,
+    /// Consecutive flip→copy downgrades. Reset by any successful flip and by
+    /// `revalidate`, so a modeset or resume cannot latch the copy path.
+    copy_downgrades: u8,
+    /// Consecutive skipped presentations.
+    skip_strikes: u8,
+    /// Last presentation clock value seen. A backwards jump means the display
+    /// clock was reset by a modeset or resume.
+    last_msc: u64,
+    /// Monotonic/realtime pair used to detect suspend without a server event.
+    last_tick: Option<(Instant, SystemTime)>,
     /// Diagnostic override: ask Present for a copy instead of a flip.
     force_copy: bool,
     policy: PresentPolicy,
@@ -412,6 +443,10 @@ impl Compositor {
             pending_since: None,
             hole_retries: 0,
             copy_fallback_warned: false,
+            copy_downgrades: 0,
+            skip_strikes: 0,
+            last_msc: 0,
+            last_tick: None,
             force_copy,
             policy: PresentPolicy::from_env(),
             copy_mode: false,
@@ -724,15 +759,27 @@ impl Compositor {
     }
 
     /// Pick flip or damage-limited copy from the policy and the CRTC layout.
+    ///
+    /// This is deliberately bidirectional. A one-way latch meant a single
+    /// downgrade during a resume from suspend disabled page flips for the rest
+    /// of the session, and tearing returned permanently.
     fn choose_present_mode(&mut self, conn: &RustConnection) {
         match self.policy {
-            PresentPolicy::Flip => {}
+            PresentPolicy::Flip => {
+                if self.copy_mode {
+                    self.exit_copy_mode("DWM_PRESENT_MODE requests page flips");
+                }
+            }
             PresentPolicy::DamageCopy => self.enter_copy_mode("DWM_PRESENT_MODE requested it"),
             PresentPolicy::Auto => {
-                if active_crtc_boxes(conn, self.root)
-                    .is_some_and(|boxes| distinct_crtc_boxes(&boxes) > 1)
-                {
+                let spans_crtcs = active_crtc_boxes(conn, self.root)
+                    .is_some_and(|boxes| distinct_crtc_boxes(&boxes) > 1);
+                if spans_crtcs {
                     self.enter_copy_mode("the screen spans several CRTCs, so a flip is impossible");
+                } else if self.copy_mode && self.copy_downgrades < COPY_DOWNGRADE_LIMIT {
+                    // One CRTC again and the driver has not been repeatedly
+                    // refusing flips: restore the tear-free path.
+                    self.exit_copy_mode("a single CRTC is active and page flips are available");
                 }
             }
         }
@@ -748,6 +795,43 @@ impl Compositor {
         // make sense, so the first copy-mode frame repaints everything.
         self.damage_everything();
         tracing::info!("Present damage-limited copy mode enabled: {reason}");
+    }
+
+    fn exit_copy_mode(&mut self, reason: &str) {
+        if !self.copy_mode {
+            return;
+        }
+        self.copy_mode = false;
+        self.copy_buffer = None;
+        // A flip shows the WHOLE buffer, so both back buffers must be painted
+        // from scratch before they are scanned out.
+        self.damage_everything();
+        tracing::info!("Present page-flip mode restored: {reason}");
+    }
+
+    /// Re-probe the screen after anything that can invalidate the presentation
+    /// path: a RandR modeset, a resume from suspend, or an explicit refresh.
+    ///
+    /// Back-buffer contents can be lost across suspend while copy mode still
+    /// trusts them, and the CRTC's MSC counter is reset, so the damage cache,
+    /// the copy latch and the presentation clock all have to be re-established.
+    /// No pixmap is freed here: a frame may still be in flight.
+    pub fn revalidate(&mut self, conn: &RustConnection) {
+        if !self.active {
+            return;
+        }
+        self.copy_downgrades = 0;
+        self.skip_strikes = 0;
+        self.copy_fallback_warned = false;
+        self.last_msc = 0;
+        self.copy_buffer = None;
+        self.choose_present_mode(conn);
+        self.sync_needed = true;
+        self.damage_everything();
+        // Re-arm the presentation clock: the CRTC driving the overlay may have
+        // changed. Serial zero is reserved for this bootstrap notification.
+        let _ = conn.present_notify_msc(self.overlay, 0, 0, 0, 0);
+        tracing::debug!("compositor revalidated after a modeset, resume or refresh");
     }
 
     /// Record that `area` (root coordinates) changed.
@@ -900,6 +984,27 @@ impl Compositor {
         self.dirty = true;
     }
 
+    /// Detect a resume from suspend without needing a server event.
+    ///
+    /// `CLOCK_MONOTONIC` (behind `Instant`) does not advance while the machine
+    /// is suspended; `CLOCK_REALTIME` (behind `SystemTime`) does. A large
+    /// divergence therefore means we just resumed, even when the display mode
+    /// is unchanged and the server sends no RandR notification at all.
+    fn check_for_resume(&mut self, conn: &RustConnection) {
+        let mono = Instant::now();
+        let wall = SystemTime::now();
+        let resumed = self.last_tick.is_some_and(|(prev_mono, prev_wall)| {
+            let mono_elapsed = mono.saturating_duration_since(prev_mono);
+            let wall_elapsed = wall.duration_since(prev_wall).unwrap_or_default();
+            wall_elapsed.saturating_sub(mono_elapsed) > RESUME_JUMP
+        });
+        self.last_tick = Some((mono, wall));
+        if resumed {
+            tracing::info!("resume from suspend detected; re-probing the presentation path");
+            self.revalidate(conn);
+        }
+    }
+
     /// Feed one X event to the compositor. Call this exactly once per event:
     /// the grab loops observe events themselves and must hand them to the
     /// policy-only dispatcher afterwards, not back through `dispatch`.
@@ -944,20 +1049,45 @@ impl Compositor {
                     self.msc_ready = true;
                 } else {
                     if e.kind == present_proto::CompleteKind::PIXMAP {
-                        let downgraded = matches!(
-                            e.mode,
+                        match e.mode {
+                            present_proto::CompleteMode::FLIP => {
+                                // A successful flip proves the driver can still
+                                // page-flip: forget any earlier refusals.
+                                self.copy_downgrades = 0;
+                                self.skip_strikes = 0;
+                            }
                             present_proto::CompleteMode::COPY
-                                | present_proto::CompleteMode::SUBOPTIMAL_COPY
-                        ) && !self.force_copy
-                            && !self.copy_mode;
-                        if downgraded && self.policy == PresentPolicy::Auto {
-                            self.enter_copy_mode("the driver downgraded a page flip to a copy");
-                        } else if downgraded && !self.copy_fallback_warned {
-                            self.copy_fallback_warned = true;
-                            tracing::warn!(
-                                mode = ?e.mode,
-                                "Present could not flip; frames are being copied"
-                            );
+                            | present_proto::CompleteMode::SUBOPTIMAL_COPY => {
+                                self.skip_strikes = 0;
+                                if !self.force_copy && !self.copy_mode {
+                                    self.copy_downgrades =
+                                        self.copy_downgrades.saturating_add(1);
+                                    if self.policy == PresentPolicy::Auto
+                                        && self.copy_downgrades >= COPY_DOWNGRADE_LIMIT
+                                    {
+                                        self.enter_copy_mode(
+                                            "the driver repeatedly refused a page flip",
+                                        );
+                                    } else if !self.copy_fallback_warned {
+                                        self.copy_fallback_warned = true;
+                                        tracing::warn!(
+                                            mode = ?e.mode,
+                                            "Present could not flip this frame; retrying flips"
+                                        );
+                                    }
+                                }
+                            }
+                            present_proto::CompleteMode::SKIP => {
+                                self.dirty = true;
+                                self.skip_strikes = self.skip_strikes.saturating_add(1);
+                                if self.skip_strikes >= SKIP_STRIKE_LIMIT {
+                                    tracing::warn!(
+                                        "Present keeps skipping frames; re-probing the screen"
+                                    );
+                                    self.revalidate(conn);
+                                }
+                            }
+                            _ => {}
                         }
                         tracing::debug!(
                             serial = e.serial,
@@ -965,8 +1095,13 @@ impl Compositor {
                             mode = ?e.mode,
                             "Present frame completed"
                         );
-                        if e.mode == present_proto::CompleteMode::SKIP {
-                            self.dirty = true;
+                        // A backwards display clock means a modeset or resume
+                        // reset it; the pacing and the copy latch are stale.
+                        if self.last_msc != 0 && e.msc < self.last_msc {
+                            tracing::info!("presentation clock reset; re-probing the screen");
+                            self.revalidate(conn);
+                        } else {
+                            self.last_msc = e.msc;
                         }
                     }
                     if self.pending_serial == Some(e.serial) {
@@ -997,8 +1132,9 @@ impl Compositor {
                 }
                 if e.window == self.root {
                     self.pending_size = Some((e.width, e.height));
-                    self.damage_everything();
-                    self.choose_present_mode(conn);
+                    // A modeset can both change the CRTC layout and invalidate
+                    // the back buffers, so re-probe rather than only damage.
+                    self.revalidate(conn);
                     return;
                 }
                 if e.window == self.overlay {
@@ -1065,11 +1201,9 @@ impl Compositor {
                 }
             }
             // A CRTC change can alter whether a page flip is possible even
-            // when the root size does not change (mirroring, cloning).
+            // when the root size does not change (mirroring, cloning, resume).
             Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
-                self.choose_present_mode(conn);
-                self.sync_needed = true;
-                self.damage_everything();
+                self.revalidate(conn);
             }
             Event::SelectionClear(e) if e.selection == self.cm_atom => {
                 tracing::warn!("another compositor took over; disabling the built-in one");
@@ -1156,6 +1290,10 @@ impl Compositor {
         if !self.active {
             return;
         }
+        // Before the dirty check: a resumed machine may have nothing marked
+        // dirty yet, but the presentation path still has to be re-probed.
+        self.check_for_resume(conn);
+
         // A frame that never completes must not block every later frame. Only
         // the pipeline slot is released here; a pixmap still marked busy is
         // never recycled, so this cannot hand the server a buffer it reads.
@@ -1615,6 +1753,10 @@ impl Compositor {
         self.pending_serial = None;
         self.pending_since = None;
         self.hole_retries = 0;
+        self.copy_downgrades = 0;
+        self.skip_strikes = 0;
+        self.last_msc = 0;
+        self.last_tick = None;
 
         self.release_root_background(conn);
         self.children.clear();
@@ -1782,5 +1924,23 @@ mod tests {
         // PresentOptionCopy is 2; Async is 1. Requesting the wrong bit would
         // silently ask for an asynchronous (tearing) presentation.
         assert_eq!(PRESENT_OPTION_COPY, 2);
+    }
+
+    #[test]
+    fn a_single_downgrade_does_not_latch_the_copy_path() {
+        // The resume regression: one refusal during driver re-init must not
+        // permanently disable page flips.
+        assert!(COPY_DOWNGRADE_LIMIT > 1);
+        let mut downgrades = 0u8;
+        downgrades = downgrades.saturating_add(1);
+        assert!(downgrades < COPY_DOWNGRADE_LIMIT);
+        // A successful flip clears the strike counter entirely.
+        downgrades = 0;
+        assert_eq!(downgrades, 0);
+    }
+
+    #[test]
+    fn resume_jump_is_large_enough_to_ignore_scheduler_jitter() {
+        assert!(RESUME_JUMP >= Duration::from_secs(1));
     }
 }

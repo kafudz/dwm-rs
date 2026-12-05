@@ -2206,6 +2206,13 @@ impl Wm {
         self.sync_popup_grab();
         self.update_status();
         self.refresh_systray().ok();
+        // Re-probe the presentation path. A RandR modeset or a resume from
+        // suspend can invalidate the back buffers and the driver's willingness
+        // to page-flip; `Mod+R` is the manual recovery for that.
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.revalidate(&self.conn);
+        }
+        self.present_compositor();
         self.conn.flush().ok();
     }
 
