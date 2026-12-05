@@ -1,34 +1,63 @@
-# Maintainer: kafudz
-pkgname=st-rust
-pkgver=0.2.7
+# Maintainer: koi
+_pkgname=dwm-rs
+pkgname=$_pkgname-git
+pkgver=0.2.0.r0.g0000000
 pkgrel=1
-pkgdesc='Small, memory-safe terminal emulator in Rust, ported from suckless st'
+pkgdesc="Safe, pure-Rust dynamic window manager with a built-in status bar"
 arch=('x86_64' 'aarch64')
-url='https://codeberg.org/kafudz/st-rs'
+url="https://codeberg.org/kafudz/dwm"
 license=('MIT')
-depends=('gcc-libs' 'glibc' 'libxkbcommon' 'wayland' 'libx11' 'libxcb' 'ttf-dejavu' 'ttf-jetbrains-mono-nerd')
-makedepends=('cargo' 'git' 'ncurses')
-optdepends=('noto-fonts-emoji: color emoji glyph coverage'
-            'noto-fonts-cjk: full Pan-CJK fallback glyph coverage (about 299 MiB installed)'
-            'adobe-source-han-sans-cn-fonts: Simplified Chinese fallback glyphs'
-            'adobe-source-han-sans-jp-fonts: Japanese fallback glyphs'
-            'adobe-source-han-sans-kr-fonts: Korean fallback glyphs'
-            'adobe-source-han-sans-tw-fonts: Traditional Chinese (Taiwan) fallback glyphs'
-            'adobe-source-han-sans-hk-fonts: Traditional Chinese (Hong Kong) fallback glyphs'
-            'wqy-microhei: compact Chinese outline fallback')
-source=("$pkgname::git+$url.git")
+
+# Pure Rust X11 protocol implementation (x11rb) means no libX11 runtime dependency.
+depends=('glibc' 'gcc-libs')
+makedepends=('cargo' 'git' 'rust')
+
+# CRITICAL: Arch clean chroots have no fonts. fontdb will panic in tests without this.
+checkdepends=('ttf-dejavu' 'fontconfig')
+
+optdepends=(
+  'st: default terminal bound to Mod+Return'
+  'xorg-xinit: for starting the X server and WM via startx'
+  'bluez-utils: Bluetooth status icon and popup (bluetoothctl)'
+)
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+
+# Cargo's release profile handles stripping and LTO. We disable makepkg's
+# stripping, LTO, and debug injection to prevent double-stripping artifacts
+# and ensure the binary exactly matches local `cargo build --release` validation.
+options=('!strip' '!lto' '!debug')
+
+# Override to build from a local clone (committed state only), e.g.:
+#   _repo=file:///home/koi/Codeberg/dwm makepkg -sri
+_repo=${_repo:-$url.git}
+source=("$pkgname::git+$_repo#branch=main")
 sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgname"
+  # Gracefully handle repositories with or without git tags
+  local _tag=$(git describe --tags --abbrev=0 2>/dev/null || echo "0.2.0")
+  local _commits=$(git rev-list --count HEAD)
+  local _hash=$(git rev-parse --short HEAD)
+  printf "%s.r%s.g%s" "${_tag#v}" "$_commits" "$_hash"
+}
 
 prepare() {
   cd "$pkgname"
-  export RUSTUP_TOOLCHAIN=stable
-  cargo fetch --target "$(rustc -vV | sed -n 's/host: //p')"
+  # Fetch dependencies offline to ensure reproducible builds in clean chroots
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
   cd "$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  
+  # Isolate Cargo from makepkg's environment flags
+  unset RUSTFLAGS DEBUG_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+  
+  # --frozen ensures Cargo uses the exact Cargo.lock without network access
   cargo build --frozen --release
 }
 
@@ -36,18 +65,29 @@ check() {
   cd "$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  unset RUSTFLAGS DEBUG_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+  
+  # Tests require system fonts (fontdb) to pass in a clean chroot
   cargo test --frozen --release
 }
 
 package() {
   cd "$pkgname"
-  install -Dm755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
-
-  # terminfo entries (st-rust, st-rust-256color)
-  install -dm755 "$pkgdir/usr/share/terminfo"
-  tic -sx -o "$pkgdir/usr/share/terminfo" st-rust.info
-
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  
+  # Install the binary
+  install -Dm755 "target/release/$_pkgname" "$pkgdir/usr/bin/$_pkgname"
+  
+  # Install documentation and license
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
-  install -Dm644 PORTING_NOTES.md "$pkgdir/usr/share/doc/$pkgname/PORTING_NOTES.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  
+  # Install XSession desktop entry for Display Managers (SDDM, LightDM, GDM)
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/xsessions/$_pkgname.desktop" <<EOF
+[Desktop Entry]
+Name=dwm-rs
+Comment=Safe, pure-Rust dynamic window manager
+Exec=$_pkgname
+Type=Application
+DesktopNames=dwm-rs
+EOF
 }
