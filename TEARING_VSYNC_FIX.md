@@ -1,52 +1,66 @@
-# Present refresh pacing and tear reduction
+# Present refresh pacing and client-render synchronization
 
-The built-in compositor presents its full-screen back buffer through the X11
-Present extension. Present requests are submitted without the asynchronous
-presentation option, so the server is asked to synchronize presentation to an
-eligible display refresh. A zero `target_msc` by itself is not an asynchronous
-tearing request; asynchronous presentation is controlled by the Present async
-option.
+The built-in compositor redirects application windows with Composite, paints
+their named pixmaps into full-screen buffers with Render, then presents those
+buffers through X Present. Present requests are submitted without the
+asynchronous option, so they are synchronized to an eligible display refresh.
+A zero `target_msc` by itself is not an asynchronous tearing request.
 
-The compositor now:
+The frame path uses two distinct synchronization barriers when X Sync 3.1 or
+newer is available:
+
+1. **Client-to-compositor barrier, before sampling windows.** Each output
+   buffer owns a screen-scoped X Sync fence. Before any window pixmap is
+   composited, the compositor resets and triggers that fence, then issues
+   `AwaitFence`. The X Sync protocol guarantees that `TriggerFence` becomes
+   signaled only after previously dispatched rendering requests affecting that
+   screen have completed, including requests from other clients. `AwaitFence`
+   prevents the compositor connection from processing the subsequent Render
+   requests until that signal occurs. This prevents the compositor from
+   sampling client surfaces in the middle of already-dispatched drawing.
+2. **Compositor-to-Present barrier, after painting.** After the compositor has
+   queued its own Render work, it resets and triggers the same fence again and
+   passes it as Present's `wait_fence`. Present therefore cannot consume the
+   output pixmap before the compositor's rendering has completed.
+
+Fences are created initially triggered so the first `ResetFence` is valid.
+The `AwaitFence` between each trigger and the next reset is important: X Sync
+allows the trigger's state change to be deferred until rendering completes.
+
+When X Sync fences are unavailable, the compositor falls back to a 1x1
+readback of its output pixmap. That orders the compositor's own output
+rendering before presentation, but cannot provide the same screen-wide
+client-render barrier. The compositor logs this fallback at startup.
+
+The compositor also:
 
 - subscribes to Present `CompleteNotify` and `IdleNotify`;
 - obtains an initial MSC notification before the first frame;
 - allows at most one outstanding Present request, avoiding a queue of stale
   frames;
-- asks Present for the next vertical blank with `target_msc = 0` and an empty
-  option mask. The server calculates the target from its own current clock, so
-  the request is always in the future and is executed as a driver page flip
-  rather than being downgraded to an in-place copy;
-- reads one pixel back from the completed back buffer before submitting it.
-  Composition is queued to the GPU; the server flips the buffer at the next
-  blank without waiting for that work. The read forces the queued rendering to
-  finish, so the flipped buffer is whole and the previous frame cannot show
-  through as a horizontal seam. The reply is discarded;
+- asks Present for the next vertical blank with `target_msc = 0`, a zero
+  divisor/remainder, and no asynchronous option. The driver may complete the
+  request as a flip or a copy; the compositor checks the reported completion
+  mode and switches to damage-limited copy mode when policy permits;
 - paces interactive move/resize from Present completion rather than a
-  wall-clock sleep. Applying the next geometry immediately after a frame
-  completes keeps submissions on the refresh cadence instead of drifting
-  relative to the vblank;
-- waits for `IdleNotify` before reusing a submitted pixmap;
+  wall-clock sleep;
+- waits for `IdleNotify` before reusing a submitted pixmap. `CompleteNotify`
+  alone does not guarantee that the server has stopped reading the pixmap;
 - ignores damage from windows parked entirely off-screen, so hidden clients
-  that keep animating cannot schedule a full render and flip every refresh;
-- keeps page flipping enabled by default. A flip swaps the scan-out buffer
-  atomically at the vertical blank, which is the only presentation mode that is
-  guaranteed tear-free. Present still falls back to a synchronized copy when
-  the driver cannot flip a given pixmap;
+  that keep animating cannot schedule a full render every refresh;
+- keeps page flipping enabled by default when the driver and CRTC layout allow
+  it. Present can fall back to a synchronized copy when the driver cannot flip;
 - offers `DWM_PRESENT_FORCE_COPY=1` to force `PresentOption::COPY` for
-  diagnostics. A full-screen copy has to finish inside the vertical blank;
-  when it does not, the scan-out catches up with the copy and the seam appears
-  near the top of the screen;
+  diagnostics. Damage-limited copy mode can reduce the work for small updates,
+  but large copies may still miss the vertical blank;
 - caches the root child list and screen geometry from structure events, so a
-  normal frame paints without `QueryTree` or `GetGeometry` round trips;
-- does not block on a per-frame X Sync fence. That fence only ordered this
-  client's own requests, not other clients' GPU rendering, so it added latency
-  without preventing mid-update sampling. The one-pixel readback above is a
-  round trip to the same connection, but it is the point where the server has to
-  finish the composition that the flip will display.
+  normal frame paints without `QueryTree` or `GetGeometry` round trips.
 
-Tear-free presentation still depends on the X server and driver. Composition
-itself guarantees that a frame is complete before it is handed to Present.
+Tear-free output still depends on the X server, driver, GPU scheduling, and
+display hardware. The two fences address the ordering between client drawing,
+compositor drawing, and Present; they cannot compensate for a driver that
+reports a flip but performs an in-place copy incorrectly.
+
 
 ## Test
 

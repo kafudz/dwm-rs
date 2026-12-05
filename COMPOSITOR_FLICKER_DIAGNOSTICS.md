@@ -1,18 +1,28 @@
 # Compositor presentation diagnostics
 
-The built-in compositor asks Present for a **page flip** (`options = 0`,
-`target_msc = 0`). A flip swaps the scan-out buffer atomically at the vertical
-blank and is the tear-free presentation mode. Asynchronous presentation is never
-enabled.
+The built-in compositor submits synchronous Present requests (`options = 0`,
+`target_msc = 0`). Asynchronous presentation is never enabled. The server may
+complete a request as a page flip or a copy; the compositor logs the actual
+completion mode and can switch to damage-limited copy mode when policy allows.
 
-Rendering itself is queued to the GPU asynchronously, and the X server does not
-wait for it before issuing the flip. The compositor therefore reads one pixel
-back from the finished back buffer before calling Present. The read forces the
-server to complete the queued composition, so the display engine cannot scan out
-a half-rendered buffer. The reply is discarded and costs one small round trip
-per frame.
+When X Sync 3.1 or newer is available, each output buffer has a screen-scoped
+fence that is used twice per frame:
 
-A synchronized copy is kept only as a diagnostic path:
+1. Before painting, `ResetFence` + `TriggerFence` + `AwaitFence` waits for
+   already-dispatched rendering operations from clients on that X screen. This
+   prevents the compositor from sampling a client pixmap while those operations
+   are still being executed.
+2. After painting, `ResetFence` + `TriggerFence` marks completion of the
+   compositor's own queued Render operations. The same fence is passed to
+   Present as `wait_fence`, so the output pixmap is not consumed before it is
+   ready.
+
+If X Sync fences are unavailable, the compositor reads one pixel from its
+output pixmap before Present. That fallback orders the compositor's own output
+rendering, but it cannot provide the screen-wide client-render barrier. Startup
+logs explicitly report whether the X Sync path is active.
+
+A synchronized copy can be selected as a diagnostic path:
 
 ```sh
 DWM_PRESENT_FORCE_COPY=1 ./target/release/dwm-rs
@@ -20,11 +30,12 @@ DWM_PRESENT_FORCE_COPY=1 ./target/release/dwm-rs
 
 Interpretation:
 
-- Default (flip) is smooth: the normal path is working.
-- Only `DWM_PRESENT_FORCE_COPY=1` tears: the full-screen copy is missing the
-  vertical blank on this driver, not the flip path.
-- Both tear: look at the composited content itself (a client pixmap sampled
-  mid-update) or at the driver's scan-out path.
+- Default mode is smooth: the normal presentation path is working.
+- Only `DWM_PRESENT_FORCE_COPY=1` tears: the copy path is missing the vertical
+  blank on this driver, not the page-flip path.
+- Both paths show a moving wave through window contents: investigate client
+  rendering synchronization and the X server's screen-scoped Sync fence
+  support, as well as the driver scan-out path.
 
 Present completion events log their mode at debug level (`COPY`, `FLIP`, `SKIP`,
 or `SUBOPTIMAL_COPY`). A skipped frame marks the compositor dirty so the latest

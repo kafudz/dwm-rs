@@ -15,17 +15,19 @@
 //!    window's child list. Damage is watched for every window in the tree,
 //!    because a top-level's storage also contains its descendants (the bar's
 //!    embedded tray icons, for example).
-//! 3. Paint the root background and every visible window into one of two
+//! 3. Before sampling client pixmaps, use an X Sync screen fence to wait for
+//!    rendering requests already dispatched by all clients on this X screen.
+//! 4. Paint the root background and every visible window into one of two
 //!    full-screen back buffers with `Render`.
-//! 4. Order that rendering before presentation, then hand the buffer to
-//!    Present, synchronized to the next vertical blank.
+//! 5. Trigger the same buffer's fence after composition and pass it to Present,
+//!    so the server cannot read the output before our Render work has completed.
 //!
 //! Two invariants are load-bearing and must not be relaxed:
 //!
-//! * Render requests only QUEUE GPU work. Both a page flip and a Present copy
-//!   read the buffer at the vertical blank, so rendering must be fenced ahead
-//!   of them in BOTH paths. Skipping the barrier in copy mode is what produced
-//!   a torn seam during fast drags and video playback.
+//! * X Sync is used in two ordered phases. Before painting, TriggerFence +
+//!   AwaitFence waits for already-dispatched client rendering on this screen;
+//!   after painting, the fence is triggered again and passed to Present so the
+//!   compositor's own Render work is complete before the output is consumed.
 //! * A submitted pixmap belongs to the server until `PresentIdleNotify`.
 //!   `CompleteNotify` is NOT that signal; releasing a buffer on completion let
 //!   the next frame's background pass overwrite pixels a copy was still
@@ -191,9 +193,11 @@ fn distinct_crtc_boxes(boxes: &[(i16, i16, u16, u16)]) -> usize {
 struct Buffer {
     pixmap: Pixmap,
     picture: Picture,
-    /// Sync fence on `pixmap`. Present waits on it before reading the buffer,
-    /// which is what orders the Render work ahead of the copy or flip.
-    /// `NONE` when fences are unavailable; `render` then uses a readback.
+    /// Screen-scoped Sync fence created on `pixmap`'s screen. Each frame uses
+    /// it first to wait for dispatched client rendering, then again to order
+    /// this compositor's Render work before Present consumes the output.
+    /// `NONE` when Sync fences are unavailable; `render` uses a readback only
+    /// for output-buffer ordering in that fallback mode.
     fence: Fence,
     /// Serial of the frame currently using this buffer.
     serial: u32,
@@ -533,10 +537,10 @@ impl Compositor {
             }
         }
 
-        // Fences let the SERVER wait for our rendering to finish before it
-        // copies or flips. Without them the only way to order GPU work ahead
-        // of Present is a blocking readback, and skipping that ordering is
-        // what produces a torn frame. Fences need Sync 3.1.
+        // Sync 3.1 fences provide both barriers used by render(): a
+        // screen-wide client-render barrier before sampling windows, and an
+        // output-render barrier before Present consumes our back buffer.
+        // Without fences, a readback can order only our own output work.
         self.fences = matches!(
             conn.extension_information(sync::X11_EXTENSION_NAME),
             Ok(Some(_))
@@ -547,8 +551,14 @@ impl Compositor {
             .is_some_and(|reply| {
                 reply.major_version > 3 || (reply.major_version == 3 && reply.minor_version >= 1)
             });
-        if !self.fences {
-            tracing::info!("Sync fences unavailable; frames are ordered with a readback barrier");
+        if self.fences {
+            tracing::info!(
+                "X Sync screen-render barriers enabled for client and compositor rendering"
+            );
+        } else {
+            tracing::info!(
+                "X Sync fences unavailable; client-render synchronization is limited and output frames use a readback barrier"
+            );
         }
 
         self.choose_present_mode(conn);
@@ -617,17 +627,17 @@ impl Compositor {
                 return Err(err.into());
             }
 
-            // The fence XID is supplied by the client:
-            //   sync_create_fence(drawable, fence, initially_triggered)
-            // It is created on the buffer pixmap so the server can order our
-            // Render work ahead of the Present copy or flip. If creation fails
-            // the buffer keeps `NONE` and `render()` falls back to the 1x1
-            // readback barrier, so correctness never depends on fences.
+            // The fence is screen-scoped (the pixmap selects the screen).
+            // Start triggered so the first frame can legally ResetFence before
+            // using TriggerFence + AwaitFence as the client-render barrier.
+            // After compositing, it is triggered again and supplied to Present
+            // to order our own Render work before the output buffer is consumed.
+            // If creation fails, retain the readback fallback for output ordering.
             let mut fence = x11rb::NONE;
             if self.fences {
                 if let Ok(id) = conn.generate_id() {
                     let created = conn
-                        .sync_create_fence(pixmap, id, false)
+                        .sync_create_fence(pixmap, id, true)
                         .map(|cookie| cookie.check().is_ok())
                         .unwrap_or(false);
                     if created {
@@ -1230,6 +1240,23 @@ impl Compositor {
             self.children.clone()
         };
 
+        // A screen-scoped Sync fence is the client-to-compositor barrier.
+        // TriggerFence becomes signaled only after previously dispatched
+        // rendering requests affecting this X screen have completed, including
+        // requests from other clients. AwaitFence prevents the server from
+        // processing the Render requests below until that work is complete.
+        //
+        // The fence starts triggered (and is left triggered by the previous
+        // output phase), so ResetFence is valid here. AwaitFence is essential:
+        // TriggerFence alone only queues a future state transition and does not
+        // make following requests wait for that transition.
+        let wait_fence = self.buffers[buffer_idx].fence;
+        if wait_fence != x11rb::NONE {
+            conn.sync_reset_fence(wait_fence)?;
+            conn.sync_trigger_fence(wait_fence)?;
+            conn.sync_await_fence(&[wait_fence])?;
+        }
+
         let buffer_picture = self.buffers[buffer_idx].picture;
         // Clip to the exact rectangles: a small update costs a small amount of
         // drawing AND a small copy, which is what lets the copy finish inside
@@ -1332,32 +1359,28 @@ impl Compositor {
             return Ok(());
         }
 
-        // Render requests only queue GPU work; the server does not wait for it.
-        // Present reads this buffer at the next vertical blank, so without an
-        // explicit barrier an unfinished composite is copied or scanned out and
-        // the previous frame shows through as a horizontal seam. This applies
-        // to BOTH paths: a copy is a GPU blit just like a flip is a GPU
-        // scan-out, and request order alone does not order them.
-        //
-        // A Sync fence is preferred: the server waits on it before touching the
-        // buffer, with no client stall. Without fences, fall back to a 1x1
-        // readback, whose reply cannot arrive before the rendering is done.
-        let wait_fence = self.buffers[buffer_idx].fence;
+        // The client-render barrier above has completed. Now order our own
+        // queued Render operations before Present consumes this output pixmap.
+        // The Present wait-fence handles that second phase without requiring a
+        // CPU readback. On servers without Sync fences, a 1x1 readback remains
+        // the fallback for ordering our own output rendering.
         if wait_fence != x11rb::NONE {
-            let _ = conn.sync_reset_fence(wait_fence);
-            let _ = conn.sync_trigger_fence(wait_fence);
-        } else if let Ok(cookie) = conn.get_image(
-            ImageFormat::Z_PIXMAP,
-            self.buffers[buffer_idx].pixmap,
-            i16::try_from(self.width.saturating_sub(1)).unwrap_or(0),
-            i16::try_from(self.height.saturating_sub(1)).unwrap_or(0),
-            1,
-            1,
-            !0,
-        ) {
-            if cookie.reply().is_err() {
-                tracing::debug!("could not synchronize the composited frame");
-            }
+            conn.sync_reset_fence(wait_fence)?;
+            conn.sync_trigger_fence(wait_fence)?;
+        } else {
+            // Do not silently present an unordered frame if readback fails.
+            // A failed barrier is a compositor error, not a safe fallback.
+            let _reply = conn
+                .get_image(
+                    ImageFormat::Z_PIXMAP,
+                    self.buffers[buffer_idx].pixmap,
+                    i16::try_from(self.width.saturating_sub(1)).unwrap_or(0),
+                    i16::try_from(self.height.saturating_sub(1)).unwrap_or(0),
+                    1,
+                    1,
+                    !0,
+                )?
+                .reply()?;
         }
 
         self.serial = self.serial.wrapping_add(1).max(1);
