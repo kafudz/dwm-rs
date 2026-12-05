@@ -1,55 +1,37 @@
 [package]
-name = "dwm-rs"
-version = "0.2.0"
+name = "st-rust"
+version = "0.2.7"
 edition = "2021"
 rust-version = "1.82"
+description = "A small, memory-safe Rust terminal emulator inspired by suckless st"
 license = "MIT"
-description = "A safe, pure-Rust port of the kafudz/dwm patch set"
-readme = "README.md"
-repository = "https://codeberg.org/kafudz/dwm"
-
-[dependencies]
-anyhow = "1"
-fontdb = "0.24"
-fontdue = "0.9"
-slab = "0.4"
-# Safe kernel poll(2) and waitpid(2) bindings for X11 readiness and child cleanup.
-rustix = { version = "1.1.6", features = ["event", "process"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# Only the X11 protocol extensions used by this crate are enabled.
-# `present` drives tear-free, vsynced frame swaps.
-# `composite`/`damage`/`render`/`shape` implement the built-in compositor.
-x11rb = { version = "0.13", features = ["image", "randr", "composite", "damage", "xfixes", "dri3", "image", "present", "randr", "render", "shape", "sync", "xkb"] }
 
 [features]
-default = [
-    "systray",
-    "text",
-    "multi-monitor",
-    "mouse",
-    "rules",
-    "refresh-rate",
-]
-# System tray ownership and XEmbed icon docking.
-systray = []
-# Alias used by the upstream patch name.
-xembed = ["systray"]
-# Bar text rendering (Xft-equivalent TrueType/Nerd Font rendering).
-text = []
-# RandR monitor discovery and per-monitor state.
-multi-monitor = []
-# Mouse move/resize and focus-follows-mouse.
-mouse = []
-# WM_CLASS / title window rules.
-rules = []
-# Throttle interactive move/resize to Config::refresh_rate so high-polling
-# pointer devices do not flood the X server with geometry updates.
-refresh-rate = []
-refresh_rate = ["refresh-rate"]
+default = []
+# Enables renderer timing and bounded-cache hit/eviction statistics. Disabled
+# in normal builds so the default render loop does not call the clock or count.
+renderer-profile = []
+
+[[bin]]
+name = "st-rust"
+path = "src/main.rs"
+
+[dependencies]
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+fontdue = "0.9.4"
+portable-pty = "0.9.0"
+softbuffer = "0.4.8"
+unicode-width = "0.2"
+unicode-segmentation = "1.12.0"
+rustybuzz = "0.20.1"
+swash = "0.2.10"
+winit = "0.30.13"
 
 [profile.release]
-lto = true
+lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.dev]
+opt-level = 1
