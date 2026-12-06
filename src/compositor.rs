@@ -102,6 +102,12 @@ const SKIP_STRIKE_LIMIT: u8 = 3;
 /// when the server sends no RandR event.
 const RESUME_JUMP: Duration = Duration::from_secs(2);
 
+/// While the compositor is active, wake at least this often so a resume is
+/// noticed even when the server sends no RandR event and the user provides no
+/// input. Without it the event loop blocks in `wait_for_event` and the stale
+/// presentation path can stay latched after sleep.
+const RESUME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Frames are held back this long after a resume or a modeset. The driver is
 /// still re-initialising the display then; presenting into it makes Present
 /// refuse flips and fall back to copies, which tear.
@@ -1026,7 +1032,14 @@ impl Compositor {
         let watchdog = self
             .pending_since
             .map(|since| since + PENDING_FRAME_TIMEOUT);
-        [self.hold_until, watchdog].into_iter().flatten().min()
+        // Always leave a resume-check wake-up pending. `present_if_dirty` is
+        // the only place that can observe a suspend/resume without a server
+        // event, so the loop must not block indefinitely while it is active.
+        let resume_check = Some(Instant::now() + RESUME_CHECK_INTERVAL);
+        [self.hold_until, watchdog, resume_check]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Full reset after a resume from suspend.
@@ -2003,6 +2016,13 @@ mod tests {
         // PresentOptionCopy is 2; Async is 1. Requesting the wrong bit would
         // silently ask for an asynchronous (tearing) presentation.
         assert_eq!(PRESENT_OPTION_COPY, 2);
+    }
+
+    #[test]
+    fn resume_check_wakes_before_the_suspend_jump_can_be_missed() {
+        // `next_deadline` must schedule a wake-up well inside the window in
+        // which the monotonic/realtime divergence still proves a resume.
+        assert!(RESUME_CHECK_INTERVAL < RESUME_JUMP);
     }
 
     #[test]

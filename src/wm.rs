@@ -2515,20 +2515,15 @@ impl Wm {
         self.bar.network_span(status_x, &self.network_text)
     }
 
-    /// Left edge of the controls before the status-label cluster on monitor
-    /// `mon_idx`: the Caps Lock indicator while Caps Lock is on, otherwise the
-    /// launcher (the indicator is not drawn and takes no space when off).
-    /// The tray and the center module anchor to this. Mirrors `Bar::draw`.
-    pub fn caps_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
-        let status_x = self.status_x(mon_idx)?;
-        let network = self.network_span(mon_idx);
-        if self.caps_lock {
-            Some(self.bar.caps_span(network, status_x))
-        } else {
-            self.bar
-                .launcher_span_for_status(network, status_x)
-                .or_else(|| Some(self.bar.caps_span(network, status_x)))
-        }
+    /// Left edge of the right-hand controls on monitor `mon_idx`. The launcher
+    /// is the leftmost control; without text rendering the network cluster or
+    /// the status area itself is the boundary. The tray and the center module
+    /// anchor to this. Mirrors `Bar::draw`.
+    fn controls_left(&self, mon_idx: usize) -> Option<i32> {
+        self.launcher_span(mon_idx)
+            .map(|(x, _)| x)
+            .or_else(|| self.network_span(mon_idx).map(|(x, _)| x))
+            .or_else(|| self.status_x(mon_idx))
     }
 
     /// Box `(x, width)` of the launcher icon on monitor `mon_idx`: right of
@@ -2561,9 +2556,9 @@ impl Wm {
         if let Some((network_x, _)) = self.network_span(mon_idx) {
             right = right.min(network_x);
         }
-        let caps = self.caps_span(mon_idx);
-        if let Some((caps_x, _)) = caps {
-            right = right.min(caps_x);
+        let controls_left = self.controls_left(mon_idx);
+        if let Some(controls_x) = controls_left {
+            right = right.min(controls_x);
         }
         // Preserve the legacy before-status tray reservation in non-centered
         // systray modes. This matches Bar::draw and the previous event
@@ -2574,7 +2569,7 @@ impl Wm {
                 .bar
                 .scaled_px(self.config.systray_network_gap)
                 .min(i32::MAX as u32) as i32;
-            let anchor = caps.map(|(caps_x, _)| caps_x).unwrap_or(right);
+            let anchor = controls_left.unwrap_or(right);
             let tray_left = anchor
                 .saturating_sub(tray_width.min(i32::MAX as u32) as i32)
                 .saturating_sub(tray_gap);
@@ -3256,7 +3251,7 @@ impl Wm {
                 self.status_width(idx),
                 // The tray follows the clock within the dynamically balanced
                 // center module and remains before right-side controls.
-                self.caps_span(idx).map(|(x, _)| x),
+                self.controls_left(idx),
                 self.center_module_layout_for_monitor(idx)
                     .and_then(|layout| layout.tray_clock_right),
             ),

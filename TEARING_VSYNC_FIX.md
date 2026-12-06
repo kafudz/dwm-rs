@@ -139,5 +139,7 @@ copies.
 
 Changes: resume now clears the pending frame and recreates the buffers; frames
 are held 250 ms after a resume or RandR change; a compositor that stopped on an
-error is restarted with 1 s..30 s backoff; the event loop sleeps until the next
-compositor deadline instead of blocking forever.
+error is restarted with 1 s..30 s backoff; while the compositor is active the
+event loop wakes at least once a second to check the monotonic/realtime clock
+divergence, so a resume is noticed even when the server sends no RandR event and
+no input arrives. It no longer blocks indefinitely in `wait_for_event`.

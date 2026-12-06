@@ -205,7 +205,8 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
 - The launcher icon is replaced by the text label `MENU`, drawn in the bar font
   with the same colour and popup overline as before.
 - The button width is the measured label width (at least the old 14 px cell),
-  shared by drawing and click hit-testing; the 20 px / 15 px gaps are unchanged.
+  shared by drawing and click hit-testing; the 15 px launcher-to-status gap is
+  unchanged.
 
 ## Rendering: linear-light text blending
 
@@ -236,7 +237,7 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
 - Compositor self-heals after errors and fully resets after resume (see TEARING_VSYNC_FIX.md).
 
 
-- System tray now sits immediately left of Caps Lock (`systray_centered: false`).
+- System tray now sits immediately left of the MENU launcher (`systray_centered: false`).
 - Popup overline is in step with the popup window: it appears when the clock/status popup maps and disappears the moment it unmaps. A process descriptor wakes the event loop as soon as the popup process exits, so the 250 ms detection lag is gone.
 
-- Caps Lock indicator is drawn only while Caps Lock is on and takes no space otherwise; the tray sits directly before the MENU launcher, moving left of the indicator while it is shown.
+- Caps Lock indicator now sits with the centred clock, immediately left of the clock icon, and is drawn only while Caps Lock is on. It takes no space when off and is hidden instead of overlapping the workspace/layout prefix on narrow bars.

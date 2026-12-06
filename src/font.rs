@@ -618,6 +618,49 @@ impl FontSet {
         );
     }
 
+    /// Cap-height centre of text drawn by [`Self::draw_text_at`] with `y` as
+    /// the top of its line box.
+    pub fn cap_center_at(&self, y: i32) -> i32 {
+        let baseline = y as i64 + self.ascent as i64;
+        (baseline - self.cap_ymin as i64 - self.cap_height as i64 / 2)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    }
+
+    /// Draw a fitted icon with its visible ink vertically centred on the cap
+    /// height of text drawn at `y` by [`Self::draw_text_at`]. Popup rows use
+    /// this so an icon and its label share one optical centre.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_icon_centered_on_text(
+        &self,
+        buf: &mut [u32],
+        img_w: u32,
+        img_h: u32,
+        x: i32,
+        y: i32,
+        box_w: u32,
+        box_h: u32,
+        c: char,
+        fg: u32,
+    ) {
+        let Some(glyph) = self.fitted_icon_glyph(c, box_w, box_h) else {
+            return;
+        };
+        let metrics = &glyph.metrics;
+        let left = x as i64 + (box_w as i64 - metrics.width as i64) / 2;
+        let top = self.cap_center_at(y) as i64 - metrics.height as i64 / 2;
+        Self::blit_bitmap(
+            buf,
+            img_w,
+            img_h,
+            left,
+            top,
+            metrics.width,
+            metrics.height,
+            &glyph.pixels,
+            fg,
+        );
+    }
+
     fn blit(
         &self,
         buf: &mut [u32],
@@ -851,6 +894,46 @@ mod tests {
             (ink_center - font.cap_center_y(height as u32)).abs() <= 1,
             "icon ink centre {ink_center} should match text cap centre {}",
             font.cap_center_y(height as u32)
+        );
+    }
+
+    #[test]
+    fn popup_icon_aligns_with_the_cap_height_of_its_row_text() {
+        let Ok(font) = FontSet::load("DejaVu Sans:size=14") else {
+            // Font availability varies across minimal CI images.
+            return;
+        };
+        let (width, height) = (40usize, 40usize);
+        let text_top = 7i32;
+        let mut pixels = vec![0u32; width * height];
+        font.draw_icon_centered_on_text(
+            &mut pixels,
+            width as u32,
+            height as u32,
+            8,
+            text_top,
+            12,
+            12,
+            'A',
+            0x00ff_ffff,
+        );
+
+        let mut min_y = height;
+        let mut max_y = 0usize;
+        for y in 0..height {
+            for x in 0..width {
+                if pixels[y * width + x] != 0 {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(max_y >= min_y, "expected the popup glyph to render");
+        let ink_center = (min_y + max_y) as i32 / 2;
+        assert!(
+            (ink_center - font.cap_center_at(text_top)).abs() <= 1,
+            "icon ink centre {ink_center} should match row text cap centre {}",
+            font.cap_center_at(text_top)
         );
     }
 

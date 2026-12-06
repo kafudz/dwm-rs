@@ -2339,13 +2339,12 @@ fn draw(
         let y = top + (row_h.saturating_sub(font.height) / 2) as i32 - 1;
         let icon = live_icon(l, &panel);
         if let Some(glyph) = icon.chars().next() {
-            let icon_y = top + (row_h.saturating_sub(popup_icon_sz) / 2) as i32;
-            font.draw_icon_fitted(
+            font.draw_icon_centered_on_text(
                 &mut pixels,
                 w,
                 h,
                 pad as i32,
-                icon_y,
+                y,
                 popup_icon_sz,
                 popup_icon_sz,
                 glyph,
@@ -2773,13 +2772,12 @@ fn draw_prompt(
     let text_x = (pad + icon_col) as i32;
 
     let top = layout.row_top(0);
-    let icon_y = top + (layout.row_h.saturating_sub(popup_icon_sz) / 2) as i32;
-    font.draw_icon_fitted(
+    font.draw_icon_centered_on_text(
         &mut pixels,
         w,
         h,
         pad as i32,
-        icon_y,
+        text_y(top),
         popup_icon_sz,
         popup_icon_sz,
         ICON_LOCK.chars().next().unwrap_or(' '),

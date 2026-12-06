@@ -585,13 +585,12 @@ fn draw(
     let weather_text_x = (PAD + WEATHER_ICON_COL) as i32;
     let line1_y = weather_top + 2;
     let line2_y = line1_y + font.height as i32;
-    let icon_y = weather_top + (m.weather_h.saturating_sub(POPUP_ICON_SIZE) / 2) as i32;
-    font.draw_icon_fitted(
+    font.draw_icon_centered_on_text(
         pixels,
         w,
         h,
         PAD as i32,
-        icon_y,
+        line1_y,
         POPUP_ICON_SIZE,
         POPUP_ICON_SIZE,
         weather.icon().chars().next().unwrap_or(' '),
