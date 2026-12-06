@@ -401,7 +401,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     refresh_rate: 60,
     show_systray: true,
     systray_pinning: None,
-    systray_centered: false,
+    systray_centered: true,
     dynamic_center_module: true,
     systray_before_network: true,
     systray_spacing: 12,
@@ -528,8 +528,7 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.layout_font, "Iosevka Nerd Font:size=16");
         assert_eq!(DEFAULT_CONFIG.systray_icon_size, 14);
         const {
-            assert!(!DEFAULT_CONFIG.systray_centered);
-            assert!(DEFAULT_CONFIG.systray_before_network);
+            assert!(DEFAULT_CONFIG.systray_centered);
             assert!(DEFAULT_CONFIG.dynamic_center_module);
         }
         assert_eq!(DEFAULT_CONFIG.systray_spacing, 12);

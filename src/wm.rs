@@ -10,7 +10,7 @@ use slab::Slab;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, NotifyMask as RandrNotifyMask};
 use x11rb::protocol::xproto::{
-    AtomEnum, ButtonIndex, ChangeWindowAttributesAux, ConfigureNotifyEvent, ConfigureWindowAux,
+    ButtonIndex, ChangeWindowAttributesAux, ConfigureNotifyEvent, ConfigureWindowAux,
     ConnectionExt, EventMask, GrabMode, GrabStatus, InputFocus, MapState, ModMask, StackMode,
     Window,
 };
@@ -179,13 +179,6 @@ pub struct Wm {
     popup_child: Option<(PopupKind, Child)>,
     /// Bar icon that opened the active popup, and the monitor it sits on.
     active_popup: Option<(usize, PopupAnchor)>,
-    /// The popup's own window, once it is on screen. The bar overline follows
-    /// this window: it appears when the popup maps and goes when it unmaps.
-    popup_window: Option<Window>,
-    /// Whether the overline of `active_popup` is currently shown.
-    popup_visible: bool,
-    /// Process file descriptor of the popup child; readable the moment it exits.
-    popup_pidfd: Option<(u32, std::os::fd::OwnedFd)>,
     /// Events that arrived while a pointer grab was active. The nested grab
     /// loop consumes motion/release events and defers everything else so the
     /// main dispatch loop still sees it. Those events have already been fed to
@@ -385,9 +378,6 @@ impl Wm {
             randr,
             popup_child: None,
             active_popup: None,
-            popup_window: None,
-            popup_visible: false,
-            popup_pidfd: None,
             deferred_events: VecDeque::new(),
             compositor_retry_at: None,
             compositor_retry_delay: COMPOSITOR_RETRY_MIN,
@@ -753,38 +743,13 @@ impl Wm {
             let Some(timeout) = self.idle_timeout() else {
                 return Ok(self.conn.wait_for_event()?);
             };
-            self.watch_popup_exit();
-            crate::util::wait_for_x_input_or_fd(
-                &self.conn,
-                self.popup_pidfd.as_ref().map(|(_, fd)| fd),
-                timeout,
-            )?;
+            crate::util::wait_for_x_input(&self.conn, timeout)?;
             // A timeout is a normal wake-up: try_wait() performs waitpid(WNOHANG)
             // and reaps an exited child without blocking the X11 event loop.
             self.poll_popup_child();
             self.present_compositor();
             let _ = self.conn.flush();
         }
-    }
-
-    /// Keep a process file descriptor for the popup child so its exit wakes the
-    /// event loop at once. Without it (older kernels) the 250 ms poll remains.
-    fn watch_popup_exit(&mut self) {
-        let pid = self.popup_child.as_ref().map(|(_, child)| child.id());
-        let Some(pid) = pid else {
-            self.popup_pidfd = None;
-            return;
-        };
-        if self.popup_pidfd.as_ref().is_some_and(|(p, _)| *p == pid) {
-            return;
-        }
-        self.popup_pidfd = i32::try_from(pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-            .and_then(|pid| {
-                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
-            })
-            .map(|fd| (pid, fd));
     }
 
     /// Check the popup at each event-loop wake-up. During idle periods the
@@ -806,8 +771,6 @@ impl Wm {
             let popup_monitor = self.active_popup.map(|(mon_idx, _)| mon_idx);
             self.popup_child = None;
             self.active_popup = None;
-            self.popup_window = None;
-            self.popup_visible = false;
             if let Some(mon_idx) = popup_monitor {
                 self.draw_bar(mon_idx);
             }
@@ -837,45 +800,7 @@ impl Wm {
                 }
             }
         }
-        self.popup_window = None;
-        self.popup_visible = false;
         if let Some((mon_idx, _)) = self.active_popup.take() {
-            self.draw_bar(mon_idx);
-        }
-    }
-
-    /// An override-redirect window was mapped. If it is the window of the
-    /// popup that was just opened, show the overline now: line and popup appear
-    /// in the same frame instead of the line leading by the popup's start-up.
-    pub fn on_popup_map(&mut self, window: Window) {
-        if self.popup_child.is_none()
-            || self.popup_window.is_some()
-            || self.monitors.iter().any(|m| m.bar_window == window)
-        {
-            return;
-        }
-        let class = self
-            .atoms
-            .get_text(&self.conn, window, u32::from(AtomEnum::WM_CLASS));
-        if !class.starts_with("dwm-rs") {
-            return;
-        }
-        self.popup_window = Some(window);
-        self.popup_visible = true;
-        if let Some((mon_idx, _)) = self.active_popup {
-            self.draw_bar(mon_idx);
-        }
-    }
-
-    /// The popup window went away: drop the overline in the same event, even
-    /// if the popup process needs a moment longer to exit.
-    pub fn on_popup_unmap(&mut self, window: Window) {
-        if self.popup_window != Some(window) {
-            return;
-        }
-        self.popup_window = None;
-        self.popup_visible = false;
-        if let Some((mon_idx, _)) = self.active_popup {
             self.draw_bar(mon_idx);
         }
     }
@@ -2110,7 +2035,7 @@ impl Wm {
         let network_span = self.network_span(mon_idx);
         let active_popup = self
             .active_popup
-            .filter(|(idx, _)| *idx == mon_idx && self.popup_visible)
+            .filter(|(idx, _)| *idx == mon_idx)
             .map(|(_, anchor)| anchor);
         let conn = &self.conn;
         let atoms = &self.atoms;
@@ -2882,9 +2807,6 @@ impl Wm {
             Ok(child) => {
                 self.popup_child = Some((kind, child));
                 self.active_popup = Some((self.focused_monitor, anchor));
-                // The overline waits for the popup window to appear.
-                self.popup_window = None;
-                self.popup_visible = false;
                 self.draw_bar(self.focused_monitor);
             }
             Err(e) => {
@@ -2973,8 +2895,6 @@ impl Wm {
             Ok(child) => {
                 self.popup_child = Some((PopupKind::Menu, child));
                 self.active_popup = Some((monitor_idx, PopupAnchor::Launcher));
-                self.popup_window = None;
-                self.popup_visible = false;
                 self.draw_bar(monitor_idx);
             }
             Err(error) => {

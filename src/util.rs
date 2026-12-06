@@ -12,25 +12,11 @@ use x11rb::rust_connection::RustConnection;
 /// second while a popup sat idle. Input now wakes the process immediately and
 /// an idle popup wakes only when its next refresh is actually due.
 pub(crate) fn wait_for_x_input(conn: &RustConnection, timeout: Duration) -> rustix::io::Result<()> {
-    wait_for_x_input_or_fd(conn, None, timeout)
-}
-
-/// Like [`wait_for_x_input`], but also wakes as soon as `extra` becomes
-/// readable. A process file descriptor turns readable the instant that process
-/// exits, so the caller notices it immediately instead of at the next timeout.
-pub(crate) fn wait_for_x_input_or_fd(
-    conn: &RustConnection,
-    extra: Option<&std::os::fd::OwnedFd>,
-    timeout: Duration,
-) -> rustix::io::Result<()> {
     let limit = Timespec {
         tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
         tv_nsec: timeout.subsec_nanos() as _,
     };
-    let mut fds = vec![PollFd::new(conn.stream(), PollFlags::IN)];
-    if let Some(extra) = extra {
-        fds.push(PollFd::new(extra, PollFlags::IN));
-    }
+    let mut fds = [PollFd::new(conn.stream(), PollFlags::IN)];
     match poll(&mut fds, Some(&limit)) {
         Ok(_) => Ok(()),
         // A signal interrupted the wait; treat it like a completed timeout so
