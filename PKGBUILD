@@ -76,6 +76,10 @@ package() {
   
   # Install the binary
   install -Dm755 "target/release/$_pkgname" "$pkgdir/usr/bin/$_pkgname"
+
+  # Session wrapper: a display manager does not read ~/.xinitrc, so run it
+  # when present to keep the same environment, daemons and restart loop.
+  install -Dm755 contrib/dwm-rs-session "$pkgdir/usr/bin/dwm-rs-session"
   
   # Install documentation and license
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
@@ -86,7 +90,7 @@ package() {
 [Desktop Entry]
 Name=dwm-rs
 Comment=Safe, pure-Rust dynamic window manager
-Exec=$_pkgname
+Exec=dwm-rs-session
 Type=Application
 DesktopNames=dwm-rs
 EOF
