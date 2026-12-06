@@ -43,6 +43,7 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
             }
         }
         Event::UnmapNotify(e) => {
+            wm.on_popup_unmap(e.window);
             if wm
                 .systray
                 .as_mut()
@@ -58,6 +59,7 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
             }
         }
         Event::DestroyNotify(e) => {
+            wm.on_popup_unmap(e.window);
             let was_icon = wm
                 .systray
                 .as_ref()
@@ -292,6 +294,9 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
             }
         }
         Event::MapNotify(e) => {
+            if e.override_redirect {
+                wm.on_popup_map(e.window);
+            }
             if wm
                 .systray
                 .as_ref()

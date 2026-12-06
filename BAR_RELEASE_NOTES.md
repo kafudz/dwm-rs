@@ -234,3 +234,7 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
   read half-written.
 
 - Compositor self-heals after errors and fully resets after resume (see TEARING_VSYNC_FIX.md).
+
+
+- System tray now sits immediately left of Caps Lock (`systray_centered: false`).
+- Popup overline is in step with the popup window: it appears when the clock/status popup maps and disappears the moment it unmaps. A process descriptor wakes the event loop as soon as the popup process exits, so the 250 ms detection lag is gone.
