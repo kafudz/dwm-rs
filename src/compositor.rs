@@ -2009,7 +2009,7 @@ mod tests {
     fn a_single_downgrade_does_not_latch_the_copy_path() {
         // The resume regression: one refusal during driver re-init must not
         // permanently disable page flips.
-        assert!(COPY_DOWNGRADE_LIMIT > 1);
+        const { assert!(COPY_DOWNGRADE_LIMIT > 1) };
         let mut downgrades = 0u8;
         downgrades = downgrades.saturating_add(1);
         assert!(downgrades < COPY_DOWNGRADE_LIMIT);
