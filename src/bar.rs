@@ -27,8 +27,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
 use crate::clock::{
-    clock_text_parts, CAPS_ICON, CAPS_ICON_SIZE, CAPS_UNLOCK_ICON, CLOCK_ICON, CLOCK_ICON_GAP,
-    CLOCK_ICON_SIZE, LAUNCHER_GAP, LAUNCHER_ICON_SIZE, LAUNCHER_LABEL, LAUNCHER_NETWORK_GAP,
+    clock_text_parts, CAPS_ICON, CAPS_ICON_SIZE, CLOCK_ICON, CLOCK_ICON_GAP, CLOCK_ICON_SIZE,
+    LAUNCHER_GAP, LAUNCHER_ICON_SIZE, LAUNCHER_LABEL, LAUNCHER_NETWORK_GAP,
 };
 use crate::config::Config;
 use crate::font::{dpi_scale, parse_pattern, FontSet};
@@ -1063,13 +1063,11 @@ impl Bar {
         let caps_left = if cfg!(feature = "text") {
             let (caps, launcher) = self.status_icon_prefix_spans(net, status_x);
             let (caps_x, caps_sz) = caps;
-            if caps_x >= x {
-                let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
-                let (glyph, glyph_color) = if caps_lock {
-                    (CAPS_ICON.chars().next(), c.sel_bg)
-                } else {
-                    (CAPS_UNLOCK_ICON.chars().next(), c.norm_fg)
-                };
+            let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
+            // The indicator exists only while Caps Lock is on; otherwise it
+            // takes no space and the tray sits directly before the launcher.
+            if caps_lock && caps_x >= x {
+                let (glyph, glyph_color) = (CAPS_ICON.chars().next(), c.sel_bg);
                 if let Some(glyph) = glyph {
                     self.font.draw_icon_at_baseline(
                         &mut pixels,
@@ -1101,8 +1099,9 @@ impl Bar {
                     overline = Some(launcher_overline);
                 }
             }
-            right_limit = right_limit.min(caps_x.max(0));
-            Some(caps_x)
+            let controls_left = if caps_lock { caps_x } else { launcher_x };
+            right_limit = right_limit.min(controls_left.max(0));
+            Some(controls_left)
         } else {
             None
         };
@@ -1488,7 +1487,7 @@ mod tests {
             CLOCK_ICON_SIZE + CLOCK_ICON_GAP + 40
         );
         assert_eq!(CAPS_ICON.chars().count(), 1);
-        assert_eq!(CAPS_UNLOCK_ICON.chars().count(), 1);
+        assert_eq!(crate::clock::CAPS_UNLOCK_ICON.chars().count(), 1);
     }
 
     #[test]

@@ -827,16 +827,14 @@ mod tests {
 
     #[test]
     fn tray_width_includes_trailing_spacing_and_skips_inactive_icons() {
-        let mut config = crate::config::DEFAULT_CONFIG;
-        config.systray_centered = true;
+        let config = &crate::config::DEFAULT_CONFIG;
         let tray = tray(vec![icon(2, true), icon(3, false)]);
-        assert_eq!(tray.width(&config), config.systray_spacing + 16);
+        assert_eq!(tray.width(config), config.systray_spacing + 16);
     }
 
     #[test]
     fn centered_tray_gap_is_measured_to_first_icon_and_keeps_internal_spacing() {
         let mut config = crate::config::DEFAULT_CONFIG;
-        config.systray_centered = true;
         let two_icons = tray(vec![icon(2, true), icon(3, true)]);
 
         assert_eq!(tray_leading_spacing(&config), 0);
@@ -879,9 +877,7 @@ mod tests {
 
     #[test]
     fn tray_follows_the_centered_clock_and_stays_before_status_controls() {
-        let mut config = crate::config::DEFAULT_CONFIG;
-        config.systray_centered = true;
-        let config = &config;
+        let config = &crate::config::DEFAULT_CONFIG;
         let mon = Rect::new(0, 0, 1920, 32);
         assert_eq!(
             tray_x(mon, 64, 40, Some(1200), Some(1020), config),
@@ -897,9 +893,7 @@ mod tests {
 
     #[test]
     fn tray_is_hidden_instead_of_overlapping_when_clock_interval_is_too_narrow() {
-        let mut config = crate::config::DEFAULT_CONFIG;
-        config.systray_centered = true;
-        let config = &config;
+        let config = &crate::config::DEFAULT_CONFIG;
         let mon = Rect::new(0, 0, 1920, 32);
         assert_eq!(tray_x(mon, 150, 40, Some(1030), Some(1020), config), None);
         assert_eq!(tray_x(mon, 64, 40, Some(1200), None, config), None);
