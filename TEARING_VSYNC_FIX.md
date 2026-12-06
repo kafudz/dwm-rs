@@ -128,3 +128,16 @@ which left black or transparent bands.
 Now the previous image stays on screen until the client repaints (a Damage
 event) or 150 ms have passed, and every window is drawn at the exact size of
 its pixmap, which is read back from the server when it is named.
+
+## Tearing after suspend/resume
+
+Causes found: a render error right after resume permanently disabled the
+compositor (direct drawing, tearing, until restart); the resume path kept stale
+pending frames and buffers; the event loop could not fire the watchdog without
+an X event; frames presented while the driver was re-initialising fell back to
+copies.
+
+Changes: resume now clears the pending frame and recreates the buffers; frames
+are held 250 ms after a resume or RandR change; a compositor that stopped on an
+error is restarted with 1 s..30 s backoff; the event loop sleeps until the next
+compositor deadline instead of blocking forever.

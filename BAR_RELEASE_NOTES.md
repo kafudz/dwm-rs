@@ -232,3 +232,5 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
 - Tray: at most 64 docked icons; further dock requests are ignored.
 - Weather cache is written to a temporary file and renamed, so it is never
   read half-written.
+
+- Compositor self-heals after errors and fully resets after resume (see TEARING_VSYNC_FIX.md).

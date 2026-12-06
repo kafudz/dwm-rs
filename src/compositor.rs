@@ -102,6 +102,11 @@ const SKIP_STRIKE_LIMIT: u8 = 3;
 /// when the server sends no RandR event.
 const RESUME_JUMP: Duration = Duration::from_secs(2);
 
+/// Frames are held back this long after a resume or a modeset. The driver is
+/// still re-initialising the display then; presenting into it makes Present
+/// refuse flips and fall back to copies, which tear.
+const SETTLE_DELAY: Duration = Duration::from_millis(250);
+
 /// Axis-aligned rectangle in root coordinates, stored as two corners so that
 /// unions and clipping are plain min/max arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,6 +317,11 @@ pub struct Compositor {
     last_msc: u64,
     /// Monotonic/realtime pair used to detect suspend without a server event.
     last_tick: Option<(Instant, SystemTime)>,
+    /// No frames are submitted before this instant (resume / modeset settling).
+    hold_until: Option<Instant>,
+    /// Disabled by an error rather than on purpose, so the window manager
+    /// should try to bring the compositor back.
+    failed: bool,
     /// Diagnostic override: ask Present for a copy instead of a flip.
     force_copy: bool,
     policy: PresentPolicy,
@@ -447,6 +457,8 @@ impl Compositor {
             skip_strikes: 0,
             last_msc: 0,
             last_tick: None,
+            hold_until: None,
+            failed: false,
             force_copy,
             policy: PresentPolicy::from_env(),
             copy_mode: false,
@@ -984,6 +996,58 @@ impl Compositor {
         self.dirty = true;
     }
 
+    /// Hold frames back briefly while the display settles.
+    fn settle(&mut self) {
+        self.hold_until = Some(Instant::now() + SETTLE_DELAY);
+    }
+
+    /// Stop after an error and ask the window manager to try again later.
+    /// Without this, one transient failure right after a resume left the
+    /// session on direct rendering (tearing) until dwm-rs was restarted.
+    fn fail(&mut self, conn: &RustConnection, err: &anyhow::Error) {
+        tracing::warn!("compositor disabled after an error: {err:#}");
+        self.shutdown(conn);
+        self.failed = true;
+        present::set_compositor_active(false);
+    }
+
+    /// True when the compositor stopped because of an error (not because
+    /// another compositor took over) and should be started again.
+    pub fn needs_restart(&self) -> bool {
+        !self.active && self.failed
+    }
+
+    /// Earliest time `present_if_dirty` has to run even if no X event comes:
+    /// the end of a settle period or the pending-frame watchdog.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if !self.active {
+            return None;
+        }
+        let watchdog = self
+            .pending_since
+            .map(|since| since + PENDING_FRAME_TIMEOUT);
+        [self.hold_until, watchdog].into_iter().flatten().min()
+    }
+
+    /// Full reset after a resume from suspend.
+    ///
+    /// Everything the compositor believed about the display is stale: frames in
+    /// flight were dropped by the driver (their completion events will never
+    /// come), the buffers may have been scanned out from a mode that no longer
+    /// exists, and the CRTC may be re-initialised. Fresh buffers give Present
+    /// new framebuffers to flip to. Freeing the old pixmaps is safe: the server
+    /// holds its own reference to anything Present still uses.
+    fn resume_reset(&mut self, conn: &RustConnection) {
+        self.pending_serial = None;
+        self.pending_since = None;
+        self.settle();
+        if let Err(err) = self.create_buffers(conn) {
+            self.fail(conn, &err);
+            return;
+        }
+        self.revalidate(conn);
+    }
+
     /// Detect a resume from suspend without needing a server event.
     ///
     /// `CLOCK_MONOTONIC` (behind `Instant`) does not advance while the machine
@@ -1000,8 +1064,8 @@ impl Compositor {
         });
         self.last_tick = Some((mono, wall));
         if resumed {
-            tracing::info!("resume from suspend detected; re-probing the presentation path");
-            self.revalidate(conn);
+            tracing::info!("resume from suspend detected; resetting the presentation path");
+            self.resume_reset(conn);
         }
     }
 
@@ -1060,8 +1124,7 @@ impl Compositor {
                             | present_proto::CompleteMode::SUBOPTIMAL_COPY => {
                                 self.skip_strikes = 0;
                                 if !self.force_copy && !self.copy_mode {
-                                    self.copy_downgrades =
-                                        self.copy_downgrades.saturating_add(1);
+                                    self.copy_downgrades = self.copy_downgrades.saturating_add(1);
                                     if self.policy == PresentPolicy::Auto
                                         && self.copy_downgrades >= COPY_DOWNGRADE_LIMIT
                                     {
@@ -1134,6 +1197,7 @@ impl Compositor {
                     self.pending_size = Some((e.width, e.height));
                     // A modeset can both change the CRTC layout and invalidate
                     // the back buffers, so re-probe rather than only damage.
+                    self.settle();
                     self.revalidate(conn);
                     return;
                 }
@@ -1203,6 +1267,7 @@ impl Compositor {
             // A CRTC change can alter whether a page flip is possible even
             // when the root size does not change (mirroring, cloning, resume).
             Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+                self.settle();
                 self.revalidate(conn);
             }
             Event::SelectionClear(e) if e.selection == self.cm_atom => {
@@ -1280,7 +1345,11 @@ impl Compositor {
             above_position + 1
         };
         let window = self.children.remove(position);
-        let target = if position < target { target - 1 } else { target };
+        let target = if position < target {
+            target - 1
+        } else {
+            target
+        };
         self.children
             .insert(target.min(self.children.len()), window);
     }
@@ -1293,6 +1362,18 @@ impl Compositor {
         // Before the dirty check: a resumed machine may have nothing marked
         // dirty yet, but the presentation path still has to be re-probed.
         self.check_for_resume(conn);
+        if !self.active {
+            return;
+        }
+        if let Some(until) = self.hold_until {
+            if Instant::now() < until {
+                // Frames resume at the deadline; the window manager wakes us
+                // then even when no X event arrives.
+                return;
+            }
+            self.hold_until = None;
+            self.dirty = true;
+        }
 
         // A frame that never completes must not block every later frame. Only
         // the pipeline slot is released here; a pixmap still marked busy is
@@ -1309,9 +1390,7 @@ impl Compositor {
             return;
         }
         if let Err(err) = self.render(conn) {
-            tracing::warn!("compositor disabled after an error: {err:#}");
-            self.shutdown(conn);
-            present::set_compositor_active(false);
+            self.fail(conn, &err);
         }
     }
 

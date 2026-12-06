@@ -5,8 +5,6 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use rustix::event::{poll, PollFd, PollFlags, Timespec};
-
 use anyhow::{anyhow, Result};
 use slab::Slab;
 use x11rb::connection::Connection;
@@ -34,12 +32,11 @@ use crate::rules;
 use crate::systray::Systray;
 use crate::util::{effective_status_width, resolve_status_text, Rect, NUM_TAGS, TAGMASK};
 
-/// Maximum idle time between child-state checks while a popup is alive.
-/// The X11 socket is polled by the kernel, so this timeout does not spin a CPU.
-const CHILD_CLEANUP_INTERVAL: Timespec = Timespec {
-    tv_sec: 0,
-    tv_nsec: 250_000_000,
-};
+/// Restart delays for a compositor that stopped on an error.
+const COMPOSITOR_RETRY_MIN: Duration = Duration::from_secs(1);
+const COMPOSITOR_RETRY_MAX: Duration = Duration::from_secs(30);
+/// A restart that survives this long counts as stable.
+const COMPOSITOR_STABLE_AFTER: Duration = Duration::from_secs(60);
 
 /// X11 borders on 32-bit ARGB clients use the high byte as alpha. Configured
 /// colours are plain RGB with alpha 0, which makes Chromium's border invisible
@@ -187,6 +184,13 @@ pub struct Wm {
     /// main dispatch loop still sees it. Those events have already been fed to
     /// the compositor and must use the policy-only dispatcher.
     deferred_events: VecDeque<Event>,
+    /// When to try starting the compositor again after it failed.
+    compositor_retry_at: Option<Instant>,
+    /// Delay before the next restart attempt; doubles while restarts keep
+    /// failing and returns to one second once the compositor stays up.
+    compositor_retry_delay: Duration,
+    /// When the compositor was last restarted after a failure.
+    compositor_restarted_at: Option<Instant>,
     /// A root-window click grab is installed while a dismissible popup is
     /// mapped, so a click outside it can close it.
     popup_grab: bool,
@@ -375,6 +379,9 @@ impl Wm {
             popup_child: None,
             active_popup: None,
             deferred_events: VecDeque::new(),
+            compositor_retry_at: None,
+            compositor_retry_delay: COMPOSITOR_RETRY_MIN,
+            compositor_restarted_at: None,
             popup_grab: false,
             restoring: false,
             caps_lock,
@@ -452,6 +459,7 @@ impl Wm {
     }
 
     fn stop_compositor(&mut self) {
+        self.compositor_retry_at = None;
         if let Some(mut compositor) = self.compositor.take() {
             compositor.shutdown(&self.conn);
         }
@@ -461,6 +469,87 @@ impl Wm {
     fn present_compositor(&mut self) {
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.present_if_dirty(&self.conn);
+        }
+        self.supervise_compositor();
+    }
+
+    /// Bring the compositor back after it stopped because of an error, such as
+    /// a transient failure right after a resume from suspend. Without this the
+    /// session stayed on direct rendering (and tore) until dwm-rs restarted.
+    fn supervise_compositor(&mut self) {
+        let failed = self
+            .compositor
+            .as_ref()
+            .is_some_and(Compositor::needs_restart);
+        if failed && self.compositor_retry_at.is_none() {
+            // A restart that failed again soon after the last one backs off.
+            let recent = self
+                .compositor_restarted_at
+                .is_some_and(|at| at.elapsed() < COMPOSITOR_STABLE_AFTER);
+            self.compositor_retry_delay = if recent {
+                (self.compositor_retry_delay * 2).min(COMPOSITOR_RETRY_MAX)
+            } else {
+                COMPOSITOR_RETRY_MIN
+            };
+            tracing::warn!(
+                "compositor stopped; restarting in {:?}",
+                self.compositor_retry_delay
+            );
+            self.compositor_retry_at = Some(Instant::now() + self.compositor_retry_delay);
+        }
+        let Some(at) = self.compositor_retry_at else {
+            return;
+        };
+        if !self.config.compositor {
+            self.compositor_retry_at = None;
+            return;
+        }
+        if Instant::now() < at {
+            return;
+        }
+        self.compositor_retry_at = None;
+        self.stop_compositor();
+        self.start_compositor();
+        self.compositor_restarted_at = Some(Instant::now());
+        if self.compositor.is_none() && self.config.compositor {
+            // The server refused (still re-initialising?): keep trying.
+            self.compositor_retry_delay =
+                (self.compositor_retry_delay * 2).min(COMPOSITOR_RETRY_MAX);
+            self.compositor_retry_at = Some(Instant::now() + self.compositor_retry_delay);
+            return;
+        }
+        if self.compositor.is_some() {
+            tracing::info!("compositor restarted");
+            self.draw_all_bars();
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.mark_dirty();
+                compositor.present_if_dirty(&self.conn);
+            }
+        }
+    }
+
+    /// How long the event loop may sleep before something needs attention:
+    /// popup cleanup, a compositor deadline or a pending compositor restart.
+    fn idle_timeout(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let compositor = [
+            self.compositor.as_ref().and_then(Compositor::next_deadline),
+            self.compositor_retry_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|at| {
+            at.saturating_duration_since(now)
+                .max(Duration::from_millis(1))
+        });
+        let popup = self
+            .popup_child
+            .as_ref()
+            .map(|_| Duration::from_millis(250));
+        match (popup, compositor) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
@@ -649,17 +738,12 @@ impl Wm {
             if let Some(event) = self.conn.poll_for_event()? {
                 return Ok(event);
             }
-            if self.popup_child.is_none() {
+            // Sleep in the kernel until X11 is readable or the earliest
+            // deadline expires. No deadline means block indefinitely.
+            let Some(timeout) = self.idle_timeout() else {
                 return Ok(self.conn.wait_for_event()?);
-            }
-            let mut fds = [PollFd::new(self.conn.stream(), PollFlags::IN)];
-            loop {
-                match poll(&mut fds, Some(&CHILD_CLEANUP_INTERVAL)) {
-                    Ok(_) => break,
-                    Err(rustix::io::Errno::INTR) => continue,
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            };
+            crate::util::wait_for_x_input(&self.conn, timeout)?;
             // A timeout is a normal wake-up: try_wait() performs waitpid(WNOHANG)
             // and reaps an exited child without blocking the X11 event loop.
             self.poll_popup_child();
@@ -801,8 +885,12 @@ impl Wm {
             &[self.current_desktop_index()],
         )?;
         let selected: Vec<u32> = self.monitors.iter().map(|m| m.selected_tags).collect();
-        self.atoms
-            .set_u32(&self.conn, self.root, self.atoms.dwm_selected_tags, &selected)?;
+        self.atoms.set_u32(
+            &self.conn,
+            self.root,
+            self.atoms.dwm_selected_tags,
+            &selected,
+        )?;
         let workareas: Vec<u32> = self
             .monitors
             .iter()
@@ -934,7 +1022,9 @@ impl Wm {
             }
         }
 
-        let key = self.clients.insert(Client::new(window, mon_idx, tags, rect));
+        let key = self
+            .clients
+            .insert(Client::new(window, mon_idx, tags, rect));
         self.client_index.insert(window, key);
 
         let client = &mut self.clients[key];
@@ -1215,7 +1305,9 @@ impl Wm {
         // `scan()` and tag switches the stack has already changed before this
         // call; deriving it from the stack left visible clients without their
         // click-to-focus grab.
-        let previous_key = self.focused.filter(|&k| k != key && self.clients.contains(k));
+        let previous_key = self
+            .focused
+            .filter(|&k| k != key && self.clients.contains(k));
         let previous = previous_key.and_then(|k| self.clients.get(k).map(|c| c.window));
         let (window, never_focus, was_urgent) = match self.clients.get(key) {
             Some(c) => (c.window, c.never_focus, c.is_urgent),
@@ -2476,7 +2568,9 @@ impl Wm {
     /// The status label under bar x coordinate `x` on monitor `mon_idx`.
     pub fn status_label_at(&self, mon_idx: usize, x: i32) -> Option<StatusIcon> {
         let span = self.network_span(mon_idx)?;
-        let index = self.bar.status_label_index_at(span, &self.network_text, x)?;
+        let index = self
+            .bar
+            .status_label_index_at(span, &self.network_text, x)?;
         self.network_text
             .split_whitespace()
             .nth(index)
