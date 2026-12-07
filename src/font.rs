@@ -7,9 +7,12 @@
 //! text extents, a font height, and aligned text drawing.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::process::Command;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use fontdb::{Database, Family, Query};
@@ -120,6 +123,57 @@ fn load_face(db: &Database, id: fontdb::ID, px: f32) -> Option<Font> {
     .flatten()
 }
 
+/// Fontconfig lookup timeout. `fc-match` is local, but a broken cache must not
+/// stall startup.
+const FONT_MATCH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// A fontconfig answer: the selected file and its primary family name.
+type FontMatch = Option<(PathBuf, String)>;
+/// Cache `fc-match` answers. The bar creates three font sets and they all ask
+/// for the same fallback families, so resolve each family once per process.
+static FONT_MATCH_CACHE: OnceLock<Mutex<HashMap<String, FontMatch>>> = OnceLock::new();
+
+/// Parse `fc-match -f '%{file}\t%{family}\n'` output into the selected file
+/// and its primary family name.
+fn parse_fc_match(text: &str) -> Option<(PathBuf, String)> {
+    let line = text.lines().next()?;
+    let (path, families) = line.split_once('\t')?;
+    let family = families.split(',').next()?.trim();
+    if path.is_empty() || family.is_empty() {
+        return None;
+    }
+    Some((PathBuf::from(path), family.to_owned()))
+}
+
+/// Resolve a family name to a font file through fontconfig.
+///
+/// Loading the whole system font database mapped every font on the machine
+/// (billions of bytes on systems with large CJK collections) and parsed
+/// thousands of faces just to pick a handful. Fontconfig already maintains
+/// that index, so ask it for the concrete files and load only those.
+fn resolve_font_file(family: &str) -> Option<(PathBuf, String)> {
+    let cache = FONT_MATCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(family)
+    {
+        return cached.clone();
+    }
+    let mut command = Command::new("fc-match");
+    command.args(["-f", "%{file}\t%{family}\n", family]);
+    let resolved = crate::network::output_with_timeout(&mut command, FONT_MATCH_TIMEOUT)
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| parse_fc_match(&text));
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(family.to_owned(), resolved.clone());
+    resolved
+}
+
 impl FontSet {
     /// Load `pattern` from the system font database. Falls back to a generic
     /// sans-serif face so the WM never dies just because a font is missing.
@@ -164,8 +218,6 @@ impl FontSet {
         } else {
             12.0
         };
-        let mut db = Database::new();
-        db.load_system_fonts();
         let mut candidates = vec![family.clone()];
         if !family.is_empty() && !family.contains("Mono") {
             candidates.push(format!("{family} Mono"));
@@ -179,15 +231,62 @@ impl FontSet {
             "sans-serif".to_string(),
             "DejaVu Sans".to_string(),
         ]);
+
+        // Resolve the candidates through fontconfig and load only those files.
+        // `load_system_fonts()` would mmap and parse every installed face,
+        // which costs hundreds of milliseconds and tens of megabytes on a
+        // system with a large font collection.
+        let mut db = Database::new();
         let mut ids = Vec::new();
+        let mut loaded = HashSet::new();
         for candidate in &candidates {
-            let query = Query {
-                families: &[Family::Name(candidate)],
-                ..Default::default()
+            let Some((path, actual_family)) = resolve_font_file(candidate) else {
+                continue;
             };
-            if let Some(id) = db.query(&query) {
-                if !ids.contains(&id) {
-                    ids.push(id);
+            if loaded.insert(path.clone()) && db.load_font_file(&path).is_err() {
+                continue;
+            }
+            // Generic requests such as `monospace` resolve to a concrete
+            // family in `actual_family`; query that name as well so the loaded
+            // face is found even though its family is not the request itself.
+            let mut found = false;
+            for name in [actual_family.as_str(), candidate.as_str()] {
+                let query = Query {
+                    families: &[Family::Name(name)],
+                    ..Default::default()
+                };
+                if let Some(id) = db.query(&query) {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                // The file is usable even if fontconfig and fontdb disagree
+                // about its family name (localised or collection faces).
+                if let Some(face) = db.faces().last() {
+                    if !ids.contains(&face.id) {
+                        ids.push(face.id);
+                    }
+                }
+            }
+        }
+        if ids.is_empty() {
+            // No fontconfig, or it returned nothing usable: keep the old
+            // exhaustive lookup as the correctness fallback.
+            db = Database::new();
+            db.load_system_fonts();
+            for candidate in &candidates {
+                let query = Query {
+                    families: &[Family::Name(candidate)],
+                    ..Default::default()
+                };
+                if let Some(id) = db.query(&query) {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
                 }
             }
         }
@@ -824,6 +923,19 @@ mod tests {
         // Half coverage of white on black is ~188 in sRGB, not the naive 128.
         let half = blend_pixel(0xffffff, 0x000000, 128) & 0xff;
         assert!((180..=195).contains(&half), "got {half}");
+    }
+
+    #[test]
+    fn parses_fontconfig_match_output() {
+        let (path, family) =
+            parse_fc_match("/usr/share/fonts/TTF/DejaVuSans.ttf\tDejaVu Sans,DejaVu Sans Book\n")
+                .expect("fc-match output");
+        assert_eq!(path, PathBuf::from("/usr/share/fonts/TTF/DejaVuSans.ttf"));
+        assert_eq!(family, "DejaVu Sans");
+        assert!(parse_fc_match("").is_none());
+        assert!(parse_fc_match("no separator").is_none());
+        assert!(parse_fc_match("\tDejaVu Sans").is_none());
+        assert!(parse_fc_match("/tmp/font.ttf\t").is_none());
     }
 
     #[test]
