@@ -39,6 +39,7 @@ fn main() -> Result<()> {
     // process launches anything itself.
     children::adopt_inherited_children();
 
+    dwm_rs::watchdog::start();
     let mut wm = Wm::new(&DEFAULT_CONFIG)?;
     wm.run()
 }

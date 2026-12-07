@@ -751,6 +751,7 @@ impl Wm {
             // damage flood this coalesces compositor work and, more
             // importantly, handles input that arrived in the same burst before
             // the next (possibly blocking) frame.
+            crate::watchdog::enter(crate::watchdog::Phase::Events);
             let mut handled = 0;
             while handled < EVENT_BATCH_LIMIT {
                 // Deferred events were already observed by the pointer-grab
@@ -773,13 +774,17 @@ impl Wm {
                 // Nothing was queued: sleep in the kernel until X input or the
                 // earliest compositor/popup deadline. Input is dispatched
                 // before compositing; a timeout services the deadline below.
-                match self.wait_for_work()? {
+                crate::watchdog::enter(crate::watchdog::Phase::Idle);
+                let outcome = self.wait_for_work()?;
+                crate::watchdog::enter(crate::watchdog::Phase::Events);
+                match outcome {
                     WaitOutcome::Event(evt) => event::dispatch(self, evt),
                     WaitOutcome::Input => present = false,
                     WaitOutcome::Deadline => {}
                 }
             }
             if present {
+                crate::watchdog::enter(crate::watchdog::Phase::Compositor);
                 self.poll_popup_child();
                 self.present_compositor();
                 let _ = self.conn.flush();

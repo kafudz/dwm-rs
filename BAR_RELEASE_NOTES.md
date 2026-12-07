@@ -244,3 +244,6 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
 
 - Default terminal is `st-rust` (Super+Enter and "run in terminal" menu entries). If `st-rust` is not in `PATH`, the C `st` is started instead.
 - Compositor after deep sleep: resume is now detected with CLOCK_BOOTTIME vs CLOCK_MONOTONIC (the wall clock can be stepped by NTP after waking and hide the resume). The restart retry starts at 0.5 s and backs off to 10 s without double-counting, and a missing compositor with nothing scheduled always schedules a retry.
+
+- Freeze after wake from deep sleep: the compositor's client-render barrier no longer uses the server-side `AwaitFence`, which blocks the whole X connection until the GPU finishes (and after resume it may take very long). The fence is now polled, so a late GPU only delays one frame; a barrier outstanding for 2 s restarts the compositor.
+- A small `stall-watchdog` thread logs `main loop has been stuck for Ns while compositor (...)` when compositor work does not return for 5 s. It only logs.

@@ -17,6 +17,8 @@
 //!    embedded tray icons, for example).
 //! 3. Before sampling client pixmaps, use an X Sync screen fence to wait for
 //!    rendering requests already dispatched by all clients on this X screen.
+//!    The fence is polled (QueryFence), never awaited server-side: AwaitFence
+//!    stalls the whole connection, and after deep sleep a slow GPU froze dwm.
 //! 4. Paint the root background and every visible window into one of two
 //!    full-screen back buffers with `Render`.
 //! 5. Trigger the same buffer's fence after composition and pass it to Present,
@@ -25,7 +27,8 @@
 //! Three invariants are load-bearing and must not be relaxed:
 //!
 //! * X Sync is used in two ordered phases. Before painting, TriggerFence +
-//!   AwaitFence waits for already-dispatched client rendering on this screen;
+//!   a polled QueryFence waits for already-dispatched client rendering on this
+//!   screen (without ever blocking the connection);
 //!   after painting, the fence is triggered again and passed to Present so the
 //!   compositor's own Render work is complete before the output is consumed.
 //! * A submitted pixmap belongs to the server until `PresentIdleNotify`.
@@ -118,6 +121,17 @@ const RESUME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// still re-initialising the display then; presenting into it makes Present
 /// refuse flips and fall back to copies, which tear.
 const SETTLE_DELAY: Duration = Duration::from_millis(250);
+
+/// How long one frame polls for the client-render barrier before it gives up
+/// and tries again on the next wake-up.
+const BARRIER_SPIN: Duration = Duration::from_millis(3);
+/// Pause between two polls of the barrier fence.
+const BARRIER_POLL: Duration = Duration::from_micros(100);
+/// Wake-up interval while a barrier is still outstanding.
+const BARRIER_RETRY: Duration = Duration::from_millis(4);
+/// A barrier outstanding for this long means the GPU or driver is not
+/// finishing its work (typical right after deep sleep): restart the compositor.
+const BARRIER_STALL: Duration = Duration::from_secs(2);
 
 /// `(CLOCK_MONOTONIC, CLOCK_BOOTTIME)` right now. Only the BOOTTIME clock keeps
 /// counting while the machine sleeps, and unlike the wall clock nobody can step
@@ -458,6 +472,10 @@ pub struct Compositor {
     last_tick: Option<(Duration, Duration)>,
     /// No frames are submitted before this instant (resume / modeset settling).
     hold_until: Option<Instant>,
+    /// Buffer whose fence was triggered as a client-render barrier that has not
+    /// signalled yet, and since when. The wait is polled, never blocked on.
+    barrier_pending: Option<usize>,
+    barrier_since: Option<Instant>,
     /// Disabled by an error rather than on purpose, so the window manager
     /// should try to bring the compositor back.
     failed: bool,
@@ -600,6 +618,8 @@ impl Compositor {
             last_msc: 0,
             last_tick: None,
             hold_until: None,
+            barrier_pending: None,
+            barrier_since: None,
             failed: false,
             force_copy,
             policy: PresentPolicy::from_env(),
@@ -786,6 +806,8 @@ impl Compositor {
 
     fn create_buffers(&mut self, conn: &RustConnection) -> Result<()> {
         self.copy_buffer = None;
+        self.barrier_pending = None;
+        self.barrier_since = None;
         for buffer in &mut self.buffers {
             if buffer.fence != x11rb::NONE {
                 let _ = conn.sync_destroy_fence(buffer.fence);
@@ -1217,7 +1239,8 @@ impl Compositor {
         // the only place that can observe a suspend/resume without a server
         // event, so the loop must not block indefinitely while it is active.
         let resume_check = Some(Instant::now() + RESUME_CHECK_INTERVAL);
-        [self.hold_until, watchdog, resume_check]
+        let barrier = self.barrier_pending.map(|_| Instant::now() + BARRIER_RETRY);
+        [self.hold_until, watchdog, resume_check, barrier]
             .into_iter()
             .flatten()
             .min()
@@ -1551,6 +1574,38 @@ impl Compositor {
             .insert(target.min(self.children.len()), window);
     }
 
+    /// Poll the client-render barrier of `idx`. Returns whether it has passed;
+    /// when not, it stays outstanding and the next wake-up polls it again.
+    /// Reset and trigger happen once per barrier: ResetFence on a fence that
+    /// has not signalled yet is a Match error.
+    fn client_barrier(&mut self, conn: &RustConnection, idx: usize) -> Result<bool> {
+        let fence = self.buffers[idx].fence;
+        if self.barrier_pending != Some(idx) {
+            conn.sync_reset_fence(fence)?;
+            conn.sync_trigger_fence(fence)?;
+        }
+        let started = Instant::now();
+        loop {
+            if conn.sync_query_fence(fence)?.reply()?.triggered {
+                self.barrier_pending = None;
+                self.barrier_since = None;
+                return Ok(true);
+            }
+            if started.elapsed() >= BARRIER_SPIN {
+                break;
+            }
+            std::thread::sleep(BARRIER_POLL);
+        }
+        self.barrier_pending = Some(idx);
+        let since = *self.barrier_since.get_or_insert_with(Instant::now);
+        if since.elapsed() > BARRIER_STALL {
+            return Err(anyhow!(
+                "the screen did not finish rendering for {BARRIER_STALL:?}; restarting"
+            ));
+        }
+        Ok(false)
+    }
+
     /// Render and present a frame if one is pending and a buffer is free.
     pub fn present_if_dirty(&mut self, conn: &RustConnection) {
         if !self.active {
@@ -1639,9 +1694,23 @@ impl Compositor {
         } else {
             self.buffers.iter().position(|buffer| !buffer.in_use)
         };
+        // An outstanding barrier belongs to one buffer; finish it first.
+        let buffer_idx = self.barrier_pending.or(buffer_idx);
         let Some(buffer_idx) = buffer_idx else {
             return Ok(());
         };
+
+        // Client-render barrier. A screen-scoped fence is signalled only after
+        // all earlier rendering on this X screen has completed, including
+        // other clients'. The server-side AwaitFence request would block this
+        // whole connection until then; after deep sleep the GPU can take very
+        // long or never finish, and the window manager would look frozen. The
+        // fence is polled instead, so a late GPU only delays the frame.
+        let wait_fence = self.buffers[buffer_idx].fence;
+        if wait_fence != x11rb::NONE && !self.client_barrier(conn, buffer_idx)? {
+            self.dirty = true;
+            return Ok(());
+        }
 
         let full = Area::new(0, 0, u32::from(self.width), u32::from(self.height));
         // Both flip and copy mode render only what changed in this target
@@ -1678,13 +1747,6 @@ impl Compositor {
         // output phase), so ResetFence is valid here. AwaitFence is essential:
         // TriggerFence alone only queues a future state transition and does not
         // make following requests wait for that transition.
-        let wait_fence = self.buffers[buffer_idx].fence;
-        if wait_fence != x11rb::NONE {
-            conn.sync_reset_fence(wait_fence)?;
-            conn.sync_trigger_fence(wait_fence)?;
-            conn.sync_await_fence(&[wait_fence])?;
-        }
-
         let buffer_picture = self.buffers[buffer_idx].picture;
         // Clip to the exact rectangles: a small update costs a small amount of
         // drawing AND a small copy, which is what lets the copy finish inside
@@ -2068,6 +2130,8 @@ impl Compositor {
             buffer.serial = 0;
         }
         self.copy_buffer = None;
+        self.barrier_pending = None;
+        self.barrier_since = None;
         self.pending_serial = None;
         self.pending_since = None;
         self.hole_retries = 0;
