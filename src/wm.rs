@@ -33,8 +33,8 @@ use crate::systray::Systray;
 use crate::util::{effective_status_width, resolve_status_text, Rect, NUM_TAGS, TAGMASK};
 
 /// Restart delays for a compositor that stopped on an error.
-const COMPOSITOR_RETRY_MIN: Duration = Duration::from_secs(1);
-const COMPOSITOR_RETRY_MAX: Duration = Duration::from_secs(30);
+const COMPOSITOR_RETRY_MIN: Duration = Duration::from_millis(500);
+const COMPOSITOR_RETRY_MAX: Duration = Duration::from_secs(10);
 /// A restart that survives this long counts as stable.
 const COMPOSITOR_STABLE_AFTER: Duration = Duration::from_secs(60);
 
@@ -482,13 +482,19 @@ impl Wm {
             }
             Err(err) => {
                 tracing::warn!("built-in compositor unavailable: {err:#}");
-                if self.compositor_retry_at.is_none() {
-                    self.compositor_retry_delay =
-                        (self.compositor_retry_delay * 2).min(COMPOSITOR_RETRY_MAX);
-                    self.compositor_retry_at = Some(Instant::now() + self.compositor_retry_delay);
-                }
+                self.schedule_compositor_retry();
             }
         }
+    }
+
+    /// Plan the next start attempt: after the current delay, which then doubles
+    /// up to the cap. Does nothing when an attempt is already planned.
+    fn schedule_compositor_retry(&mut self) {
+        if self.compositor_retry_at.is_some() {
+            return;
+        }
+        self.compositor_retry_at = Some(Instant::now() + self.compositor_retry_delay);
+        self.compositor_retry_delay = (self.compositor_retry_delay * 2).min(COMPOSITOR_RETRY_MAX);
     }
 
     fn stop_compositor(&mut self) {
@@ -515,28 +521,32 @@ impl Wm {
             .as_ref()
             .is_some_and(Compositor::needs_restart);
         if failed && self.compositor_retry_at.is_none() {
-            // A restart that failed again soon after the last one backs off.
+            // A restart that stopped again soon after the last one keeps the
+            // grown delay; a long-lived one starts from the short delay.
             let recent = self
                 .compositor_restarted_at
                 .is_some_and(|at| at.elapsed() < COMPOSITOR_STABLE_AFTER);
-            self.compositor_retry_delay = if recent {
-                (self.compositor_retry_delay * 2).min(COMPOSITOR_RETRY_MAX)
-            } else {
-                COMPOSITOR_RETRY_MIN
-            };
+            if !recent {
+                self.compositor_retry_delay = COMPOSITOR_RETRY_MIN;
+            }
             tracing::warn!(
                 "compositor stopped; restarting in {:?}",
                 self.compositor_retry_delay
             );
-            self.compositor_retry_at = Some(Instant::now() + self.compositor_retry_delay);
+            self.schedule_compositor_retry();
         }
-        let Some(at) = self.compositor_retry_at else {
-            return;
-        };
         if !self.config.compositor {
             self.compositor_retry_at = None;
             return;
         }
+        // The compositor is wanted but there is none and nothing is planned:
+        // never stay in that state, whatever path led here.
+        if self.compositor.is_none() {
+            self.schedule_compositor_retry();
+        }
+        let Some(at) = self.compositor_retry_at else {
+            return;
+        };
         if Instant::now() < at {
             return;
         }
@@ -544,11 +554,9 @@ impl Wm {
         self.stop_compositor();
         self.start_compositor();
         self.compositor_restarted_at = Some(Instant::now());
-        if self.compositor.is_none() && self.config.compositor {
-            // The server refused (still re-initialising?): keep trying.
-            self.compositor_retry_delay =
-                (self.compositor_retry_delay * 2).min(COMPOSITOR_RETRY_MAX);
-            self.compositor_retry_at = Some(Instant::now() + self.compositor_retry_delay);
+        if self.compositor.is_none() {
+            // The server refused (still re-initialising?). `start_compositor`
+            // already planned the next attempt.
             return;
         }
         if self.compositor.is_some() {
@@ -2815,7 +2823,7 @@ impl Wm {
         if argv.is_empty() {
             return;
         }
-        match Command::new(argv[0])
+        match Command::new(crate::config::resolve_program(argv[0]))
             .args(&argv[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

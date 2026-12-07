@@ -30,7 +30,27 @@ const VOL_DOWN: &[&str] = &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"]
 const VOL_MUTE: &[&str] = &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"];
 const BRIGHTER: &[&str] = &["brightnessctl", "set", "10%+"];
 const DIMMER: &[&str] = &["brightnessctl", "set", "10%-"];
-const TERM: &[&str] = &["st"];
+/// Default terminal: the Rust port of st. `resolve_program` falls back to the
+/// C `st` when `st-rust` is not installed, so the key binding never goes dead.
+pub const TERMINAL: &str = "st-rust";
+const TERMINAL_FALLBACK: &str = "st";
+const TERM: &[&str] = &[TERMINAL];
+
+/// Map a program name to what should actually be executed. Only the default
+/// terminal is rewritten, and only when it cannot be found in `PATH`.
+pub fn resolve_program(program: &str) -> &str {
+    if program != TERMINAL || in_path(TERMINAL) {
+        return program;
+    }
+    TERMINAL_FALLBACK
+}
+
+fn in_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths)
+            .any(|dir| std::fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file()))
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Colors {
@@ -558,6 +578,13 @@ mod tests {
             assert!(!argv.is_empty());
             assert!(!argv[0].starts_with(' ') && !argv[0].ends_with(' '));
         }
+    }
+
+    #[test]
+    fn default_terminal_is_st_rust_and_other_programs_are_untouched() {
+        assert_eq!(TERM, &["st-rust"]);
+        assert_eq!(resolve_program("pactl"), "pactl");
+        assert!(matches!(resolve_program(TERMINAL), "st-rust" | "st"));
     }
 
     #[test]

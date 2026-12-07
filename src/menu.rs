@@ -189,7 +189,10 @@ impl DesktopApp {
             return;
         }
         let mut argv = if self.terminal {
-            let mut args = vec!["st".to_owned(), "-e".to_owned()];
+            let mut args = vec![
+                crate::config::resolve_program(crate::config::TERMINAL).to_owned(),
+                "-e".to_owned(),
+            ];
             args.extend(self.argv.iter().cloned());
             args
         } else {

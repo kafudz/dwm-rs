@@ -44,7 +44,7 @@
 //! compositor stays disabled and dwm keeps its normal direct-rendering path.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use x11rb::connection::{Connection, RequestConnection};
@@ -102,10 +102,10 @@ const SKIP_STRIKE_LIMIT: u8 = 3;
 /// the wallpaper (or partially painted scanlines) through the window.
 const RESIZE_REPAINT_GRACE: Duration = Duration::from_millis(150);
 
-/// Wall-clock advance beyond the monotonic clock that indicates the machine
-/// suspended. `CLOCK_MONOTONIC` does not count suspend time on Linux, while
-/// `CLOCK_REALTIME` does, so the divergence is a reliable resume signal even
-/// when the server sends no RandR event.
+/// Advance of `CLOCK_BOOTTIME` beyond `CLOCK_MONOTONIC` that indicates the
+/// machine suspended. `CLOCK_MONOTONIC` does not count suspend time on Linux,
+/// while `CLOCK_BOOTTIME` does, so the divergence is a reliable resume signal
+/// even when the server sends no RandR event or the wall clock was adjusted.
 const RESUME_JUMP: Duration = Duration::from_secs(2);
 
 /// While the compositor is active, wake at least this often so a resume is
@@ -118,6 +118,29 @@ const RESUME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// still re-initialising the display then; presenting into it makes Present
 /// refuse flips and fall back to copies, which tear.
 const SETTLE_DELAY: Duration = Duration::from_millis(250);
+
+/// `(CLOCK_MONOTONIC, CLOCK_BOOTTIME)` right now. Only the BOOTTIME clock keeps
+/// counting while the machine sleeps, and unlike the wall clock nobody can step
+/// it (NTP, `date`, a timezone change), so the gap between the two is exactly
+/// the time spent suspended.
+fn clock_pair() -> (Duration, Duration) {
+    use rustix::time::{clock_gettime, ClockId};
+    let read = |id| {
+        let ts = clock_gettime(id);
+        Duration::new(
+            u64::try_from(ts.tv_sec).unwrap_or(0),
+            u32::try_from(ts.tv_nsec).unwrap_or(0),
+        )
+    };
+    (read(ClockId::Monotonic), read(ClockId::Boottime))
+}
+
+/// Time spent suspended between two `clock_pair` readings.
+fn suspended_between(prev: (Duration, Duration), now: (Duration, Duration)) -> Duration {
+    let mono = now.0.saturating_sub(prev.0);
+    let boot = now.1.saturating_sub(prev.1);
+    boot.saturating_sub(mono)
+}
 
 /// Axis-aligned rectangle in root coordinates, stored as two corners so that
 /// unions and clipping are plain min/max arithmetic.
@@ -432,7 +455,7 @@ pub struct Compositor {
     /// clock was reset by a modeset or resume.
     last_msc: u64,
     /// Monotonic/realtime pair used to detect suspend without a server event.
-    last_tick: Option<(Instant, SystemTime)>,
+    last_tick: Option<(Duration, Duration)>,
     /// No frames are submitted before this instant (resume / modeset settling).
     hold_until: Option<Instant>,
     /// Disabled by an error rather than on purpose, so the window manager
@@ -1202,9 +1225,9 @@ impl Compositor {
 
     /// Detect a resume from suspend without needing a server event.
     ///
-    /// `CLOCK_MONOTONIC` (behind `Instant`) does not advance while the machine
-    /// is suspended; `CLOCK_REALTIME` (behind `SystemTime`) does. A large
-    /// divergence therefore means we just resumed, even when the display mode
+    /// `CLOCK_MONOTONIC` does not advance while the machine is suspended;
+    /// `CLOCK_BOOTTIME` does, and unlike the wall clock it cannot be stepped by
+    /// NTP after waking. A large divergence therefore means we just resumed, even when the display mode
     /// is unchanged and the server sends no RandR notification at all.
     ///
     /// Deep sleep can also invalidate the overlay, Present event context,
@@ -1212,14 +1235,11 @@ impl Compositor {
     /// place is not enough when those resources are stale, so the whole
     /// compositor is torn down and restarted by the window manager.
     fn check_for_resume(&mut self, conn: &RustConnection) {
-        let mono = Instant::now();
-        let wall = SystemTime::now();
-        let resumed = self.last_tick.is_some_and(|(prev_mono, prev_wall)| {
-            let mono_elapsed = mono.saturating_duration_since(prev_mono);
-            let wall_elapsed = wall.duration_since(prev_wall).unwrap_or_default();
-            wall_elapsed.saturating_sub(mono_elapsed) > RESUME_JUMP
-        });
-        self.last_tick = Some((mono, wall));
+        let now = clock_pair();
+        let resumed = self
+            .last_tick
+            .is_some_and(|prev| suspended_between(prev, now) > RESUME_JUMP);
+        self.last_tick = Some(now);
         if resumed {
             tracing::info!("resume from suspend detected; restarting the compositor");
             self.shutdown(conn);
@@ -2374,6 +2394,20 @@ mod tests {
         // A successful flip clears the strike counter entirely.
         downgrades = 0;
         assert_eq!(downgrades, 0);
+    }
+
+    #[test]
+    fn suspend_time_is_the_boottime_minus_monotonic_gap() {
+        let s = Duration::from_secs;
+        // Ten seconds passed on both clocks: awake the whole time.
+        assert_eq!(suspended_between((s(100), s(500)), (s(110), s(510))), s(0));
+        // Monotonic moved 3 s, boottime 603 s: 600 s asleep.
+        assert_eq!(
+            suspended_between((s(100), s(500)), (s(103), s(1103))),
+            s(600)
+        );
+        // Never negative, even if a clock reads slightly backwards.
+        assert_eq!(suspended_between((s(10), s(10)), (s(12), s(11))), s(0));
     }
 
     #[test]

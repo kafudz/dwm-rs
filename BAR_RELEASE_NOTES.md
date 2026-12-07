@@ -241,3 +241,6 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
 - Popup overline is in step with the popup window: it appears when the clock/status popup maps and disappears the moment it unmaps. A process descriptor wakes the event loop as soon as the popup process exits, so the 250 ms detection lag is gone.
 
 - Caps Lock indicator now sits with the centred clock, immediately left of the clock icon, and is drawn only while Caps Lock is on. It takes no space when off and is hidden instead of overlapping the workspace/layout prefix on narrow bars.
+
+- Default terminal is `st-rust` (Super+Enter and "run in terminal" menu entries). If `st-rust` is not in `PATH`, the C `st` is started instead.
+- Compositor after deep sleep: resume is now detected with CLOCK_BOOTTIME vs CLOCK_MONOTONIC (the wall clock can be stepped by NTP after waking and hide the resume). The restart retry starts at 0.5 s and backs off to 10 s without double-counting, and a missing compositor with nothing scheduled always schedules a retry.
