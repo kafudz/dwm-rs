@@ -180,6 +180,15 @@ impl Area {
     }
 }
 
+/// Record one damage object once per frame. A client can emit many
+/// notifications for the same object before the next frame; the object only
+/// needs to be subtracted once.
+fn queue_damage(pending: &mut Vec<damage::Damage>, damage: damage::Damage) {
+    if !pending.contains(&damage) {
+        pending.push(damage);
+    }
+}
+
 /// What the accumulated damage means for the next copy-mode frame.
 enum FrameDamage {
     /// Everything that changed is off-screen: nothing to present.
@@ -361,6 +370,11 @@ pub struct Compositor {
     damage_rects: Vec<Area>,
     /// Too many rectangles: fall back to the bounding box.
     damage_overflow: bool,
+    /// Damage objects that reported changes since the last drain. Subtracting
+    /// damage is a synchronous round trip in copy mode, so doing it once per
+    /// event lets a busy client's damage flood stall input dispatch. They are
+    /// coalesced here and subtracted once per frame instead.
+    pending_damage: Vec<damage::Damage>,
     /// Descendant window -> its top-level ancestor.
     top_level: HashMap<Window, Window>,
     /// New root size reported by ConfigureNotify, applied once buffers are idle.
@@ -489,6 +503,7 @@ impl Compositor {
             damage_area: None,
             damage_rects: Vec::new(),
             damage_overflow: false,
+            pending_damage: Vec::new(),
             top_level: HashMap::new(),
             pending_size: None,
             children: Vec::new(),
@@ -929,6 +944,81 @@ impl Compositor {
         }
     }
 
+    /// The top-level ancestor of `window` that the compositor actually paints.
+    fn top_level_of(&self, window: Window) -> Option<Window> {
+        if self.windows.contains_key(&window) {
+            Some(window)
+        } else {
+            self.top_level.get(&window).copied()
+        }
+    }
+
+    /// True when damage on this object can change a visible pixel.
+    fn damage_is_visible(&self, damage: damage::Damage) -> bool {
+        if damage == self.root_damage {
+            return true;
+        }
+        let Some(&window) = self.damage_index.get(&damage) else {
+            return false;
+        };
+        self.top_level_of(window)
+            .and_then(|top| self.windows.get(&top))
+            .is_some_and(|entry| !entry.off_screen(self.width, self.height))
+    }
+
+    /// Re-arm the damage watches and fold everything reported since the last
+    /// drain into the frame damage.
+    ///
+    /// `DamageSubtract` (and, in copy mode, the region fetch that follows it)
+    /// is a synchronous round trip. Doing it directly in the event handler
+    /// meant a client that paints continuously could keep the WM waiting on
+    /// the server for every damage event, starving input dispatch. Coalescing
+    /// here bounds that work to once per damage object per frame.
+    fn drain_pending_damage(&mut self, conn: &RustConnection) {
+        if self.pending_damage.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_damage);
+        for damage in pending {
+            if damage == self.root_damage {
+                let _ = conn.damage_subtract(damage, x11rb::NONE, x11rb::NONE);
+                // The exact root damage is not tracked; the root is cheap
+                // enough to repaint as a whole.
+                self.damage_everything();
+                continue;
+            }
+            let Some(&window) = self.damage_index.get(&damage) else {
+                // The object was destroyed together with its window.
+                continue;
+            };
+            if !self.damage_is_visible(damage) {
+                // Re-arm the watch without scheduling a frame: an off-screen
+                // window cannot change a visible pixel.
+                let _ = conn.damage_subtract(damage, x11rb::NONE, x11rb::NONE);
+                continue;
+            }
+            let exact = if self.copy_mode && self.damage_parts != x11rb::NONE {
+                self.subtract_damage(conn, damage)
+            } else {
+                None
+            };
+            if let Some(rects) = exact.filter(|rects| !rects.is_empty()) {
+                for rect in rects {
+                    self.record_damage(damage, rect);
+                }
+                continue;
+            }
+            // No precise region is available. Repainting the whole top-level
+            // is always a superset of what changed, then the watch is
+            // re-armed for the next change.
+            let _ = conn.damage_subtract(damage, x11rb::NONE, x11rb::NONE);
+            match self.top_level_of(window) {
+                Some(top) => self.damage_window(top),
+                None => self.damage_everything(),
+            }
+        }
+    }
+
     /// The WM redrew `window` (a bar): repaint just that window.
     pub fn mark_window_dirty(&mut self, window: Window) {
         if self.active {
@@ -1108,31 +1198,25 @@ impl Compositor {
         match event {
             Event::DamageNotify(e) => {
                 if e.damage == self.root_damage || self.damage_index.contains_key(&e.damage) {
-                    // Windows parked off-screen must not force a full render
-                    // every refresh. Their damage still has to be subtracted
-                    // so the watch re-arms when they return.
-                    let visible = e.damage == self.root_damage
-                        || self
-                            .damage_index
-                            .get(&e.damage)
-                            .and_then(|window| self.windows.get(window))
-                            .is_none_or(|entry| !entry.off_screen(self.width, self.height));
-
-                    // In copy mode the exact damaged parts are fetched first:
-                    // the event's `area` covers only what was damaged when the
-                    // event was generated, and everything a client paints
-                    // before this subtract would otherwise never be repainted.
-                    let parts = self.subtract_damage(conn, e.damage);
-                    if visible {
-                        match parts {
-                            Some(rects) if !rects.is_empty() => {
-                                for rect in rects {
-                                    self.record_damage(e.damage, rect);
-                                }
-                            }
-                            _ => self.record_damage(e.damage, e.area),
+                    // Any paint on the top-level or one of its descendants means
+                    // a resize that was waiting for the client has settled. Mark
+                    // that now; the subtract and repaint are deferred to
+                    // `drain_pending_damage`, once per frame.
+                    if let Some(&window) = self.damage_index.get(&e.damage) {
+                        if let Some(entry) = self
+                            .top_level_of(window)
+                            .and_then(|top| self.windows.get_mut(&top))
+                        {
+                            entry.repainted = true;
                         }
                     }
+                    // Windows parked off-screen must not force a render every
+                    // refresh. Their damage is still queued so the watch gets
+                    // re-armed once a frame is built.
+                    if self.damage_is_visible(e.damage) {
+                        self.dirty = true;
+                    }
+                    queue_damage(&mut self.pending_damage, e.damage);
                 }
             }
             Event::PresentCompleteNotify(e) => {
@@ -1340,11 +1424,7 @@ impl Compositor {
         };
         // Any paint on the top-level or one of its descendants means a resize
         // that was waiting for the client has now settled.
-        let top = if self.windows.contains_key(&window) {
-            Some(window)
-        } else {
-            self.top_level.get(&window).copied()
-        };
+        let top = self.top_level_of(window);
         if let Some(entry) = top.and_then(|top| self.windows.get_mut(&top)) {
             entry.repainted = true;
         }
@@ -1425,7 +1505,17 @@ impl Compositor {
                 self.dirty = true;
             }
         }
+        if self.pending_serial.is_some() && self.dirty {
+            // A frame is already in flight. Leave damage queued so a burst of
+            // DamageNotify events coalesces into the next subtract instead of
+            // costing a synchronous round trip per event.
+            return;
+        }
+        self.drain_pending_damage(conn);
         if !self.dirty {
+            return;
+        }
+        if self.pending_serial.is_some() {
             return;
         }
         if let Err(err) = self.render(conn) {
@@ -1833,6 +1923,9 @@ impl Compositor {
             return;
         };
         self.damage_index.remove(&damage);
+        // The object is gone now; a later frame must not try to subtract it
+        // (the XID could even be reused by a new damage object).
+        self.pending_damage.retain(|pending| *pending != damage);
         self.top_level.remove(&window);
         let _ = conn.damage_destroy(damage);
     }
@@ -1852,6 +1945,7 @@ impl Compositor {
     /// Stop redirecting and release every X resource. Idempotent.
     pub fn shutdown(&mut self, conn: &RustConnection) {
         self.active = false;
+        self.pending_damage.clear();
         if self.redirected {
             let _ = conn.composite_unredirect_subwindows(self.root, Redirect::MANUAL);
             self.redirected = false;
@@ -2139,6 +2233,18 @@ mod tests {
         let mut empty = entry_with_surface(false);
         mark_resized(&mut empty);
         assert!(empty.stale_since.is_none());
+    }
+
+    #[test]
+    fn pending_damage_is_coalesced_per_object() {
+        // A damage flood must not queue the same object once per event: the
+        // queue is drained with one subtract/fetch per object per frame.
+        let mut pending = Vec::new();
+        queue_damage(&mut pending, 7);
+        queue_damage(&mut pending, 7);
+        queue_damage(&mut pending, 9);
+        queue_damage(&mut pending, 7);
+        assert_eq!(pending, vec![7, 9]);
     }
 
     #[test]

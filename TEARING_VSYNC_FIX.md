@@ -143,3 +143,23 @@ error is restarted with 1 s..30 s backoff; while the compositor is active the
 event loop wakes at least once a second to check the monotonic/realtime clock
 divergence, so a resume is noticed even when the server sends no RandR event and
 no input arrives. It no longer blocks indefinitely in `wait_for_event`.
+
+## Responsiveness under heavy load
+
+A busy client can produce DamageNotify events faster than the WM dispatches
+them. Two paths made that worse:
+
+- copy mode performed a synchronous `DamageSubtract` + `XFixesFetchRegion`
+  round trip inside every DamageNotify handler, and
+- the event loop built a frame after every single dispatched event.
+
+Damage objects are now coalesced. The handler only marks the object dirty and
+queues it; `present_if_dirty` subtracts it (and, in copy mode, fetches the exact
+region) once per object per frame. While a frame is in flight, new damage keeps
+accumulating without touching the server.
+
+The event loop also dispatches a bounded batch of up to 64 already-queued events
+before presenting, so input that arrived during a damage burst is handled before
+the next composite. A wait that becomes readable for input dispatches that input
+before building a frame. Together these bound input latency when the system is
+compiling, copying, or otherwise saturating the CPU.

@@ -38,6 +38,23 @@ const COMPOSITOR_RETRY_MAX: Duration = Duration::from_secs(30);
 /// A restart that survives this long counts as stable.
 const COMPOSITOR_STABLE_AFTER: Duration = Duration::from_secs(60);
 
+/// Maximum number of already-queued X events handled before the compositor
+/// gets a chance to present. A damage burst is coalesced into one frame, and
+/// input that arrived in the same burst is dispatched before any compositing.
+/// A synchronous frame after every event would otherwise be able to starve
+/// input handling when the system is under heavy load.
+const EVENT_BATCH_LIMIT: usize = 64;
+
+/// Why the event loop stopped waiting.
+enum WaitOutcome {
+    /// An event was already available without sleeping.
+    Event(Event),
+    /// The X socket became readable: read and dispatch before compositing.
+    Input,
+    /// A timer expired or the popup exited: service compositor work now.
+    Deadline,
+}
+
 /// X11 borders on 32-bit ARGB clients use the high byte as alpha. Configured
 /// colours are plain RGB with alpha 0, which makes Chromium's border invisible
 /// under a compositor. Force full opacity without changing the visible colour.
@@ -716,55 +733,69 @@ impl Wm {
 
     pub fn run(&mut self) -> Result<()> {
         while self.running {
-            let evt = match self.deferred_events.pop_front() {
-                Some(evt) => {
-                    // The grab loop already observed this event in the
-                    // compositor. Observing it again would re-subtract an
-                    // empty Damage and re-add the whole bounding rectangle.
+            // Dispatch a bounded batch of work that is already queued. Under a
+            // damage flood this coalesces compositor work and, more
+            // importantly, handles input that arrived in the same burst before
+            // the next (possibly blocking) frame.
+            let mut handled = 0;
+            while handled < EVENT_BATCH_LIMIT {
+                // Deferred events were already observed by the pointer-grab
+                // loops. Observing them again would re-subtract an empty
+                // Damage and re-add the whole bounding rectangle.
+                if let Some(evt) = self.deferred_events.pop_front() {
                     event::dispatch_policy(self, evt);
-                    self.poll_popup_child();
-                    self.present_compositor();
-                    let _ = self.conn.flush();
-                    continue;
+                } else if let Some(evt) = self.conn.poll_for_event()? {
+                    event::dispatch(self, evt);
+                } else {
+                    break;
                 }
-                None => self.next_event()?,
-            };
-            event::dispatch(self, evt);
-            self.poll_popup_child();
-            self.present_compositor();
-            let _ = self.conn.flush();
+                handled += 1;
+                if !self.running {
+                    break;
+                }
+            }
+            let mut present = true;
+            if handled == 0 && self.running {
+                // Nothing was queued: sleep in the kernel until X input or the
+                // earliest compositor/popup deadline. Input is dispatched
+                // before compositing; a timeout services the deadline below.
+                match self.wait_for_work()? {
+                    WaitOutcome::Event(evt) => event::dispatch(self, evt),
+                    WaitOutcome::Input => present = false,
+                    WaitOutcome::Deadline => {}
+                }
+            }
+            if present {
+                self.poll_popup_child();
+                self.present_compositor();
+                let _ = self.conn.flush();
+            }
         }
         Ok(())
     }
 
-    /// Wait for an X event while still checking the popup's lifecycle during
-    /// idle periods. `poll(2)` sleeps in the kernel until X11 is readable or
-    /// the 250 ms cleanup deadline expires; there is no userspace busy loop.
-    fn next_event(&mut self) -> Result<Event> {
-        loop {
-            // Drain x11rb's userspace queue before sleeping. In particular,
-            // synchronous X11 replies can have buffered events even when the
-            // underlying socket is no longer readable.
-            if let Some(event) = self.conn.poll_for_event()? {
-                return Ok(event);
-            }
-            // Sleep in the kernel until X11 is readable or the earliest
-            // deadline expires. No deadline means block indefinitely.
-            let Some(timeout) = self.idle_timeout() else {
-                return Ok(self.conn.wait_for_event()?);
-            };
-            self.watch_popup_exit();
-            crate::util::wait_for_x_input_or_fd(
-                &self.conn,
-                self.popup_pidfd.as_ref().map(|(_, fd)| fd),
-                timeout,
-            )?;
-            // A timeout is a normal wake-up: try_wait() performs waitpid(WNOHANG)
-            // and reaps an exited child without blocking the X11 event loop.
-            self.poll_popup_child();
-            self.present_compositor();
-            let _ = self.conn.flush();
-        }
+    /// Sleep until X input is readable, the popup exits, or the earliest
+    /// compositor/popup deadline expires.
+    ///
+    /// When no deadline exists the loop may block indefinitely, so the next
+    /// event is returned directly. Otherwise the caller is told whether input
+    /// is waiting or a deadline needs servicing. `poll(2)` sleeps in the
+    /// kernel, so an idle WM does not busy-spin.
+    fn wait_for_work(&mut self) -> Result<WaitOutcome> {
+        let Some(timeout) = self.idle_timeout() else {
+            return Ok(WaitOutcome::Event(self.conn.wait_for_event()?));
+        };
+        self.watch_popup_exit();
+        let input = crate::util::wait_for_x_input_or_fd(
+            &self.conn,
+            self.popup_pidfd.as_ref().map(|(_, fd)| fd),
+            timeout,
+        )?;
+        Ok(if input {
+            WaitOutcome::Input
+        } else {
+            WaitOutcome::Deadline
+        })
     }
 
     /// Keep a process file descriptor for the popup child so its exit wakes the
