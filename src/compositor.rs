@@ -189,7 +189,7 @@ fn queue_damage(pending: &mut Vec<damage::Damage>, damage: damage::Damage) {
     }
 }
 
-/// What the accumulated damage means for the next copy-mode frame.
+/// What the accumulated damage means for the next frame.
 enum FrameDamage {
     /// Everything that changed is off-screen: nothing to present.
     OffScreen,
@@ -197,6 +197,92 @@ enum FrameDamage {
     Region(Area, Vec<Rectangle>),
     /// No damage was recorded (a structural change set `dirty`): repaint all.
     Full,
+}
+
+/// Damage accumulated for one render target.
+///
+/// Flip mode alternates two back buffers. Each one is only current as of the
+/// last frame that used it, so each needs its own list of what has changed
+/// since. Sharing one list (and repainting the whole screen on every flip) was
+/// correct but made a 10x10 clock update composite 1920x1080.
+#[derive(Default)]
+struct DamageState {
+    /// False until this target has been painted in full at least once. A
+    /// freshly created pixmap has no valid pixels, so damage reported before
+    /// its first frame must not turn into a partial update.
+    valid: bool,
+    /// Bounding box of everything that changed since this target was drawn.
+    area: Option<Area>,
+    /// Precise rectangles, so a frame touches only what really changed.
+    rects: Vec<Area>,
+    /// Too many rectangles: fall back to the bounding box.
+    overflow: bool,
+}
+
+impl DamageState {
+    fn add(&mut self, area: Area) {
+        if !self.valid {
+            // Already due for a full paint; a partial region would leave the
+            // rest of the untouched target undefined.
+            return;
+        }
+        self.area = Some(match self.area {
+            Some(current) => current.union(area),
+            None => area,
+        });
+        if !self.overflow {
+            self.rects.push(area);
+            if self.rects.len() > MAX_DAMAGE_RECTS {
+                // Too fragmented to be worth a large rectangle list; the
+                // bounding box still covers everything that changed.
+                self.overflow = true;
+                self.rects.clear();
+            }
+        }
+    }
+
+    fn everything(&mut self, width: u16, height: u16) {
+        let full = Area::new(0, 0, u32::from(width), u32::from(height));
+        self.valid = true;
+        self.area = Some(full);
+        self.rects.clear();
+        self.rects.push(full);
+        self.overflow = false;
+    }
+
+    /// Consume this target's damage, clipped to the current screen.
+    fn take(&mut self, width: u16, height: u16) -> FrameDamage {
+        if !self.valid {
+            self.valid = true;
+            self.rects.clear();
+            self.overflow = false;
+            return FrameDamage::Full;
+        }
+        let Some(area) = self.area.take() else {
+            // No damage was recorded for a valid target (a structural change
+            // asked for a frame). Repainting all is always correct.
+            self.rects.clear();
+            self.overflow = false;
+            return FrameDamage::Full;
+        };
+        let raw = std::mem::take(&mut self.rects);
+        let overflow = std::mem::replace(&mut self.overflow, false);
+        let Some(area) = area.clamp(width, height) else {
+            return FrameDamage::OffScreen;
+        };
+        let mut rects = Vec::new();
+        if !overflow {
+            for candidate in raw {
+                if let Some(clamped) = candidate.clamp(width, height) {
+                    rects.push(clamped.rectangle());
+                }
+            }
+        }
+        if rects.is_empty() {
+            rects.push(area.rectangle());
+        }
+        FrameDamage::Region(area, rects)
+    }
 }
 
 /// How the compositor hands frames to Present.
@@ -364,12 +450,10 @@ pub struct Compositor {
     /// Sync >= 3.1 is available, so rendering can be fenced instead of stalled
     /// with a readback.
     fences: bool,
-    /// Bounding box of everything that changed since the last frame.
-    damage_area: Option<Area>,
-    /// Precise damage rectangles, so a copy touches only what really changed.
-    damage_rects: Vec<Area>,
-    /// Too many rectangles: fall back to the bounding box.
-    damage_overflow: bool,
+    /// Damage accumulated separately for each back buffer. A flip target is
+    /// only current as of its own last frame, so it must replay everything
+    /// that changed since then, not the whole screen.
+    damage: [DamageState; 2],
     /// Damage objects that reported changes since the last drain. Subtracting
     /// damage is a synchronous round trip in copy mode, so doing it once per
     /// event lets a busy client's damage flood stall input dispatch. They are
@@ -500,9 +584,7 @@ impl Compositor {
             copy_buffer: None,
             xfixes: false,
             fences: false,
-            damage_area: None,
-            damage_rects: Vec::new(),
-            damage_overflow: false,
+            damage: [DamageState::default(), DamageState::default()],
             pending_damage: Vec::new(),
             top_level: HashMap::new(),
             pending_size: None,
@@ -733,6 +815,14 @@ impl Compositor {
             buffer.picture = picture;
             buffer.fence = fence;
         }
+        // Fresh pixmaps contain no valid pixels. Discard any damage carried
+        // over from the old buffers: a partial update would leave the rest of
+        // the new target undefined. `None` makes the first `take` request a
+        // full paint.
+        for state in &mut self.damage {
+            *state = DamageState::default();
+        }
+        self.dirty = true;
         Ok(())
     }
 
@@ -884,55 +974,17 @@ impl Compositor {
 
     /// Record that `area` (root coordinates) changed.
     fn add_damage(&mut self, area: Area) {
-        self.damage_area = Some(match self.damage_area {
-            Some(current) => current.union(area),
-            None => area,
-        });
-        if !self.damage_overflow {
-            self.damage_rects.push(area);
-            if self.damage_rects.len() > MAX_DAMAGE_RECTS {
-                // Too fragmented to be worth a large rectangle list; the
-                // bounding box still covers everything that changed.
-                self.damage_overflow = true;
-                self.damage_rects.clear();
-            }
+        for state in &mut self.damage {
+            state.add(area);
         }
         self.dirty = true;
     }
 
     fn damage_everything(&mut self) {
-        let full = Area::new(0, 0, u32::from(self.width), u32::from(self.height));
-        self.damage_area = Some(full);
-        self.damage_rects.clear();
-        self.damage_rects.push(full);
-        self.damage_overflow = false;
+        for state in &mut self.damage {
+            state.everything(self.width, self.height);
+        }
         self.dirty = true;
-    }
-
-    /// Consume the accumulated damage, clipped to the current screen.
-    fn take_damage(&mut self) -> FrameDamage {
-        let Some(area) = self.damage_area.take() else {
-            self.damage_rects.clear();
-            self.damage_overflow = false;
-            return FrameDamage::Full;
-        };
-        let raw = std::mem::take(&mut self.damage_rects);
-        let overflow = std::mem::replace(&mut self.damage_overflow, false);
-        let Some(area) = area.clamp(self.width, self.height) else {
-            return FrameDamage::OffScreen;
-        };
-        let mut rects = Vec::new();
-        if !overflow {
-            for candidate in raw {
-                if let Some(clamped) = candidate.clamp(self.width, self.height) {
-                    rects.push(clamped.rectangle());
-                }
-            }
-        }
-        if rects.is_empty() {
-            rects.push(area.rectangle());
-        }
-        FrameDamage::Region(area, rects)
     }
 
     /// Damage the on-screen rectangle of a top-level window, or everything
@@ -1254,7 +1306,12 @@ impl Compositor {
                                 }
                             }
                             present_proto::CompleteMode::SKIP => {
-                                self.dirty = true;
+                                // The server did not display this frame, so the
+                                // screen is now one frame stale. Repaint
+                                // everything rather than trusting the skipped
+                                // buffer's contents; an off-screen-only damage
+                                // later must not be able to skip the repair.
+                                self.damage_everything();
                                 self.skip_strikes = self.skip_strikes.saturating_add(1);
                                 if self.skip_strikes >= SKIP_STRIKE_LIMIT {
                                     tracing::warn!(
@@ -1502,7 +1559,10 @@ impl Compositor {
                 tracing::warn!("Present did not complete a frame in 2 s; releasing the slot");
                 self.pending_serial = None;
                 self.pending_since = None;
-                self.dirty = true;
+                // The frame's fate is unknown: it may never have reached the
+                // screen. Force a full repaint so the next successful
+                // presentation cannot inherit a stale scan-out buffer.
+                self.damage_everything();
             }
         }
         if self.pending_serial.is_some() && self.dirty {
@@ -1563,28 +1623,29 @@ impl Compositor {
         };
 
         let full = Area::new(0, 0, u32::from(self.width), u32::from(self.height));
-        let (region, rects) = if self.copy_mode {
-            match self.take_damage() {
-                FrameDamage::OffScreen => {
-                    self.dirty = false;
-                    return Ok(());
-                }
-                FrameDamage::Region(area, rects) => (area, rects),
-                FrameDamage::Full => (full, vec![full.rectangle()]),
+        // Both flip and copy mode render only what changed in this target
+        // since its own last frame. Flip mode must not repaint the whole
+        // screen: each back buffer already holds everything except the damage
+        // accumulated for it.
+        let (region, rects) = match self.damage[buffer_idx].take(self.width, self.height) {
+            FrameDamage::OffScreen => {
+                // This target's changes are entirely off-screen; its stored
+                // image is still valid, so there is nothing to present.
+                self.dirty = false;
+                return Ok(());
             }
-        } else {
-            self.damage_area = None;
-            self.damage_rects.clear();
-            self.damage_overflow = false;
-            (full, vec![full.rectangle()])
+            FrameDamage::Region(area, rects) => (area, rects),
+            FrameDamage::Full => (full, vec![full.rectangle()]),
         };
 
-        let children = if self.sync_needed {
+        if self.sync_needed {
             self.sync_needed = false;
-            self.sync_tree(conn)?
-        } else {
-            self.children.clone()
-        };
+            self.sync_tree(conn)?;
+        }
+        // Borrow the two fields separately: the per-frame path must not clone
+        // the child list, which allocated on every rendered frame.
+        let children = &self.children;
+        let windows = &mut self.windows;
 
         // A screen-scoped Sync fence is the client-to-compositor barrier.
         // TriggerFence becomes signaled only after previously dispatched
@@ -1648,11 +1709,11 @@ impl Compositor {
         let mut missing_surface = false;
         let mut waiting_for_repaint = false;
         let mut stale_areas: Vec<Area> = Vec::new();
-        for &window in &children {
+        for &window in children {
             if window == self.overlay || window == self.selection_window {
                 continue;
             }
-            let Some(entry) = self.windows.get_mut(&window) else {
+            let Some(entry) = windows.get_mut(&window) else {
                 continue;
             };
             if !region.intersects(entry.outer_area()) {
@@ -1811,7 +1872,7 @@ impl Compositor {
 
     /// Walk the whole window tree and synchronise damage watches and
     /// top-level surfaces with it.
-    fn sync_tree(&mut self, conn: &RustConnection) -> Result<Vec<Window>> {
+    fn sync_tree(&mut self, conn: &RustConnection) -> Result<()> {
         let root_children = conn.query_tree(self.root)?.reply()?.children;
         let mut visited: HashSet<Window> = HashSet::new();
         visited.insert(self.root);
@@ -1877,8 +1938,8 @@ impl Compositor {
             self.remove_window(conn, window);
         }
 
-        self.children = root_children.clone();
-        Ok(root_children)
+        self.children = root_children;
+        Ok(())
     }
 
     /// Start reporting damage for `window` and subscribe to structure changes
@@ -2245,6 +2306,53 @@ mod tests {
         queue_damage(&mut pending, 9);
         queue_damage(&mut pending, 7);
         assert_eq!(pending, vec![7, 9]);
+    }
+
+    #[test]
+    fn damage_is_tracked_per_back_buffer() {
+        let mut first = DamageState::default();
+        let mut second = DamageState::default();
+        // A target that was never drawn has no valid pixels and needs a full
+        // paint.
+        assert!(matches!(first.take(100, 100), FrameDamage::Full));
+        assert!(matches!(second.take(100, 100), FrameDamage::Full));
+
+        let changed = Area::new(10, 10, 20, 20);
+        first.add(changed);
+        second.add(changed);
+        match first.take(100, 100) {
+            FrameDamage::Region(area, rects) => {
+                assert_eq!(area, changed);
+                assert_eq!(rects.len(), 1);
+            }
+            _ => panic!("expected the changed region"),
+        }
+        // Taking one target must not discard the other's pending damage: the
+        // buffer that is used next has been out of date for one frame longer.
+        assert!(matches!(second.take(100, 100), FrameDamage::Region(..)));
+        // The drained target is clean; if it is used again with no new damage
+        // the safe answer is still a full repaint.
+        assert!(matches!(first.take(100, 100), FrameDamage::Full));
+    }
+
+    #[test]
+    fn damage_before_a_targets_first_full_paint_cannot_make_it_partial() {
+        // A newly created back buffer is blank. If the damage reported while
+        // the other buffer is on screen were kept as a partial region, the
+        // untouched part of the new pixmap would be presented as garbage.
+        let mut state = DamageState::default();
+        state.add(Area::new(10, 10, 5, 5));
+        assert!(matches!(state.take(100, 100), FrameDamage::Full));
+    }
+
+    #[test]
+    fn damage_that_is_entirely_off_screen_is_skipped() {
+        let mut state = DamageState::default();
+        // Paint it once so it is a valid target, then drain the clean state.
+        state.everything(100, 100);
+        assert!(matches!(state.take(100, 100), FrameDamage::Region(..)));
+        state.add(Area::new(-500, -500, 10, 10));
+        assert!(matches!(state.take(100, 100), FrameDamage::OffScreen));
     }
 
     #[test]

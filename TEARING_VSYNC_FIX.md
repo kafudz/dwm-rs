@@ -163,3 +163,31 @@ before presenting, so input that arrived during a damage burst is handled before
 the next composite. A wait that becomes readable for input dispatches that input
 before building a frame. Together these bound input latency when the system is
 compiling, copying, or otherwise saturating the CPU.
+
+## Flip mode repaints only what changed
+
+A page flip alternates two back buffers. Previously the compositor kept one
+damage list, so it had to repaint the entire 1920x1080 target on every flip;
+otherwise the buffer that had been out of use for one frame would show its old
+contents. A 10x10 clock update therefore cost a full-screen composite.
+
+Each back buffer now owns its own damage list. Damage is recorded into both
+buffers, and a buffer consumes only its own list when it is drawn. Because that
+list contains everything that changed since the buffer's previous frame, a
+partial update is still complete: the untouched part of the buffer is exactly
+what it showed last time. A freshly created buffer is marked invalid and its
+first frame is painted in full.
+
+The same change makes the off-screen filter effective again. Damage from a
+window parked outside the screen no longer schedules a frame, and when a target
+does receive only off-screen damage it is skipped without clearing the other
+buffer's pending work.
+
+A skipped Present or a frame that never completed forces a full repaint: the
+server may never have displayed that frame, so the screen cannot be assumed to
+match any buffer's contents.
+
+Inherited-child adoption is also called exactly once at startup. `Wm::new` used
+to repeat it, which spawned a second waiter thread for every inherited process
+and a second `/proc` janitor.
+

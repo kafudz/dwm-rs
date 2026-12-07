@@ -238,7 +238,6 @@ pub struct Wm {
 
 impl Wm {
     pub fn new(config: &'static Config) -> Result<Self> {
-        crate::children::adopt_inherited_children();
         let (conn, screen_num) = x11rb::connect(None)?;
         let screen = conn
             .setup()
