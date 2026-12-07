@@ -487,28 +487,36 @@ fn wifi_interface(devices: Option<&[Device]>) -> Option<&str> {
         .map(|device| device.name.as_str())
 }
 
-fn sysfs_summary() -> &'static str {
-    let Ok(entries) = fs::read_dir("/sys/class/net") else {
-        return ICON_OFFLINE;
-    };
+/// Cheap sysfs check for a physical interface that is up. Returns `None` when
+/// no physical link is up, so the caller can ask NetworkManager whether it is
+/// still connecting. Virtual interfaces (docker, veth, bridges, tunnels) are
+/// ignored: they can be `up` while the machine has no real network.
+fn sysfs_link_icon() -> Option<&'static str> {
+    let entries = fs::read_dir("/sys/class/net").ok()?;
+    let mut wired = false;
     for entry in entries.flatten() {
         let name = entry.file_name();
         if name == "lo" {
             continue;
         }
         let path = entry.path();
+        let wireless = path.join("wireless").exists();
+        if !wireless && !path.join("device").exists() {
+            continue;
+        }
         let up = fs::read_to_string(path.join("operstate"))
             .map(|s| s.trim() == "up")
             .unwrap_or(false);
         if up {
-            return if path.join("wireless").exists() {
-                ICON_WIFI
-            } else {
-                ICON_WIRED
-            };
+            if wireless {
+                // Match NetworkManager's preference: a connected Wi-Fi link
+                // is more informative than a wired one.
+                return Some(ICON_WIFI);
+            }
+            wired = true;
         }
     }
-    ICON_OFFLINE
+    wired.then_some(ICON_WIRED)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -897,15 +905,21 @@ fn network_status_label(icon: &str) -> &'static str {
 }
 
 pub fn status_text() -> String {
-    let network_icon = match nmcli(&[
-        "-t",
-        "-f",
-        "DEVICE,TYPE,STATE,CONNECTION",
-        "device",
-        "status",
-    ]) {
-        Some(text) => summarize(&parse_devices(&text)),
-        None => sysfs_summary(),
+    // A physical link that is already up gives the same answer as NetworkManager
+    // without spawning `nmcli` every few seconds. Only ask the service when no
+    // link is up: it may still be connecting, which sysfs cannot report.
+    let network_icon = match sysfs_link_icon() {
+        Some(icon) => icon,
+        None => match nmcli(&[
+            "-t",
+            "-f",
+            "DEVICE,TYPE,STATE,CONNECTION",
+            "device",
+            "status",
+        ]) {
+            Some(text) => summarize(&parse_devices(&text)),
+            None => ICON_OFFLINE,
+        },
     };
     let mut text = network_status_label(network_icon).to_owned();
     if let Some(volume) = read_volume() {
