@@ -2,7 +2,7 @@
 //!
 //! This is the dmenu replacement. It scans freedesktop `.desktop` files or
 //! `PATH` executables on every launch, ranks them as the user types, and draws
-//! the results with `x11rb` + `fontdue`. It uses no GTK, Cairo, C helper or
+//! the results with `x11rb` + `ab_glyph`. It uses no GTK, Cairo, C helper or
 //! `unsafe` code; launching an app is a direct `Command::spawn`, not `sh -c`.
 
 use std::collections::HashSet;

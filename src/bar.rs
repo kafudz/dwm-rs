@@ -1,7 +1,7 @@
 //! Bar drawing with Xft-equivalent TrueType rendering in pure Rust.
 //!
 //! Upstream dwm rasterises text with Xft/FreeType. This module loads the same
-//! Fontconfig pattern with `fontdb`, rasterises glyphs with `fontdue`, and
+//! Fontconfig pattern with `fontdb`, rasterises glyphs with `ab_glyph`, and
 //! uploads the finished bar as a 24-bit `PutImage`. No C code or unsafe FFI is
 //! involved.
 //!

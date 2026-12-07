@@ -10,8 +10,8 @@ repository = "https://codeberg.org/kafudz/dwm"
 
 [dependencies]
 anyhow = "1"
+ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
 fontdb = "0.24"
-fontdue = "0.9"
 slab = "0.4"
 # Safe kernel poll(2) and waitpid(2) bindings for X11 readiness and child cleanup.
 rustix = { version = "1.1.6", features = ["event", "process"] }
