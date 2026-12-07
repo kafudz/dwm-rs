@@ -1,0 +1,11 @@
+#!/bin/sh
+# Display-manager session entry for dwm-rs.
+#
+# A session started by a display manager does not read ~/.xinitrc the way
+# `startx` does. Run it when present so the session gets the same environment,
+# support daemons and crash-restart loop; otherwise start dwm-rs directly.
+if [ -n "${HOME:-}" ] && [ -x "$HOME/.xinitrc" ]; then
+    exec "$HOME/.xinitrc"
+fi
+
+exec dwm-rs

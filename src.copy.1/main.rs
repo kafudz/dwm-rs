@@ -1,0 +1,45 @@
+#![deny(unsafe_code)]
+
+use std::env;
+
+use anyhow::Result;
+use dwm_rs::{calendar, children, config::DEFAULT_CONFIG, menu, network, wm::Wm};
+use tracing_subscriber::EnvFilter;
+
+fn main() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    // The WM launches this same executable as a short-lived menu child. It
+    // stays pure Rust and needs no external dmenu binary.
+    if let Some(invocation) = menu::parse_cli(&args) {
+        return menu::run(invocation?);
+    }
+    // Same idea for the clock's month-calendar popup.
+    if let Some(invocation) = calendar::parse_cli(&args) {
+        return calendar::run(invocation?);
+    }
+    // Network (with Bluetooth), volume and battery (with brightness and power) each get their own popup.
+    if let Some(parsed) = network::parse_cli(&args) {
+        let (mode, invocation) = parsed?;
+        return network::run(mode, invocation);
+    }
+    if !args.is_empty() {
+        eprintln!("ignoring unknown dwm-rs arguments: {}", args.join(" "));
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("dwm_rs=warn")),
+        )
+        .init();
+
+    // After an in-place restart (Alt+Shift+R) the programs launched before it
+    // are still our children, but nothing tracks them any more; reap them when
+    // they exit instead of leaving `<defunct>` zombies. Must run before this
+    // process launches anything itself.
+    children::adopt_inherited_children();
+
+    dwm_rs::watchdog::start();
+    let mut wm = Wm::new(&DEFAULT_CONFIG)?;
+    wm.run()
+}
