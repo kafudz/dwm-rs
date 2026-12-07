@@ -568,12 +568,48 @@ fn read_pactl_level(get_volume: &str, get_mute: &str, object: &str) -> Option<Vo
     parse_volume(&volume, &mute)
 }
 
+/// Parse `wpctl get-volume` output, which reports level and mute state in one
+/// line: `Volume: 0.70` or `Volume: 0.70 [MUTED]`.
+pub fn parse_wpctl_volume(out: &str) -> Option<Volume> {
+    let mut fields = out.split_whitespace();
+    if fields.next()? != "Volume:" {
+        return None;
+    }
+    let level = fields.next()?.parse::<f64>().ok()?;
+    if !level.is_finite() || level < 0.0 {
+        return None;
+    }
+    let percent = (level * 100.0).round() as u32;
+    let muted = out.contains("[MUTED]");
+    Some(Volume { percent, muted })
+}
+
+/// Read a default node through `wpctl`. One process answers both questions,
+/// whereas the `pactl` fallback needs two.
+fn read_wpctl_level(object: &str) -> Option<Volume> {
+    let out = output_with_timeout(
+        Command::new("wpctl")
+            .args(["get-volume", object])
+            .env("LC_ALL", "C"),
+        READ_COMMAND_TIMEOUT,
+    )
+    .ok()
+    .filter(|out| out.status.success())
+    .and_then(|out| String::from_utf8(out.stdout).ok())?;
+    parse_wpctl_volume(&out)
+}
+
 pub fn read_volume() -> Option<Volume> {
+    // `pactl` answers fastest on a PipeWire-Pulse setup, so prefer it. `wpctl`
+    // keeps volume working on a bare PipeWire session without the PulseAudio
+    // compatibility service.
     read_pactl_level("get-sink-volume", "get-sink-mute", "@DEFAULT_SINK@")
+        .or_else(|| read_wpctl_level("@DEFAULT_AUDIO_SINK@"))
 }
 
 pub fn read_microphone() -> Option<Volume> {
     read_pactl_level("get-source-volume", "get-source-mute", "@DEFAULT_SOURCE@")
+        .or_else(|| read_wpctl_level("@DEFAULT_AUDIO_SOURCE@"))
 }
 
 fn set_volume(percent: u32) -> bool {
@@ -3745,6 +3781,38 @@ mod process_tests {
         assert_eq!(status_label_foreground("WAIT", 0xffffff), 0xffd75f);
         assert_eq!(status_label_foreground("MUTE", 0xffffff), 0x808080);
         assert_eq!(status_label_foreground("WIFI", 0x123456), 0x123456);
+    }
+
+    #[test]
+    fn wpctl_volume_reports_level_and_mute_in_one_line() {
+        use super::{parse_wpctl_volume, Volume};
+
+        assert_eq!(
+            parse_wpctl_volume("Volume: 0.70\n"),
+            Some(Volume {
+                percent: 70,
+                muted: false
+            })
+        );
+        assert_eq!(
+            parse_wpctl_volume("Volume: 0.50 [MUTED]\n"),
+            Some(Volume {
+                percent: 50,
+                muted: true
+            })
+        );
+        // Boosted volumes above 100% are valid.
+        assert_eq!(
+            parse_wpctl_volume("Volume: 1.50"),
+            Some(Volume {
+                percent: 150,
+                muted: false
+            })
+        );
+        assert_eq!(parse_wpctl_volume(""), None);
+        assert_eq!(parse_wpctl_volume("Mute: no"), None);
+        assert_eq!(parse_wpctl_volume("Volume: loud"), None);
+        assert_eq!(parse_wpctl_volume("Volume: -0.5"), None);
     }
 
     #[test]
