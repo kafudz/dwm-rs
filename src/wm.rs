@@ -476,10 +476,17 @@ impl Wm {
             Ok(compositor) => {
                 crate::present::set_compositor_active(true);
                 self.compositor = Some(compositor);
+                self.compositor_retry_delay = COMPOSITOR_RETRY_MIN;
+                self.compositor_retry_at = None;
                 tracing::info!("built-in compositor enabled");
             }
             Err(err) => {
                 tracing::warn!("built-in compositor unavailable: {err:#}");
+                if self.compositor_retry_at.is_none() {
+                    self.compositor_retry_delay =
+                        (self.compositor_retry_delay * 2).min(COMPOSITOR_RETRY_MAX);
+                    self.compositor_retry_at = Some(Instant::now() + self.compositor_retry_delay);
+                }
             }
         }
     }

@@ -1200,31 +1200,17 @@ impl Compositor {
             .min()
     }
 
-    /// Full reset after a resume from suspend.
-    ///
-    /// Everything the compositor believed about the display is stale: frames in
-    /// flight were dropped by the driver (their completion events will never
-    /// come), the buffers may have been scanned out from a mode that no longer
-    /// exists, and the CRTC may be re-initialised. Fresh buffers give Present
-    /// new framebuffers to flip to. Freeing the old pixmaps is safe: the server
-    /// holds its own reference to anything Present still uses.
-    fn resume_reset(&mut self, conn: &RustConnection) {
-        self.pending_serial = None;
-        self.pending_since = None;
-        self.settle();
-        if let Err(err) = self.create_buffers(conn) {
-            self.fail(conn, &err);
-            return;
-        }
-        self.revalidate(conn);
-    }
-
     /// Detect a resume from suspend without needing a server event.
     ///
     /// `CLOCK_MONOTONIC` (behind `Instant`) does not advance while the machine
     /// is suspended; `CLOCK_REALTIME` (behind `SystemTime`) does. A large
     /// divergence therefore means we just resumed, even when the display mode
     /// is unchanged and the server sends no RandR notification at all.
+    ///
+    /// Deep sleep can also invalidate the overlay, Present event context,
+    /// damage objects and compositor selection ownership. Recreating buffers in
+    /// place is not enough when those resources are stale, so the whole
+    /// compositor is torn down and restarted by the window manager.
     fn check_for_resume(&mut self, conn: &RustConnection) {
         let mono = Instant::now();
         let wall = SystemTime::now();
@@ -1235,8 +1221,10 @@ impl Compositor {
         });
         self.last_tick = Some((mono, wall));
         if resumed {
-            tracing::info!("resume from suspend detected; resetting the presentation path");
-            self.resume_reset(conn);
+            tracing::info!("resume from suspend detected; restarting the compositor");
+            self.shutdown(conn);
+            self.failed = true;
+            present::set_compositor_active(false);
         }
     }
 
@@ -1441,9 +1429,22 @@ impl Compositor {
                 self.revalidate(conn);
             }
             Event::SelectionClear(e) if e.selection == self.cm_atom => {
-                tracing::warn!("another compositor took over; disabling the built-in one");
-                self.shutdown(conn);
-                present::set_compositor_active(false);
+                let owner = conn
+                    .get_selection_owner(self.cm_atom)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .map(|reply| reply.owner)
+                    .unwrap_or(x11rb::NONE);
+                if owner == x11rb::NONE || owner == self.selection_window {
+                    // Lost ownership without a real replacement (common across
+                    // suspend/resume). Treat as a failure so the WM restarts us.
+                    tracing::warn!("compositor selection was lost; scheduling a restart");
+                    self.fail(conn, &anyhow!("compositor selection was lost"));
+                } else {
+                    tracing::warn!("another compositor took over; disabling the built-in one");
+                    self.shutdown(conn);
+                    present::set_compositor_active(false);
+                }
             }
             _ => {}
         }
