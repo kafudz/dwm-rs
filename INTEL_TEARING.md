@@ -27,3 +27,25 @@ or copies it. The journal says which one the server uses:
    which the project forbids.
 
 Send the journal lines above when reporting tearing: they show which case it is.
+
+## Enable Xorg TearFree for the Intel modesetting driver
+
+The built-in dwm-rs compositor synchronizes with Present, but the X server can
+still downgrade the compositor's full-screen buffer to a copy. Xorg's driver
+level `TearFree` shadow scanout is the hardware-driver fallback for that case.
+
+For the default `modesetting` driver, install the included configuration
+(only one Intel device configuration should be active):
+
+```sh
+sudo install -Dm644 contrib/xorg/20-intel-modesetting.conf \\
+  /etc/X11/xorg.conf.d/20-intel-modesetting.conf
+```
+
+Log out of the X session and restart Xorg. Check the Xorg log for the
+modesetting driver and TearFree initialization. If your installed
+`modesetting(4)` driver says `TearFree` is an unknown option, comment that
+option out; use the `20-intel-sna.conf` file only if you deliberately use
+`xf86-video-intel` (do not install both snippets).
+
+This setting is Xorg-side and is not applied merely by rebuilding dwm-rs.
