@@ -29,7 +29,7 @@ use std::fs;
 use std::io::Read;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::{LazyLock, Mutex, Once};
 use std::thread;
 use std::time::Duration;
 
@@ -53,7 +53,10 @@ static ORPHANS_POSSIBLE: AtomicBool = AtomicBool::new(false);
 /// spawned through `reap()` can never be waited on twice. Entries are removed
 /// when the waiter finishes, so the set stays bounded by the number of live
 /// children rather than growing for the whole session.
-static OWNED: Mutex<HashSet<u32>> = Mutex::new(HashSet::new());
+///
+/// `HashSet::new` is not a `const fn` (it seeds a random hasher), so the set
+/// cannot initialise a `static` directly.
+static OWNED: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// Adoption and the janitor are started at most once per process.
 static ADOPTED: Once = Once::new();
@@ -66,7 +69,7 @@ fn own(pid: u32) {
 
 fn disown(pid: u32) {
     if let Ok(mut owned) = OWNED.lock() {
-        owned.remove(pid);
+        owned.remove(&pid);
     }
 }
 
@@ -249,6 +252,9 @@ fn start_zombie_janitor() {
                     .filter(|pid| !owned.contains(pid))
                     .collect();
                 if zombies.is_empty() {
+                    // Nothing outstanding: drop the previous snapshot so a
+                    // recycled PID can never be matched against a stale one,
+                    // and return to the cheap, slow sweep.
                     previous.clear();
                     ORPHANS_POSSIBLE.store(false, Ordering::Relaxed);
                     continue;
@@ -390,7 +396,7 @@ mod tests {
 
     #[test]
     fn adoption_never_claims_a_child_that_already_has_a_waiter() {
-        let child = Command::new("sleep").arg("5").spawn().expect("spawn sleep");
+        let mut child = Command::new("sleep").arg("5").spawn().expect("spawn sleep");
         let pid = child.id();
         own(pid);
         let mine = owned_snapshot();
@@ -400,7 +406,6 @@ mod tests {
             .collect();
         assert!(!adopted.contains(&pid));
         disown(pid);
-        let mut child = child;
         let _ = child.kill();
         let _ = child.wait();
     }

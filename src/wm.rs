@@ -1990,6 +1990,45 @@ impl Wm {
                     .get(c.monitor)
                     .is_some_and(|m| c.is_visible_on(m.selected_tags))
         });
+    /// A popup window was mapped. If it is one of the dismissible popups the
+    /// WM tracks as a client, the root click grab has to follow it so a click
+    /// outside closes it.
+    ///
+    /// Built-in popups are override-redirect children of a separate process,
+    /// so they are not managed clients; their lifetime is handled by
+    /// `poll_popup_child` instead and this is a no-op for them.
+    pub(crate) fn on_popup_map(&mut self, window: Window) {
+        let Some(key) = self.client_key(window) else {
+            return;
+        };
+        let Some(client) = self.clients.get_mut(key) else {
+            return;
+        };
+        client.is_mapped = true;
+        if client.dismiss_on_outside_click {
+            self.sync_popup_grab();
+        }
+    }
+
+    /// A popup window went away. Clear the mapped flag before re-syncing the
+    /// grab: leaving it set kept a synchronous root button grab installed,
+    /// which freezes every client click until the WM replays it.
+    pub(crate) fn on_popup_unmap(&mut self, window: Window) {
+        let Some(key) = self.client_key(window) else {
+            return;
+        };
+        let dismissible = match self.clients.get_mut(key) {
+            Some(client) => {
+                client.is_mapped = false;
+                client.dismiss_on_outside_click
+            }
+            None => false,
+        };
+        if dismissible {
+            self.sync_popup_grab();
+            let _ = self.conn.flush();
+        }
+    }
         if wanted == self.popup_grab {
             return;
         }
