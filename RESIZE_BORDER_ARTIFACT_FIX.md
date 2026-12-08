@@ -74,6 +74,35 @@ default NorthWest bit gravity makes the server copy the old pixmap into the
 resized one, so every drag step leaves one border strip inside the interior.
 Terminals draw only changed cells and never overwrite them.
 
-Managed windows now get `BitForget` gravity (set when managed under an
-active compositor, and again on every settle repaint), so nothing is carried
-over; the settle repaints' synthetic `Expose` makes the client redraw it all.
+Managed windows now get `BitForget` gravity before WM-driven border/size
+changes, when the compositor discovers their surfaces, and again on resize
+settle. The startup-order correction below also covers clients scanned before
+the compositor is created; synthetic `Expose` requests ask clients to redraw
+their full interiors.
+
+
+## Startup-order correction (border-trail follow-up)
+
+The WM's startup order scans and manages already-viewable clients before
+`start_compositor()` constructs the compositor. The old manage-time guard
+checked `self.compositor.is_active()`, which is false for every window in that
+initial scan. Those restored windows therefore retained the default
+NorthWest bit gravity and could keep copying old right/bottom border pixels
+into each newly resized backing pixmap.
+
+The follow-up correction now:
+
+- assigns `BitForget` to new clients whenever compositor support is configured,
+  before changing their border width;
+- assigns `BitForget` to every existing managed client when the compositor is
+  successfully started;
+- sends a full-window synthetic `Expose` to those existing clients so border
+  trails already present in their current pixmaps can be repainted;
+- applies `BitForget` when the compositor discovers additional top-level
+  windows itself, including override-redirect windows; and
+- checks the X11 attribute-change request instead of silently discarding its
+  result.
+
+This closes the startup-order hole that left restored windows with the old
+NorthWest gravity. The change does not add polling, threads, or per-frame
+synchronization work.

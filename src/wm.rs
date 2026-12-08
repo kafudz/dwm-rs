@@ -448,6 +448,25 @@ impl Wm {
         }
         match Compositor::new(&self.conn, self.root, self.screen_num) {
             Ok(compositor) => {
+                // Existing windows were scanned before the compositor started.
+                // Their default NorthWest bit gravity could have copied old
+                // border pixels into their current backing pixmaps on earlier
+                // resizes. Re-arm BitForget and request a complete repaint for
+                // each one before the first composited frame is submitted.
+                for window in self.clients.iter().map(|(_, client)| client.window) {
+                    if let Err(error) =
+                        crate::compositor::prepare_existing_window_for_compositor(
+                            &self.conn, window,
+                        )
+                    {
+                        tracing::debug!(
+                            window = window,
+                            error = %error,
+                            "could not prepare existing client for compositing"
+                        );
+                    }
+                }
+
                 crate::present::set_compositor_active(true);
                 self.compositor = Some(compositor);
                 tracing::info!("built-in compositor enabled");
@@ -1084,6 +1103,23 @@ impl Wm {
         }
 
         self.clients[key].border_width = self.config.border_px;
+
+        // `Wm::new()` manages existing windows before starting the compositor.
+        // Use the configuration rather than `compositor.is_active()` here so
+        // newly managed startup/restored clients get Forget gravity before the
+        // border-width request can trigger a backing-pixmap resize.
+        if self.config.compositor {
+            if let Err(err) =
+                crate::compositor::forget_contents_on_resize(&self.conn, window)
+            {
+                tracing::debug!(
+                    window = window,
+                    error = %err,
+                    "could not set Forget bit gravity while managing client"
+                );
+            }
+        }
+
         if let Err(err) = self.conn.configure_window(
             window,
             &ConfigureWindowAux::new().border_width(self.config.border_px as u32),
@@ -1096,14 +1132,6 @@ impl Wm {
                 .border_pixel(opaque_border(self.config.colors.norm_border)),
         ) {
             tracing::warn!("failed to set border colour on {window:#x}: {err}");
-        }
-        // Under Composite the window's backing pixmap includes its border.
-        // With the usual NorthWest bit gravity the server copies the old
-        // pixmap into the resized one, so the old right and bottom border
-        // strips end up inside the new interior as stale lines that clients
-        // such as terminals never redraw.
-        if self.compositor.as_ref().is_some_and(Compositor::is_active) {
-            crate::compositor::forget_contents_on_resize(&self.conn, window);
         }
         if let Err(err) = self.grab_buttons(key, false) {
             tracing::warn!("failed to grab buttons on {window:#x}: {err}");
