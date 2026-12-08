@@ -205,8 +205,7 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
 - The launcher icon is replaced by the text label `MENU`, drawn in the bar font
   with the same colour and popup overline as before.
 - The button width is the measured label width (at least the old 14 px cell),
-  shared by drawing and click hit-testing; the 15 px launcher-to-status gap is
-  unchanged.
+  shared by drawing and click hit-testing; the 20 px / 15 px gaps are unchanged.
 
 ## Rendering: linear-light text blending
 
@@ -233,23 +232,3 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
 - Tray: at most 64 docked icons; further dock requests are ignored.
 - Weather cache is written to a temporary file and renamed, so it is never
   read half-written.
-
-- Compositor self-heals after errors and fully resets after resume (see TEARING_VSYNC_FIX.md).
-
-
-- System tray now sits immediately left of the MENU launcher (`systray_centered: false`).
-- Popup overline is in step with the popup window: it appears when the clock/status popup maps and disappears the moment it unmaps. A process descriptor wakes the event loop as soon as the popup process exits, so the 250 ms detection lag is gone.
-
-- Caps Lock indicator now sits with the centred clock, immediately left of the clock icon, and is drawn only while Caps Lock is on. It takes no space when off and is hidden instead of overlapping the workspace/layout prefix on narrow bars.
-
-- Default terminal is `st-rust` (Super+Enter and "run in terminal" menu entries). If `st-rust` is not in `PATH`, the C `st` is started instead.
-- Compositor after deep sleep: resume is now detected with CLOCK_BOOTTIME vs CLOCK_MONOTONIC (the wall clock can be stepped by NTP after waking and hide the resume). The restart retry starts at 0.5 s and backs off to 10 s without double-counting, and a missing compositor with nothing scheduled always schedules a retry.
-
-- Freeze after wake from deep sleep: the compositor's client-render barrier no longer uses the server-side `AwaitFence`, which blocks the whole X connection until the GPU finishes (and after resume it may take very long). The fence is now polled, so a late GPU only delays one frame; a barrier outstanding for 2 s restarts the compositor.
-- A small `stall-watchdog` thread logs `main loop has been stuck for Ns while compositor (...)` when compositor work does not return for 5 s. It only logs.
-
-- Tearing: Present requests now use a vblank divisor of 1. With 0, copies ran immediately (mid-scanout); flips were unaffected. The journal reports whether frames are flipped or copied.
-
-- Tearing on Intel: the journal reports a likely flip-stride mismatch; INTEL_TEARING.md and contrib/xorg/*.conf describe server-side options (xf86-video-intel TearFree, PSR/FBC kernel parameters).
-
-- Added picom-style unredirect of an opaque fullscreen window (video and games page-flip directly); disable with DWM_UNREDIRECT=0.

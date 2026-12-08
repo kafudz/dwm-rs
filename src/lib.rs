@@ -32,5 +32,4 @@ pub mod present;
 pub mod rules;
 pub mod systray;
 pub mod util;
-pub mod watchdog;
 pub mod wm;

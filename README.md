@@ -1,6 +1,6 @@
 # dwm-rs
 
-A small dwm port in safe Rust for X11 (`x11rb`, `ab_glyph`). Based on
+A small dwm port in safe Rust for X11 (`x11rb`, `fontdue`). Based on
 [kafudz/dwm](https://codeberg.org/kafudz/dwm).
 
 ## Build

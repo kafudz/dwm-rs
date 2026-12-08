@@ -1,7 +1,7 @@
 //! Bar drawing with Xft-equivalent TrueType rendering in pure Rust.
 //!
 //! Upstream dwm rasterises text with Xft/FreeType. This module loads the same
-//! Fontconfig pattern with `fontdb`, rasterises glyphs with `ab_glyph`, and
+//! Fontconfig pattern with `fontdb`, rasterises glyphs with `fontdue`, and
 //! uploads the finished bar as a 24-bit `PutImage`. No C code or unsafe FFI is
 //! involved.
 //!
@@ -27,8 +27,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
 use crate::clock::{
-    clock_text_parts, CAPS_ICON, CAPS_ICON_SIZE, CLOCK_ICON, CLOCK_ICON_GAP, CLOCK_ICON_SIZE,
-    LAUNCHER_ICON_SIZE, LAUNCHER_LABEL, LAUNCHER_NETWORK_GAP,
+    clock_text_parts, CAPS_ICON, CAPS_ICON_SIZE, CAPS_UNLOCK_ICON, CLOCK_ICON, CLOCK_ICON_GAP,
+    CLOCK_ICON_SIZE, LAUNCHER_GAP, LAUNCHER_ICON_SIZE, LAUNCHER_LABEL, LAUNCHER_NETWORK_GAP,
 };
 use crate::config::Config;
 use crate::font::{dpi_scale, parse_pattern, FontSet};
@@ -191,51 +191,36 @@ where
         .map(|(index, _)| index)
 }
 
-/// Box for the launcher immediately left of the network-label cluster. The gap
-/// is a *visible* pixel gap between the control and the first label.
+/// Boxes `(caps, launcher)` for the two status controls immediately left of the
+/// network-label cluster. Both gaps are *visible* pixel gaps between control edges.
 ///
 /// `network_x` is the left edge of the status-label cluster; its first label is
-/// drawn `left_pad` pixels into that box. Without a status cluster the launcher
-/// sits `network_gap` pixels left of `status_x`, the left edge of the status
-/// area.
-fn launcher_span_for(
+/// drawn `left_pad` pixels into that box. Without a status cluster the launcher sits
+/// `network_gap` pixels left of `status_x`, the left edge of the status area.
+fn status_icon_prefix_spans_for(
     network_x: Option<i32>,
     status_x: i32,
     left_pad: u32,
+    caps_launcher_gap: u32,
     launcher_network_gap: u32,
+    caps_size: u32,
     launcher_size: u32,
-) -> (i32, u32) {
+) -> ((i32, u32), (i32, u32)) {
     let clamp = |v: u32| v.min(i32::MAX as u32) as i32;
     let launcher_right = match network_x {
         Some(nx) => nx.saturating_add(clamp(left_pad)),
         None => status_x,
     }
     .saturating_sub(clamp(launcher_network_gap));
-    (
-        launcher_right.saturating_sub(clamp(launcher_size)),
-        launcher_size,
-    )
-}
-
-/// Box for the Caps Lock indicator immediately left of the centred clock.
-/// `None` when it would overlap the workspace/layout prefix.
-fn caps_span_before_clock(
-    clock_span: (i32, u32),
-    left_limit: i32,
-    gap: u32,
-    size: u32,
-) -> Option<(i32, u32)> {
-    let clamp = |v: u32| v.min(i32::MAX as u32) as i32;
-    let x = clock_span
-        .0
-        .saturating_sub(clamp(gap))
-        .saturating_sub(clamp(size));
-    (x >= left_limit).then_some((x, size))
+    let launcher_x = launcher_right.saturating_sub(clamp(launcher_size));
+    let caps_right = launcher_x.saturating_sub(clamp(caps_launcher_gap));
+    let caps_x = caps_right.saturating_sub(clamp(caps_size));
+    ((caps_x, caps_size), (launcher_x, launcher_size))
 }
 
 /// Width of the clock's rendered content (the clock icon, its gap and the
-/// time), which is also the popup overline. The Caps Lock indicator sits left
-/// of the centred clock and is not part of the clock box.
+/// time), which is also the popup overline. The Caps Lock indicator is no longer
+/// part of the clock: it sits left of the status-label cluster.
 fn clock_overline_width_scaled(text_width: u32, clock_icon_size: u32, clock_icon_gap: u32) -> u32 {
     clock_icon_size
         .saturating_add(clock_icon_gap)
@@ -591,8 +576,32 @@ impl Bar {
         )
     }
 
-    /// Box `(x, width)` of the launcher button, immediately left of the first
-    /// status label. `None` when text rendering is disabled.
+    /// Boxes for Caps Lock and launcher controls before the status-label cluster.
+    /// The launcher is immediately right of Caps Lock. Drawing and click
+    /// hit-testing share these spans.
+    fn status_icon_prefix_spans(
+        &self,
+        network_span: Option<(i32, u32)>,
+        status_x: i32,
+    ) -> ((i32, u32), (i32, u32)) {
+        status_icon_prefix_spans_for(
+            network_span.map(|(nx, _)| nx),
+            status_x,
+            self.status_label_left_pad(),
+            self.scaled_px(LAUNCHER_GAP),
+            self.scaled_px(LAUNCHER_NETWORK_GAP),
+            self.caps_icon_size(),
+            self.launcher_label_width(),
+        )
+    }
+
+    /// Box `(x, width)` of the Caps Lock indicator, just left of the launcher.
+    pub fn caps_span(&self, network_span: Option<(i32, u32)>, status_x: i32) -> (i32, u32) {
+        self.status_icon_prefix_spans(network_span, status_x).0
+    }
+
+    /// Box `(x, width)` of the launcher button, right of Caps Lock and left of
+    /// the first status label. `None` when text rendering is disabled.
     pub fn launcher_span_for_status(
         &self,
         network_span: Option<(i32, u32)>,
@@ -601,13 +610,7 @@ impl Bar {
         if !cfg!(feature = "text") {
             return None;
         }
-        Some(launcher_span_for(
-            network_span.map(|(nx, _)| nx),
-            status_x,
-            self.status_label_left_pad(),
-            self.scaled_px(LAUNCHER_NETWORK_GAP),
-            self.launcher_label_width(),
-        ))
+        Some(self.status_icon_prefix_spans(network_span, status_x).1)
     }
 
     /// Width of the right-aligned status-label cluster. Measurements use the
@@ -1054,32 +1057,52 @@ impl Bar {
             nx
         });
 
-        // The launcher sits immediately left of the status-label cluster.
-        let controls_left = if cfg!(feature = "text") {
-            if let Some(launcher) = self.launcher_span_for_status(net, status_x) {
-                let (launcher_x, launcher_sz) = launcher;
-                if launcher_x >= x {
-                    self.font.draw_text(
+        // Caps Lock icon and launcher use matching 14 px cells. Locked uses
+        // the accent; unlocked stays dimmer but remains visible. The state
+        // travels in the clock text.
+        let caps_left = if cfg!(feature = "text") {
+            let (caps, launcher) = self.status_icon_prefix_spans(net, status_x);
+            let (caps_x, caps_sz) = caps;
+            if caps_x >= x {
+                let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
+                let (glyph, glyph_color) = if caps_lock {
+                    (CAPS_ICON.chars().next(), c.sel_bg)
+                } else {
+                    (CAPS_UNLOCK_ICON.chars().next(), c.norm_fg)
+                };
+                if let Some(glyph) = glyph {
+                    self.font.draw_icon_at_baseline(
                         &mut pixels,
                         width,
                         height,
-                        launcher_x,
-                        0,
-                        launcher_sz,
-                        0,
-                        LAUNCHER_LABEL,
-                        c.norm_fg,
+                        caps_x,
+                        self.font.baseline_y(height),
+                        caps_sz,
+                        caps_sz,
+                        glyph,
+                        glyph_color,
                     );
-                    if let Some(launcher_overline) = launcher_overline_span(active_popup, launcher)
-                    {
-                        overline = Some(launcher_overline);
-                    }
                 }
-                right_limit = right_limit.min(launcher_x.max(0));
-                Some(launcher_x)
-            } else {
-                None
             }
+            let (launcher_x, launcher_sz) = launcher;
+            if launcher_x >= x {
+                self.font.draw_text(
+                    &mut pixels,
+                    width,
+                    height,
+                    launcher_x,
+                    0,
+                    launcher_sz,
+                    0,
+                    LAUNCHER_LABEL,
+                    c.norm_fg,
+                );
+                if let Some(launcher_overline) = launcher_overline_span(active_popup, launcher) {
+                    overline = Some(launcher_overline);
+                }
+            }
+            right_limit = right_limit.min(caps_x.max(0));
+            Some(caps_x)
         } else {
             None
         };
@@ -1092,7 +1115,7 @@ impl Bar {
             let gap = self
                 .scaled_px(config.systray_network_gap)
                 .min(i32::MAX as u32) as i32;
-            let anchor = controls_left.or(network_left).unwrap_or(status_x);
+            let anchor = caps_left.or(network_left).unwrap_or(status_x);
             let tray_left = anchor
                 .saturating_sub(tray.min(i32::MAX as u32) as i32)
                 .saturating_sub(gap);
@@ -1129,28 +1152,6 @@ impl Bar {
             let left_pad = wlrpad / 2;
             let clock_sz = self.clock_icon_size();
             let clock_gap = self.clock_icon_gap();
-            // Caps Lock lives with the centred clock. The indicator is drawn
-            // only while it is active, immediately left of the clock icon, and
-            // is hidden rather than pushed into the workspace prefix.
-            if clock_text_parts(clock_text).is_some_and(|(_, caps)| caps) {
-                if let Some((caps_x, caps_sz)) =
-                    caps_span_before_clock((cx, cw), x, clock_gap, self.caps_icon_size())
-                {
-                    if let Some(glyph) = CAPS_ICON.chars().next() {
-                        // Same face and cap centre as the adjacent clock icon.
-                        wfont.draw_icon_centered_on_cap(
-                            &mut pixels,
-                            width,
-                            height,
-                            caps_x,
-                            caps_sz,
-                            caps_sz,
-                            glyph,
-                            c.sel_bg,
-                        );
-                    }
-                }
-            }
             if let Some((tail, _)) = clock_text_parts(clock_text) {
                 let icon_x = cx.saturating_add(left_pad as i32);
                 if let Some(icon) = CLOCK_ICON.chars().next() {
@@ -1487,7 +1488,7 @@ mod tests {
             CLOCK_ICON_SIZE + CLOCK_ICON_GAP + 40
         );
         assert_eq!(CAPS_ICON.chars().count(), 1);
-        assert_eq!(crate::clock::CAPS_UNLOCK_ICON.chars().count(), 1);
+        assert_eq!(CAPS_UNLOCK_ICON.chars().count(), 1);
     }
 
     #[test]
@@ -1504,65 +1505,78 @@ mod tests {
     }
 
     #[test]
-    fn launcher_sits_left_of_status_labels_with_the_configured_gap() {
+    fn launcher_sits_right_of_caps_with_balanced_gaps() {
         assert_eq!(LAUNCHER_ICON.chars().count(), 1);
         assert_eq!(LAUNCHER_ICON, "\u{f0349}");
+        assert_eq!(LAUNCHER_GAP, 20);
         assert_eq!(LAUNCHER_NETWORK_GAP, 15);
         assert_eq!(LAUNCHER_ICON_SIZE, 14);
+        assert_eq!(CAPS_ICON_SIZE, 14);
 
-        // Status cluster box at 1700; its first label starts 2 px in, so the
-        // launcher ends 15 visible pixels before that label.
-        let launcher = launcher_span_for(
+        // Status cluster box at 1700; its first label starts 2 px in. The
+        // Caps Lock-to-launcher gap is 20 px; launcher-to-status remains 15 px.
+        let (caps, launcher) = status_icon_prefix_spans_for(
             Some(1700),
             1900,
             STATUS_LABEL_LEFT_PAD,
+            LAUNCHER_GAP,
             LAUNCHER_NETWORK_GAP,
             10,
+            10,
         );
+        assert_eq!(caps, (1647, 10));
         assert_eq!(launcher, (1677, 10));
+        assert_eq!(caps.0 + caps.1 as i32 + LAUNCHER_GAP as i32, launcher.0);
         assert_eq!(
             launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,
             1700 + STATUS_LABEL_LEFT_PAD as i32
         );
 
-        // Without a network cluster the gap is measured to the status area.
-        let launcher =
-            launcher_span_for(None, 1900, STATUS_LABEL_LEFT_PAD, LAUNCHER_NETWORK_GAP, 10);
+        // Without a network cluster both compact gaps are kept to the status area.
+        let (caps, launcher) = status_icon_prefix_spans_for(
+            None,
+            1900,
+            STATUS_LABEL_LEFT_PAD,
+            LAUNCHER_GAP,
+            LAUNCHER_NETWORK_GAP,
+            10,
+            10,
+        );
+        assert_eq!(caps, (1845, 10));
         assert_eq!(launcher, (1875, 10));
         assert_eq!(
             launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,
             1900
         );
 
-        // Drawing and mouse hit-testing share the exact 14 px cell.
-        let launcher = launcher_span_for(
+        // Caps Lock and launcher use matching 14 px cells. Drawing and mouse
+        // hit-testing share these exact dimensions.
+        let (caps, launcher) = status_icon_prefix_spans_for(
             Some(1700),
             1900,
             STATUS_LABEL_LEFT_PAD,
+            LAUNCHER_GAP,
             LAUNCHER_NETWORK_GAP,
+            CAPS_ICON_SIZE,
             LAUNCHER_ICON_SIZE,
         );
+        assert_eq!(caps, (1639, 14));
         assert_eq!(launcher, (1673, 14));
 
-        // Extreme coordinates saturate instead of overflowing.
-        let launcher = launcher_span_for(Some(i32::MIN), 0, u32::MAX, u32::MAX, u32::MAX);
-        assert_eq!(launcher.0, i32::MIN);
-        assert_eq!(clock_overline_width_scaled(40, 10, 5), 10 + 5 + 40);
-    }
-
-    #[test]
-    fn caps_indicator_sits_left_of_the_centered_clock() {
-        assert_eq!(CAPS_ICON_SIZE, 14);
-        let clock = (900, 120);
-        assert_eq!(caps_span_before_clock(clock, 0, 8, 14), Some((878, 14)));
-        // Hidden instead of overlapping the workspace/layout prefix.
-        assert_eq!(caps_span_before_clock(clock, 879, 8, 14), None);
-        assert_eq!(caps_span_before_clock((10, 120), 0, 8, 14), None);
-        // Extreme coordinates saturate instead of overflowing.
-        assert_eq!(
-            caps_span_before_clock((i32::MIN, 1), i32::MIN, u32::MAX, u32::MAX),
-            Some((i32::MIN, u32::MAX))
+        // The 14 px cells leave the configured 20/15 px gaps and never overflow.
+        let (caps, launcher) = status_icon_prefix_spans_for(
+            Some(i32::MIN),
+            0,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
         );
+        assert_eq!(caps.0, i32::MIN);
+        assert_eq!(launcher.0, i32::MIN);
+        // The clock's width still excludes both leading status controls.
+        assert_eq!(clock_overline_width_scaled(40, 10, 5), 10 + 5 + 40);
     }
 
     #[test]

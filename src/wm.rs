@@ -36,40 +36,10 @@ use crate::util::{effective_status_width, resolve_status_text, Rect, NUM_TAGS, T
 
 /// Maximum idle time between child-state checks while a popup is alive.
 /// The X11 socket is polled by the kernel, so this timeout does not spin a CPU.
-const CHILD_CLEANUP_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Floor for a poll timeout. A deadline that has already passed must still
-/// yield to the kernel rather than turn the loop into a busy spin.
-const MIN_POLL_WAIT: Duration = Duration::from_millis(1);
-
-/// Backoff between attempts to rebuild the compositor after it failed.
-///
-/// Deep sleep invalidates the overlay, the Present event context, the damage
-/// objects and the selection ownership. The compositor reports that through
-/// `needs_restart()`; without acting on it the session stayed on direct
-/// rendering (tearing) until dwm-rs was restarted by hand. The backoff keeps a
-/// driver that is still coming back — or another compositor that owns the
-/// screen — from being hammered.
-const COMPOSITOR_RETRY: [Duration; 5] = [
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-    Duration::from_secs(3),
-    Duration::from_secs(10),
-    Duration::from_secs(30),
-];
-
-fn compositor_backoff(attempts: u8) -> Duration {
-    let index = usize::from(attempts.saturating_sub(1)).min(COMPOSITOR_RETRY.len() - 1);
-    COMPOSITOR_RETRY[index]
-}
-
-/// Convert a `Duration` to the `Timespec` rustix's `poll` expects.
-fn timespec_from_duration(value: Duration) -> Timespec {
-    Timespec {
-        tv_sec: i64::try_from(value.as_secs()).unwrap_or(i64::MAX),
-        tv_nsec: i64::from(value.subsec_nanos()),
-    }
-}
+const CHILD_CLEANUP_INTERVAL: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 250_000_000,
+};
 
 /// X11 borders on 32-bit ARGB clients use the high byte as alpha. Configured
 /// colours are plain RGB with alpha 0, which makes Chromium's border invisible
@@ -92,10 +62,9 @@ fn mouse_frame_interval(refresh_rate: u32) -> Duration {
 }
 
 /// Keep interactive geometry updates on a steady cadence without adding a full
-/// frame of latency after every pointer event. The previous unconditional
-/// sleep was added after blocking for the next X event, so event wait time
-/// and the sleep accumulated (for example, a 10 ms event wait plus a 16 ms
-/// sleep produced an irregular ~38 Hz drag).
+/// frame of latency after every pointer event. An unconditional sleep added
+/// after blocking for the next X event accumulates both waits (a 10 ms event
+/// wait plus a 16 ms sleep produced an irregular ~38 Hz drag).
 fn pace_mouse_frame(interval: Option<Duration>, last_frame: &mut Instant) {
     if let Some(interval) = interval {
         if let Some(remaining) = interval.checked_sub(last_frame.elapsed()) {
@@ -203,10 +172,6 @@ pub struct Wm {
     /// Built-in compositor. `None` means direct rendering, either because the
     /// feature is disabled in `Config` or because the server cannot support it.
     pub compositor: Option<Compositor>,
-    /// Earliest instant to try building the compositor again after a failure.
-    compositor_retry_at: Option<Instant>,
-    /// Consecutive failed build attempts, for the backoff.
-    compositor_attempts: u8,
     pub systray: Option<Systray>,
     pub wm_check: Window,
     pub running: bool,
@@ -217,14 +182,10 @@ pub struct Wm {
     popup_child: Option<(PopupKind, Child)>,
     /// Bar icon that opened the active popup, and the monitor it sits on.
     active_popup: Option<(usize, PopupAnchor)>,
-    /// The mapped window of the active built-in popup, once it has appeared.
-    /// Its unmapping means the popup closed itself (Escape, a click outside,
-    /// a choice), which the bar should show at once rather than at the next
-    /// poll of the child process.
-    popup_window: Option<Window>,
     /// Events that arrived while a pointer grab was active. The nested grab
     /// loop consumes motion/release events and defers everything else so the
-    /// main dispatch loop still sees it.
+    /// main dispatch loop still sees it. Those events have already been fed to
+    /// the compositor and must use the policy-only dispatcher.
     deferred_events: VecDeque<Event>,
     /// A root-window click grab is installed while a dismissible popup is
     /// mapped, so a click outside it can close it.
@@ -249,12 +210,7 @@ pub struct Wm {
 
 impl Wm {
     pub fn new(config: &'static Config) -> Result<Self> {
-        // Adopt inherited children before anything is spawned, so an
-        // exec-style restart does not leave the previous image's programs
-        // unwaited, and start the stall watchdog before the first frame.
         crate::children::adopt_inherited_children();
-        crate::watchdog::start();
-
         let (conn, screen_num) = x11rb::connect(None)?;
         let screen = conn
             .setup()
@@ -287,10 +243,10 @@ impl Wm {
         .map_err(|_| anyhow!("another window manager is already running"))?;
 
         let atoms = Atoms::new(&conn)?;
-        // Keep the last published label sequence visible immediately on a WM
+        // Keep the last published icon sequence visible immediately on a WM
         // restart. The status ticker republishes it shortly afterwards, but
         // the bar must not start with an empty (and therefore unclickable)
-        // status region while that background connection is starting.
+        // status-icon region while that background connection is starting.
         let initial_network_text = atoms
             .get_text_opt(&conn, root, atoms.network_status)
             .unwrap_or_default();
@@ -412,15 +368,12 @@ impl Wm {
             bar,
             keymap,
             compositor: None,
-            compositor_retry_at: None,
-            compositor_attempts: 0,
             systray: None,
             wm_check,
             running: true,
             randr,
             popup_child: None,
             active_popup: None,
-            popup_window: None,
             deferred_events: VecDeque::new(),
             popup_grab: false,
             restoring: false,
@@ -481,8 +434,7 @@ impl Wm {
     // ---------------------------------------------------------- compositor
 
     /// Start the built-in compositor when it is enabled and the server
-    /// supports it. Failure leaves the normal direct-rendering path intact
-    /// and schedules a retry with backoff.
+    /// supports it. Failure leaves the normal direct-rendering path intact.
     fn start_compositor(&mut self) {
         if !self.config.compositor || self.compositor.is_some() {
             return;
@@ -491,18 +443,10 @@ impl Wm {
             Ok(compositor) => {
                 crate::present::set_compositor_active(true);
                 self.compositor = Some(compositor);
-                self.compositor_retry_at = None;
-                self.compositor_attempts = 0;
                 tracing::info!("built-in compositor enabled");
             }
             Err(err) => {
-                self.compositor_attempts = self.compositor_attempts.saturating_add(1);
-                let delay = compositor_backoff(self.compositor_attempts);
-                self.compositor_retry_at = Some(Instant::now() + delay);
-                tracing::warn!(
-                    "built-in compositor unavailable: {err:#}; retrying in {:.1}s",
-                    delay.as_secs_f32()
-                );
+                tracing::warn!("built-in compositor unavailable: {err:#}");
             }
         }
     }
@@ -514,57 +458,10 @@ impl Wm {
         crate::present::set_compositor_active(false);
     }
 
-    /// Drive the compositor, and bring it back when it reports a failure.
-    ///
-    /// `Compositor::check_for_resume` tears the compositor down after deep
-    /// sleep and sets `needs_restart()`. Nothing acted on that flag, so the
-    /// session stayed on direct rendering — the reported "compositor not
-    /// active after deep sleep". Recovery is completed here.
     fn present_compositor(&mut self) {
-        let mut failed = false;
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.present_if_dirty(&self.conn);
-            failed = compositor.needs_restart();
         }
-        if failed {
-            tracing::info!("compositor reported a failure; scheduling a rebuild");
-            self.stop_compositor();
-            self.compositor_attempts = self.compositor_attempts.saturating_add(1);
-            self.compositor_retry_at =
-                Some(Instant::now() + compositor_backoff(self.compositor_attempts));
-        }
-
-        if self.compositor.is_none()
-            && self.config.compositor
-            && self
-                .compositor_retry_at
-                .is_some_and(|at| Instant::now() >= at)
-        {
-            self.compositor_retry_at = None;
-            self.start_compositor();
-            if self.compositor.is_some() {
-                // Redirection discarded what was on screen; repaint into the
-                // new off-screen storage and show one complete frame.
-                self.draw_all_bars();
-                if let Some(compositor) = self.compositor.as_mut() {
-                    compositor.present_if_dirty(&self.conn);
-                }
-                let _ = self.conn.flush();
-            }
-        }
-    }
-
-    /// Earliest instant the event loop must wake up even without X input.
-    fn next_wake_deadline(&self) -> Option<Instant> {
-        let child = self
-            .popup_child
-            .as_ref()
-            .map(|_| Instant::now() + CHILD_CLEANUP_INTERVAL);
-        let compositor = self.compositor.as_ref().and_then(Compositor::next_deadline);
-        [child, compositor, self.compositor_retry_at]
-            .into_iter()
-            .flatten()
-            .min()
     }
 
     // ---------------------------------------------------------------- setup
@@ -720,58 +617,51 @@ impl Wm {
 
     pub fn run(&mut self) -> Result<()> {
         while self.running {
-            crate::watchdog::enter(crate::watchdog::Phase::Events);
             let evt = match self.deferred_events.pop_front() {
-                Some(evt) => evt,
+                Some(evt) => {
+                    // The grab loop already observed this event in the
+                    // compositor. Observing it again would re-subtract an
+                    // empty Damage and re-add the whole bounding rectangle.
+                    event::dispatch_policy(self, evt);
+                    self.poll_popup_child();
+                    self.present_compositor();
+                    let _ = self.conn.flush();
+                    continue;
+                }
                 None => self.next_event()?,
             };
             event::dispatch(self, evt);
             self.poll_popup_child();
-            crate::watchdog::enter(crate::watchdog::Phase::Compositor);
             self.present_compositor();
             let _ = self.conn.flush();
-            crate::watchdog::enter(crate::watchdog::Phase::Idle);
         }
         Ok(())
     }
 
-    /// Wait for an X event, but never longer than the next periodic deadline.
-    ///
-    /// The compositor can only notice a resume from suspend, finish a settle
-    /// period, retry an outstanding render barrier or expire a stuck frame
-    /// from `present_if_dirty`. Blocking in `wait_for_event()` meant none of
-    /// that ran until the user moved the mouse — after deep sleep with no
-    /// input the session stayed uncomposited indefinitely.
+    /// Wait for an X event while still checking the popup's lifecycle during
+    /// idle periods. `poll(2)` sleeps in the kernel until X11 is readable or
+    /// the 250 ms cleanup deadline expires; there is no userspace busy loop.
     fn next_event(&mut self) -> Result<Event> {
         loop {
-            // Drain x11rb's userspace queue before sleeping. Synchronous X11
-            // replies can leave buffered events even when the socket is no
-            // longer readable.
+            // Drain x11rb's userspace queue before sleeping. In particular,
+            // synchronous X11 replies can have buffered events even when the
+            // underlying socket is no longer readable.
             if let Some(event) = self.conn.poll_for_event()? {
                 return Ok(event);
             }
-
-            let Some(deadline) = self.next_wake_deadline() else {
-                // Nothing periodic pending: block until the server speaks.
+            if self.popup_child.is_none() {
                 return Ok(self.conn.wait_for_event()?);
-            };
-
+            }
+            let mut fds = [PollFd::new(self.conn.stream(), PollFlags::IN)];
             loop {
-                let remaining = deadline
-                    .saturating_duration_since(Instant::now())
-                    .max(MIN_POLL_WAIT);
-                let timeout = timespec_from_duration(remaining);
-                let mut fds = [PollFd::new(self.conn.stream(), PollFlags::IN)];
-                match poll(&mut fds, Some(&timeout)) {
+                match poll(&mut fds, Some(&CHILD_CLEANUP_INTERVAL)) {
                     Ok(_) => break,
-                    // A signal must not extend the wait: recompute what is
-                    // left of the original deadline instead.
                     Err(rustix::io::Errno::INTR) => continue,
                     Err(error) => return Err(error.into()),
                 }
             }
-
-            // A timeout is a normal wake-up, not an error.
+            // A timeout is a normal wake-up: try_wait() performs waitpid(WNOHANG)
+            // and reaps an exited child without blocking the X11 event loop.
             self.poll_popup_child();
             self.present_compositor();
             let _ = self.conn.flush();
@@ -797,7 +687,6 @@ impl Wm {
             let popup_monitor = self.active_popup.map(|(mon_idx, _)| mon_idx);
             self.popup_child = None;
             self.active_popup = None;
-            self.popup_window = None;
             if let Some(mon_idx) = popup_monitor {
                 self.draw_bar(mon_idx);
             }
@@ -827,33 +716,6 @@ impl Wm {
                 }
             }
         }
-        self.popup_window = None;
-        if let Some((mon_idx, _)) = self.active_popup.take() {
-            self.draw_bar(mon_idx);
-        }
-    }
-
-    /// An override-redirect window was mapped. If it is the window of the
-    /// built-in popup that was just opened, remember it.
-    pub(crate) fn on_popup_map(&mut self, window: Window) {
-        if self.popup_child.is_none() || self.popup_window.is_some() {
-            return;
-        }
-        let (_, class) = self.atoms.get_wm_class(&self.conn, window);
-        if is_builtin_popup_class(&class) {
-            self.popup_window = Some(window);
-        }
-    }
-
-    /// A window was unmapped or destroyed. When it was the built-in popup's
-    /// window, the popup has closed itself: clear the bar's "open" indicator
-    /// now. The child process is reaped by the next poll; until then it only
-    /// has to be left alone.
-    pub(crate) fn on_popup_unmap(&mut self, window: Window) {
-        if self.popup_window != Some(window) {
-            return;
-        }
-        self.popup_window = None;
         if let Some((mon_idx, _)) = self.active_popup.take() {
             self.draw_bar(mon_idx);
         }
@@ -939,12 +801,8 @@ impl Wm {
             &[self.current_desktop_index()],
         )?;
         let selected: Vec<u32> = self.monitors.iter().map(|m| m.selected_tags).collect();
-        self.atoms.set_u32(
-            &self.conn,
-            self.root,
-            self.atoms.dwm_selected_tags,
-            &selected,
-        )?;
+        self.atoms
+            .set_u32(&self.conn, self.root, self.atoms.dwm_selected_tags, &selected)?;
         let workareas: Vec<u32> = self
             .monitors
             .iter()
@@ -1076,9 +934,7 @@ impl Wm {
             }
         }
 
-        let key = self
-            .clients
-            .insert(Client::new(window, mon_idx, tags, rect));
+        let key = self.clients.insert(Client::new(window, mon_idx, tags, rect));
         self.client_index.insert(window, key);
 
         let client = &mut self.clients[key];
@@ -1359,9 +1215,7 @@ impl Wm {
         // `scan()` and tag switches the stack has already changed before this
         // call; deriving it from the stack left visible clients without their
         // click-to-focus grab.
-        let previous_key = self
-            .focused
-            .filter(|&k| k != key && self.clients.contains(k));
+        let previous_key = self.focused.filter(|&k| k != key && self.clients.contains(k));
         let previous = previous_key.and_then(|k| self.clients.get(k).map(|c| c.window));
         let (window, never_focus, was_urgent) = match self.clients.get(key) {
             Some(c) => (c.window, c.never_focus, c.is_urgent),
@@ -2352,12 +2206,6 @@ impl Wm {
         self.sync_popup_grab();
         self.update_status();
         self.refresh_systray().ok();
-        // `Mod+R` is the manual recovery for a presentation path invalidated
-        // by a modeset or a resume from suspend.
-        if let Some(compositor) = self.compositor.as_mut() {
-            compositor.revalidate(&self.conn);
-        }
-        self.present_compositor();
         self.conn.flush().ok();
     }
 
@@ -2493,9 +2341,15 @@ impl Wm {
         self.bar.network_span(status_x, &self.network_text)
     }
 
-    /// Box `(x, width)` of the launcher icon on monitor `mon_idx`, immediately
-    /// left of the status-label cluster. Mirrors `Bar::draw`. The Caps Lock
-    /// indicator is not part of this group: it is drawn beside the clock.
+    /// Box `(x, width)` of the Caps Lock indicator on monitor `mon_idx`, leftmost
+    /// of the controls before the status-label cluster. Mirrors `Bar::draw`.
+    pub fn caps_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
+        let status_x = self.status_x(mon_idx)?;
+        Some(self.bar.caps_span(self.network_span(mon_idx), status_x))
+    }
+
+    /// Box `(x, width)` of the launcher icon on monitor `mon_idx`: right of
+    /// Caps Lock, immediately left of the status-label cluster. Mirrors `Bar::draw`.
     pub fn launcher_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
         let status_x = self.status_x(mon_idx)?;
         self.bar
@@ -2524,11 +2378,9 @@ impl Wm {
         if let Some((network_x, _)) = self.network_span(mon_idx) {
             right = right.min(network_x);
         }
-        // The launcher is the leftmost of the controls before the status
-        // labels; the centred clock and the tray stay clear of it.
-        let launcher = self.launcher_span(mon_idx);
-        if let Some((launcher_x, _)) = launcher {
-            right = right.min(launcher_x.max(0));
+        let caps = self.caps_span(mon_idx);
+        if let Some((caps_x, _)) = caps {
+            right = right.min(caps_x);
         }
         // Preserve the legacy before-status tray reservation in non-centered
         // systray modes. This matches Bar::draw and the previous event
@@ -2539,7 +2391,7 @@ impl Wm {
                 .bar
                 .scaled_px(self.config.systray_network_gap)
                 .min(i32::MAX as u32) as i32;
-            let anchor = launcher.map(|(launcher_x, _)| launcher_x).unwrap_or(right);
+            let anchor = caps.map(|(caps_x, _)| caps_x).unwrap_or(right);
             let tray_left = anchor
                 .saturating_sub(tray_width.min(i32::MAX as u32) as i32)
                 .saturating_sub(tray_gap);
@@ -2617,9 +2469,7 @@ impl Wm {
     /// The status label under bar x coordinate `x` on monitor `mon_idx`.
     pub fn status_label_at(&self, mon_idx: usize, x: i32) -> Option<StatusIcon> {
         let span = self.network_span(mon_idx)?;
-        let index = self
-            .bar
-            .status_label_index_at(span, &self.network_text, x)?;
+        let index = self.bar.status_label_index_at(span, &self.network_text, x)?;
         self.network_text
             .split_whitespace()
             .nth(index)
@@ -2676,12 +2526,13 @@ impl Wm {
         self.set_caps_lock(locked_mods & LOCK != 0);
     }
 
-    /// Fallback for servers without XKB state notifications.
+    /// Fallback for servers without XKB state notifications: use the modifier
+    /// bits carried by a keyboard event.
     ///
-    /// This must not query the server: `XkbStateNotify` is subscribed at
-    /// startup and is authoritative for the Caps key itself, so the event's
-    /// own modifier bit is enough here. Asking XKB cost a synchronous round
-    /// trip on every key press and every key release.
+    /// This must not query the server. `XkbStateNotify` is subscribed at startup
+    /// and is authoritative for the Caps key itself, so the event's own bit is
+    /// enough here; asking XKB cost a synchronous round trip on every key press
+    /// and every key release.
     pub fn update_caps_lock_from_event(&mut self, event_state: u16) {
         self.set_caps_lock(event_state & LOCK != 0);
     }
@@ -3214,11 +3065,8 @@ impl Wm {
             Some(idx) => (
                 self.status_width(idx),
                 // The tray follows the clock within the dynamically balanced
-                // center module and remains before right-side controls: the
-                // launcher when shown, else the status labels.
-                self.launcher_span(idx)
-                    .or_else(|| self.network_span(idx))
-                    .map(|(x, _)| x),
+                // center module and remains before right-side controls.
+                self.caps_span(idx).map(|(x, _)| x),
                 self.center_module_layout_for_monitor(idx)
                     .and_then(|layout| layout.tray_clock_right),
             ),
@@ -3635,8 +3483,8 @@ impl Drop for Wm {
         // A popup owns a separate X11 connection and its own input grabs, so
         // dropping the WM connection alone would not close that window.
         self.stop_popup_child();
-        // Release the Composite overlay and the screen selection on every
-        // exit path, not just the explicit quit/restart ones.
+        // Release the Composite overlay and the screen selection on every exit
+        // path, not just the explicit quit/restart ones.
         self.stop_compositor();
     }
 }
@@ -3731,13 +3579,6 @@ fn next_layout_kind(layouts: &[LayoutKind], current: LayoutKind) -> LayoutKind {
     layouts[(pos + 1) % layouts.len()]
 }
 
-/// True for the window class of a built-in popup (`dwm-rs-network`,
-/// `dwm-rs-calendar`, `dwm-rs-menu`): override-redirect windows created by this
-/// program's own child processes.
-fn is_builtin_popup_class(class: &str) -> bool {
-    class.starts_with("dwm-rs-")
-}
-
 /// The layout `ToggleGaps` switches to: plain tiling when the gapped layout is
 /// active, the gapped layout from everywhere else. Unchanged when the gapped
 /// layout is not configured.
@@ -3768,9 +3609,8 @@ fn normalize_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
 #[cfg(test)]
 mod tests {
     use super::{
-        compositor_backoff, is_builtin_popup_class, mouse_frame_interval, next_layout_kind,
-        normalize_rects, opaque_border, strip_deleted_suffix, timespec_from_duration,
-        toggle_gap_layout, CHILD_CLEANUP_INTERVAL, MIN_POLL_WAIT,
+        mouse_frame_interval, next_layout_kind, normalize_rects, opaque_border,
+        strip_deleted_suffix, toggle_gap_layout,
     };
     use crate::layout::LayoutKind;
     use crate::util::Rect;
@@ -3791,36 +3631,6 @@ mod tests {
             mouse_frame_interval(u32::MAX),
             Duration::from_nanos(1_000_000_000 / 240)
         );
-    }
-
-    #[test]
-    fn poll_timeouts_keep_their_subsecond_part() {
-        let ts = timespec_from_duration(Duration::from_millis(1500));
-        assert_eq!(ts.tv_sec, 1);
-        assert_eq!(ts.tv_nsec, 500_000_000);
-        let ts = timespec_from_duration(Duration::ZERO);
-        assert_eq!((ts.tv_sec, ts.tv_nsec), (0, 0));
-        // A duration beyond i64 seconds must saturate, not wrap negative.
-        let ts = timespec_from_duration(Duration::from_secs(u64::MAX));
-        assert_eq!(ts.tv_sec, i64::MAX);
-    }
-
-    #[test]
-    fn periodic_wakeups_are_frequent_enough_to_notice_a_resume() {
-        // The compositor checks for resume once a second; the poll floor and
-        // the child-cleanup tick must both be well inside that.
-        assert!(MIN_POLL_WAIT <= Duration::from_millis(5));
-        assert!(CHILD_CLEANUP_INTERVAL <= Duration::from_millis(250));
-    }
-
-    #[test]
-    fn compositor_retry_backoff_grows_and_is_capped() {
-        assert_eq!(compositor_backoff(0), Duration::from_millis(500));
-        assert_eq!(compositor_backoff(1), Duration::from_millis(500));
-        assert_eq!(compositor_backoff(2), Duration::from_secs(1));
-        assert_eq!(compositor_backoff(200), Duration::from_secs(30));
-        // Recovery must stay automatic, so the cap is bounded.
-        assert!(compositor_backoff(u8::MAX) <= Duration::from_secs(30));
     }
 
     #[test]
@@ -3845,6 +3655,7 @@ mod tests {
             toggle_gap_layout(&layouts, LayoutKind::ClockwiseGaps),
             LayoutKind::Clockwise
         );
+        // From floating or monocle it enters the gapped layout.
         assert_eq!(
             toggle_gap_layout(&layouts, LayoutKind::Floating),
             LayoutKind::ClockwiseGaps
@@ -3914,7 +3725,7 @@ mod tests {
         ]);
         assert_eq!(
             rects,
-            vec![Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 1080, 1920)]
+            vec![Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 1080, 1920),]
         );
     }
 
@@ -3933,15 +3744,5 @@ mod tests {
                 Rect::new(0, 200, 1920, 1080),
             ]
         );
-    }
-
-    #[test]
-    fn builtin_popup_windows_are_recognised_by_class() {
-        assert!(is_builtin_popup_class("dwm-rs-network"));
-        assert!(is_builtin_popup_class("dwm-rs-calendar"));
-        assert!(is_builtin_popup_class("dwm-rs-menu"));
-        assert!(!is_builtin_popup_class("firefox"));
-        assert!(!is_builtin_popup_class("dwm-rs"));
-        assert!(!is_builtin_popup_class(""));
     }
 }

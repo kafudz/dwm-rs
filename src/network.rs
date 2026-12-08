@@ -487,36 +487,28 @@ fn wifi_interface(devices: Option<&[Device]>) -> Option<&str> {
         .map(|device| device.name.as_str())
 }
 
-/// Cheap sysfs check for a physical interface that is up. Returns `None` when
-/// no physical link is up, so the caller can ask NetworkManager whether it is
-/// still connecting. Virtual interfaces (docker, veth, bridges, tunnels) are
-/// ignored: they can be `up` while the machine has no real network.
-fn sysfs_link_icon() -> Option<&'static str> {
-    let entries = fs::read_dir("/sys/class/net").ok()?;
-    let mut wired = false;
+fn sysfs_summary() -> &'static str {
+    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+        return ICON_OFFLINE;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name();
         if name == "lo" {
             continue;
         }
         let path = entry.path();
-        let wireless = path.join("wireless").exists();
-        if !wireless && !path.join("device").exists() {
-            continue;
-        }
         let up = fs::read_to_string(path.join("operstate"))
             .map(|s| s.trim() == "up")
             .unwrap_or(false);
         if up {
-            if wireless {
-                // Match NetworkManager's preference: a connected Wi-Fi link
-                // is more informative than a wired one.
-                return Some(ICON_WIFI);
-            }
-            wired = true;
+            return if path.join("wireless").exists() {
+                ICON_WIFI
+            } else {
+                ICON_WIRED
+            };
         }
     }
-    wired.then_some(ICON_WIRED)
+    ICON_OFFLINE
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -568,48 +560,12 @@ fn read_pactl_level(get_volume: &str, get_mute: &str, object: &str) -> Option<Vo
     parse_volume(&volume, &mute)
 }
 
-/// Parse `wpctl get-volume` output, which reports level and mute state in one
-/// line: `Volume: 0.70` or `Volume: 0.70 [MUTED]`.
-pub fn parse_wpctl_volume(out: &str) -> Option<Volume> {
-    let mut fields = out.split_whitespace();
-    if fields.next()? != "Volume:" {
-        return None;
-    }
-    let level = fields.next()?.parse::<f64>().ok()?;
-    if !level.is_finite() || level < 0.0 {
-        return None;
-    }
-    let percent = (level * 100.0).round() as u32;
-    let muted = out.contains("[MUTED]");
-    Some(Volume { percent, muted })
-}
-
-/// Read a default node through `wpctl`. One process answers both questions,
-/// whereas the `pactl` fallback needs two.
-fn read_wpctl_level(object: &str) -> Option<Volume> {
-    let out = output_with_timeout(
-        Command::new("wpctl")
-            .args(["get-volume", object])
-            .env("LC_ALL", "C"),
-        READ_COMMAND_TIMEOUT,
-    )
-    .ok()
-    .filter(|out| out.status.success())
-    .and_then(|out| String::from_utf8(out.stdout).ok())?;
-    parse_wpctl_volume(&out)
-}
-
 pub fn read_volume() -> Option<Volume> {
-    // `pactl` answers fastest on a PipeWire-Pulse setup, so prefer it. `wpctl`
-    // keeps volume working on a bare PipeWire session without the PulseAudio
-    // compatibility service.
     read_pactl_level("get-sink-volume", "get-sink-mute", "@DEFAULT_SINK@")
-        .or_else(|| read_wpctl_level("@DEFAULT_AUDIO_SINK@"))
 }
 
 pub fn read_microphone() -> Option<Volume> {
     read_pactl_level("get-source-volume", "get-source-mute", "@DEFAULT_SOURCE@")
-        .or_else(|| read_wpctl_level("@DEFAULT_AUDIO_SOURCE@"))
 }
 
 fn set_volume(percent: u32) -> bool {
@@ -941,21 +897,15 @@ fn network_status_label(icon: &str) -> &'static str {
 }
 
 pub fn status_text() -> String {
-    // A physical link that is already up gives the same answer as NetworkManager
-    // without spawning `nmcli` every few seconds. Only ask the service when no
-    // link is up: it may still be connecting, which sysfs cannot report.
-    let network_icon = match sysfs_link_icon() {
-        Some(icon) => icon,
-        None => match nmcli(&[
-            "-t",
-            "-f",
-            "DEVICE,TYPE,STATE,CONNECTION",
-            "device",
-            "status",
-        ]) {
-            Some(text) => summarize(&parse_devices(&text)),
-            None => ICON_OFFLINE,
-        },
+    let network_icon = match nmcli(&[
+        "-t",
+        "-f",
+        "DEVICE,TYPE,STATE,CONNECTION",
+        "device",
+        "status",
+    ]) {
+        Some(text) => summarize(&parse_devices(&text)),
+        None => sysfs_summary(),
     };
     let mut text = network_status_label(network_icon).to_owned();
     if let Some(volume) = read_volume() {
@@ -2389,12 +2339,13 @@ fn draw(
         let y = top + (row_h.saturating_sub(font.height) / 2) as i32 - 1;
         let icon = live_icon(l, &panel);
         if let Some(glyph) = icon.chars().next() {
-            font.draw_icon_centered_on_text(
+            let icon_y = top + (row_h.saturating_sub(popup_icon_sz) / 2) as i32;
+            font.draw_icon_fitted(
                 &mut pixels,
                 w,
                 h,
                 pad as i32,
-                y,
+                icon_y,
                 popup_icon_sz,
                 popup_icon_sz,
                 glyph,
@@ -2822,12 +2773,13 @@ fn draw_prompt(
     let text_x = (pad + icon_col) as i32;
 
     let top = layout.row_top(0);
-    font.draw_icon_centered_on_text(
+    let icon_y = top + (layout.row_h.saturating_sub(popup_icon_sz) / 2) as i32;
+    font.draw_icon_fitted(
         &mut pixels,
         w,
         h,
         pad as i32,
-        text_y(top),
+        icon_y,
         popup_icon_sz,
         popup_icon_sz,
         ICON_LOCK.chars().next().unwrap_or(' '),
@@ -3781,38 +3733,6 @@ mod process_tests {
         assert_eq!(status_label_foreground("WAIT", 0xffffff), 0xffd75f);
         assert_eq!(status_label_foreground("MUTE", 0xffffff), 0x808080);
         assert_eq!(status_label_foreground("WIFI", 0x123456), 0x123456);
-    }
-
-    #[test]
-    fn wpctl_volume_reports_level_and_mute_in_one_line() {
-        use super::{parse_wpctl_volume, Volume};
-
-        assert_eq!(
-            parse_wpctl_volume("Volume: 0.70\n"),
-            Some(Volume {
-                percent: 70,
-                muted: false
-            })
-        );
-        assert_eq!(
-            parse_wpctl_volume("Volume: 0.50 [MUTED]\n"),
-            Some(Volume {
-                percent: 50,
-                muted: true
-            })
-        );
-        // Boosted volumes above 100% are valid.
-        assert_eq!(
-            parse_wpctl_volume("Volume: 1.50"),
-            Some(Volume {
-                percent: 150,
-                muted: false
-            })
-        );
-        assert_eq!(parse_wpctl_volume(""), None);
-        assert_eq!(parse_wpctl_volume("Mute: no"), None);
-        assert_eq!(parse_wpctl_volume("Volume: loud"), None);
-        assert_eq!(parse_wpctl_volume("Volume: -0.5"), None);
     }
 
     #[test]
