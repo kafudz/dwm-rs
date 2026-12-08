@@ -14,8 +14,9 @@ Run it from `~/.xinitrc` with `exec dwm-rs`.
 ## Configure
 
 Edit `src/config.rs` and rebuild. Keybindings, colours, fonts, rules and
-layouts all live there. `Mod` is `Alt`; `Mod+Return` opens a terminal,
-`Mod+p` the menu, `Mod+Shift+q` quits.
+layouts all live there. `Mod` is `Alt`; `Mod+Return` opens `st-rust` (also used for
+`.desktop` entries with `Terminal=true`), `Mod+p` opens the menu, and
+`Mod+Shift+q` quits.
 
 Layouts: `Mod+t` tiling, `Mod+f` floating, `Mod+m` monocle, `Mod+g` tiling with 12 px
 window gaps (press again to go back to plain tiling), `Mod+Space` cycles all four.

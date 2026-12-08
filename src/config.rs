@@ -30,7 +30,8 @@ const VOL_DOWN: &[&str] = &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"]
 const VOL_MUTE: &[&str] = &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"];
 const BRIGHTER: &[&str] = &["brightnessctl", "set", "10%+"];
 const DIMMER: &[&str] = &["brightnessctl", "set", "10%-"];
-const TERM: &[&str] = &["st"];
+pub const DEFAULT_TERMINAL: &str = "st-rust";
+const TERM: &[&str] = &[DEFAULT_TERMINAL];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Colors {
@@ -586,6 +587,12 @@ mod tests {
         assert_eq!(config.bar_scale(), 2.0);
         config.bar_height = 0;
         assert_eq!(config.bar_scale(), 1.0);
+    }
+
+    #[test]
+    fn default_terminal_is_st_rust() {
+        assert_eq!(DEFAULT_TERMINAL, "st-rust");
+        assert_eq!(TERM, &[DEFAULT_TERMINAL][..]);
     }
 
     #[test]

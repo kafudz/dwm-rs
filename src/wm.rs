@@ -175,6 +175,8 @@ pub struct Wm {
     pub systray: Option<Systray>,
     pub wm_check: Window,
     pub running: bool,
+    /// Detects Linux suspend/resume without a polling thread.
+    resume_detector: crate::power::ResumeDetector,
     /// Whether RandR is usable for monitor discovery. Cached at startup so a
     /// transient protocol error cannot make monitors disappear on refresh.
     randr: bool,
@@ -376,6 +378,7 @@ impl Wm {
             wm_check,
             running: true,
             randr,
+            resume_detector: crate::power::ResumeDetector::new(),
             popup_child: None,
             active_popup: None,
             deferred_events: VecDeque::new(),
@@ -466,6 +469,71 @@ impl Wm {
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.present_if_dirty(&self.conn);
         }
+    }
+
+    /// Check whether the machine resumed from suspend and rebuild X11 display
+    /// resources. GPU pixmaps, Present buffers and sync fences can become stale
+    /// across deep sleep even though the X connection itself remains open.
+    pub(crate) fn check_for_resume(&mut self) {
+        if !self.resume_detector.resumed() {
+            return;
+        }
+
+        tracing::info!("system resume detected; rebuilding compositor resources");
+        if let Err(error) = self.recover_after_resume() {
+            tracing::warn!("display recovery after resume was incomplete: {error:#}");
+            // Prefer correct direct rendering over a compositor that may still
+            // reference invalid driver resources. A later resume can retry.
+            self.stop_compositor();
+            self.draw_all_bars();
+            let _ = self.conn.flush();
+        }
+    }
+
+    fn recover_after_resume(&mut self) -> Result<()> {
+        // Stop first: shutdown unredirects the old tree and releases the old
+        // overlay, Present buffers, Render pictures, Damage objects and fences.
+        self.stop_compositor();
+
+        // Refresh the root drawable size before querying RandR. Some X servers
+        // deliver the screen-change notification slightly after the first
+        // post-resume input event.
+        if let Some(geometry) = self
+            .conn
+            .get_geometry(self.root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        {
+            self.screen_rect = Rect::new(
+                0,
+                0,
+                u32::from(geometry.width),
+                u32::from(geometry.height),
+            );
+        } else {
+            tracing::warn!("could not refresh root geometry after resume; retaining cached size");
+        }
+
+        if let Err(error) = self.update_geometry() {
+            tracing::warn!("could not refresh monitor geometry after resume: {error:#}");
+        }
+        if let Some(caps_lock) = caps_lock_active(&self.conn) {
+            self.caps_lock = caps_lock;
+        }
+        self.update_clock();
+        self.update_status();
+        if let Err(error) = self.refresh_systray() {
+            tracing::warn!("could not refresh system tray after resume: {error:#}");
+        }
+
+        // Construct a completely new Composite/Present pipeline. This obtains
+        // a fresh overlay, selection owner, redirected pixmaps, fences and
+        // output buffers from the post-resume X server/driver state.
+        self.start_compositor();
+        self.draw_all_bars();
+        self.present_compositor();
+        self.conn.flush()?;
+        Ok(())
     }
 
     // ---------------------------------------------------------------- setup
@@ -623,6 +691,7 @@ impl Wm {
         while self.running {
             let evt = match self.deferred_events.pop_front() {
                 Some(evt) => {
+                    self.check_for_resume();
                     // The grab loop already observed this event in the
                     // compositor. Observing it again would re-subtract an
                     // empty Damage and re-add the whole bounding rectangle.
@@ -634,6 +703,7 @@ impl Wm {
                 }
                 None => self.next_event()?,
             };
+            self.check_for_resume();
             event::dispatch(self, evt);
             self.poll_popup_child();
             self.present_compositor();
@@ -666,6 +736,7 @@ impl Wm {
             }
             // A timeout is a normal wake-up: try_wait() performs waitpid(WNOHANG)
             // and reaps an exited child without blocking the X11 event loop.
+            self.check_for_resume();
             self.poll_popup_child();
             self.present_compositor();
             let _ = self.conn.flush();
@@ -3291,6 +3362,7 @@ impl Wm {
             let mut motion = None;
             let mut next = Some(first);
             while let Some(evt) = next.take() {
+                self.check_for_resume();
                 if let Some(compositor) = self.compositor.as_mut() {
                     compositor.observe(&self.conn, &evt);
                 }
@@ -3433,6 +3505,7 @@ impl Wm {
             let mut motion = None;
             let mut next = Some(first);
             while let Some(evt) = next.take() {
+                self.check_for_resume();
                 if let Some(compositor) = self.compositor.as_mut() {
                     compositor.observe(&self.conn, &evt);
                 }

@@ -26,7 +26,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use crate::bar::write_pixels;
-use crate::config::DEFAULT_CONFIG;
+use crate::config::{DEFAULT_CONFIG, DEFAULT_TERMINAL};
 use crate::font::FontSet;
 use crate::keys::{KeyMap, MenuMode, CLEANMASK, CONTROL, LOCK, MOD4, SHIFT};
 use crate::present;
@@ -168,6 +168,12 @@ pub struct DesktopApp {
     pub search_lower: Vec<char>,
 }
 
+fn terminal_argv(command: &[String]) -> Vec<String> {
+    let mut args = vec![DEFAULT_TERMINAL.to_owned(), "-e".to_owned()];
+    args.extend(command.iter().cloned());
+    args
+}
+
 impl DesktopApp {
     fn new(name: String, exec: String, search: String, terminal: bool) -> Self {
         let argv = split_exec(&exec);
@@ -189,9 +195,7 @@ impl DesktopApp {
             return;
         }
         let mut argv = if self.terminal {
-            let mut args = vec!["st".to_owned(), "-e".to_owned()];
-            args.extend(self.argv.iter().cloned());
-            args
+            terminal_argv(&self.argv)
         } else {
             self.argv.clone()
         };
@@ -1543,6 +1547,15 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_desktop_entries_use_st_rust() {
+        let command = vec!["top".to_owned(), "-b".to_owned()];
+        assert_eq!(
+            terminal_argv(&command),
+            vec!["st-rust".to_owned(), "-e".to_owned(), "top".to_owned(), "-b".to_owned()]
+        );
+    }
 
     #[test]
     fn parses_cli() {

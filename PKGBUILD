@@ -16,7 +16,7 @@ makedepends=('cargo' 'git' 'rust')
 checkdepends=('ttf-dejavu' 'fontconfig')
 
 optdepends=(
-  'st: default terminal bound to Mod+Return'
+  'st-rust: default terminal bound to Mod+Return and Terminal=true applications'
   'xorg-xinit: for starting the X server and WM via startx'
   'bluez-utils: Bluetooth status icon and popup (bluetoothctl)'
 )

@@ -29,6 +29,7 @@ pub mod modules;
 pub mod monitor;
 pub mod network;
 pub mod present;
+pub mod power;
 pub mod rules;
 pub mod systray;
 pub mod util;

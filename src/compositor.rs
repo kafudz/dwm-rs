@@ -1071,7 +1071,13 @@ impl Compositor {
                 self.sync_needed = true;
                 self.damage_everything();
             }
-            Event::SelectionClear(e) if e.selection == self.cm_atom => {
+            // SelectionClear can be queued while rebuilding the compositor
+            // after resume. Only the selection window owned by this instance
+            // may disable it; an event for the previous, destroyed owner must
+            // not tear down the freshly created compositor.
+            Event::SelectionClear(e)
+                if e.selection == self.cm_atom && e.owner == self.selection_window =>
+            {
                 tracing::warn!("another compositor took over; disabling the built-in one");
                 self.shutdown(conn);
                 present::set_compositor_active(false);
