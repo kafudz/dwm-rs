@@ -854,6 +854,9 @@ mod tests {
     #[test]
     fn centered_tray_gap_is_measured_to_first_icon_and_keeps_internal_spacing() {
         let mut config = crate::config::DEFAULT_CONFIG;
+        // Isolate the centered-clock mode: the default config also enables
+        // after-Caps placement, which independently suppresses leading inset.
+        config.systray_after_caps_lock = false;
         let two_icons = tray(vec![icon(2, true), icon(3, true)]);
 
         assert_eq!(tray_leading_spacing(&config), 0);
@@ -865,6 +868,19 @@ mod tests {
         assert_eq!(tray_leading_spacing(&config), 12);
         // Legacy layout retains both outer insets.
         assert_eq!(two_icons.width(&config), 2 * 16 + 3 * 12);
+    }
+
+    #[cfg(feature = "text")]
+    #[test]
+    fn after_caps_lock_tray_has_no_leading_spacing_without_centering() {
+        let mut config = crate::config::DEFAULT_CONFIG;
+        config.systray_after_caps_lock = true;
+        config.systray_centered = false;
+
+        assert!(config.systray_after_caps_lock_active());
+        assert_eq!(tray_leading_spacing(&config), 0);
+        let two_icons = tray(vec![icon(2, true), icon(3, true)]);
+        assert_eq!(two_icons.width(&config), 2 * 16 + 2 * 12);
     }
 
     #[test]
