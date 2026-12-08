@@ -504,12 +504,8 @@ impl Wm {
             .ok()
             .and_then(|cookie| cookie.reply().ok())
         {
-            self.screen_rect = Rect::new(
-                0,
-                0,
-                u32::from(geometry.width),
-                u32::from(geometry.height),
-            );
+            self.screen_rect =
+                Rect::new(0, 0, u32::from(geometry.width), u32::from(geometry.height));
         } else {
             tracing::warn!("could not refresh root geometry after resume; retaining cached size");
         }
@@ -723,12 +719,35 @@ impl Wm {
             if let Some(event) = self.conn.poll_for_event()? {
                 return Ok(event);
             }
-            if self.popup_child.is_none() {
+            let settle = self
+                .compositor
+                .as_ref()
+                .and_then(Compositor::settle_timeout);
+            if self.popup_child.is_none() && settle.is_none() {
                 return Ok(self.conn.wait_for_event()?);
+            }
+            // A resized window gets a few timed repaints; the sleep ends at
+            // the earlier of that deadline and the popup cleanup interval.
+            let mut wake = if self.popup_child.is_some() {
+                CHILD_CLEANUP_INTERVAL
+            } else {
+                Timespec {
+                    tv_sec: 3600,
+                    tv_nsec: 0,
+                }
+            };
+            if let Some(settle) = settle {
+                let timer = Timespec {
+                    tv_sec: settle.as_secs() as _,
+                    tv_nsec: settle.subsec_nanos() as _,
+                };
+                if (timer.tv_sec, timer.tv_nsec) < (wake.tv_sec, wake.tv_nsec) {
+                    wake = timer;
+                }
             }
             let mut fds = [PollFd::new(self.conn.stream(), PollFlags::IN)];
             loop {
-                match poll(&mut fds, Some(&CHILD_CLEANUP_INTERVAL)) {
+                match poll(&mut fds, Some(&wake)) {
                     Ok(_) => break,
                     Err(rustix::io::Errno::INTR) => continue,
                     Err(error) => return Err(error.into()),
@@ -888,8 +907,12 @@ impl Wm {
             &[self.current_desktop_index()],
         )?;
         let selected: Vec<u32> = self.monitors.iter().map(|m| m.selected_tags).collect();
-        self.atoms
-            .set_u32(&self.conn, self.root, self.atoms.dwm_selected_tags, &selected)?;
+        self.atoms.set_u32(
+            &self.conn,
+            self.root,
+            self.atoms.dwm_selected_tags,
+            &selected,
+        )?;
         let workareas: Vec<u32> = self
             .monitors
             .iter()
@@ -1021,7 +1044,9 @@ impl Wm {
             }
         }
 
-        let key = self.clients.insert(Client::new(window, mon_idx, tags, rect));
+        let key = self
+            .clients
+            .insert(Client::new(window, mon_idx, tags, rect));
         self.client_index.insert(window, key);
 
         let client = &mut self.clients[key];
@@ -1302,7 +1327,9 @@ impl Wm {
         // `scan()` and tag switches the stack has already changed before this
         // call; deriving it from the stack left visible clients without their
         // click-to-focus grab.
-        let previous_key = self.focused.filter(|&k| k != key && self.clients.contains(k));
+        let previous_key = self
+            .focused
+            .filter(|&k| k != key && self.clients.contains(k));
         let previous = previous_key.and_then(|k| self.clients.get(k).map(|c| c.window));
         let (window, never_focus, was_urgent) = match self.clients.get(key) {
             Some(c) => (c.window, c.never_focus, c.is_urgent),
@@ -2527,13 +2554,12 @@ impl Wm {
         }
 
         if self.config.dynamic_center_module && self.config.systray_centered {
-            let active_tray = if self.config.show_systray
-                && !self.config.systray_after_caps_lock_active()
-            {
-                tray_width
-            } else {
-                0
-            };
+            let active_tray =
+                if self.config.show_systray && !self.config.systray_after_caps_lock_active() {
+                    tray_width
+                } else {
+                    0
+                };
             let tray_gap = if active_tray > 1 {
                 self.bar.scaled_px(self.config.systray_network_gap)
             } else {
@@ -2617,7 +2643,9 @@ impl Wm {
     /// The status label under bar x coordinate `x` on monitor `mon_idx`.
     pub fn status_label_at(&self, mon_idx: usize, x: i32) -> Option<StatusIcon> {
         let span = self.network_span(mon_idx)?;
-        let index = self.bar.status_label_index_at(span, &self.network_text, x)?;
+        let index = self
+            .bar
+            .status_label_index_at(span, &self.network_text, x)?;
         self.network_text
             .split_whitespace()
             .nth(index)
@@ -2764,19 +2792,16 @@ impl Wm {
     /// overline and clickable bar span.
     pub fn spawn_calendar(&mut self) {
         let monitor_idx = self.focused_monitor;
-        let anchor_center = self
-            .monitors
-            .get(monitor_idx)
-            .and_then(|monitor| {
-                self.center_module_layout_for_monitor(monitor_idx)
-                    .map(|layout| {
-                        monitor
-                            .full_geometry
-                            .x
-                            .saturating_add(layout.clock_span.0)
-                            .saturating_add((layout.clock_span.1 / 2) as i32)
-                    })
-            });
+        let anchor_center = self.monitors.get(monitor_idx).and_then(|monitor| {
+            self.center_module_layout_for_monitor(monitor_idx)
+                .map(|layout| {
+                    monitor
+                        .full_geometry
+                        .x
+                        .saturating_add(layout.clock_span.0)
+                        .saturating_add((layout.clock_span.1 / 2) as i32)
+                })
+        });
         self.spawn_popup(
             PopupKind::Calendar,
             "--calendar",

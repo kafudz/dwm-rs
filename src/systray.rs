@@ -693,13 +693,12 @@ impl Systray {
             return Ok(());
         }
 
-        let placement_status_width = if config.systray_centered
-            || config.systray_after_caps_lock_active()
-        {
-            0
-        } else {
-            status_width
-        };
+        let placement_status_width =
+            if config.systray_centered || config.systray_after_caps_lock_active() {
+                0
+            } else {
+                status_width
+            };
         // In centred mode the right edge of the available tray slot depends on
         // the launcher/status controls; in legacy modes it depends on Caps Lock
         // or the status cluster. Keep the anchor in the signature so changes
@@ -937,8 +936,14 @@ mod tests {
         let mon = Rect::new(0, 0, 1600, 32);
         // Clock content ends at 769; the first tray pixel starts after 10 px.
         // A 200 px tray leaves the same 10 px gap before MENU at x=989.
-        assert_eq!(tray_x(mon, 200, 0, Some(989), None, Some(769), &config), Some(779));
-        assert_eq!(tray_x(mon, 201, 0, Some(989), None, Some(769), &config), None);
+        assert_eq!(
+            tray_x(mon, 200, 0, Some(989), None, Some(769), &config),
+            Some(779)
+        );
+        assert_eq!(
+            tray_x(mon, 201, 0, Some(989), None, Some(769), &config),
+            None
+        );
     }
 
     #[test]
@@ -946,7 +951,10 @@ mod tests {
         let mut config = crate::config::DEFAULT_CONFIG;
         config.systray_after_caps_lock = false;
         let mon = Rect::new(0, 0, 1920, 32);
-        assert_eq!(tray_x(mon, 150, 40, Some(1030), None, Some(1020), &config), None);
+        assert_eq!(
+            tray_x(mon, 150, 40, Some(1030), None, Some(1020), &config),
+            None
+        );
         assert_eq!(tray_x(mon, 64, 40, Some(1200), None, None, &config), None);
     }
 
@@ -961,10 +969,7 @@ mod tests {
             tray_x(mon, 64, 40, None, Some(1600), None, &config),
             Some(1610)
         );
-        assert_eq!(
-            tray_x(mon, 420, 40, None, Some(1500), None, &config),
-            None
-        );
+        assert_eq!(tray_x(mon, 420, 40, None, Some(1500), None, &config), None);
 
         let offset_monitor = Rect::new(100, 0, 1000, 32);
         assert_eq!(

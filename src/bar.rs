@@ -323,26 +323,24 @@ fn center_module_layout_for_group(
     let caps_gap = if caps_width > 0 { caps_gap } else { 0 };
     let visible_caps_width = if caps_width > 0 { caps_width } else { 0 };
 
-    let build_layout = |visible_left: i32,
-                        include_caps: bool,
-                        include_tray: bool| -> CenterModuleLayout {
-        let active_caps_width = if include_caps { visible_caps_width } else { 0 };
-        let active_caps_gap = if include_caps { caps_gap } else { 0 };
-        let caps_span = include_caps.then_some((visible_left, active_caps_width));
-        let clock_visible_left = visible_left
-            .saturating_add(active_caps_width.min(i32::MAX as u32) as i32)
-            .saturating_add(active_caps_gap.min(i32::MAX as u32) as i32);
-        let clock_x = clock_visible_left.saturating_sub(leading_pad);
-        let tray_clock_right = include_tray.then_some(
-            clock_visible_left
-                .saturating_add(content_width.min(i32::MAX as u32) as i32),
-        );
-        CenterModuleLayout {
-            caps_span,
-            clock_span: (clock_x, clock_width),
-            tray_clock_right,
-        }
-    };
+    let build_layout =
+        |visible_left: i32, include_caps: bool, include_tray: bool| -> CenterModuleLayout {
+            let active_caps_width = if include_caps { visible_caps_width } else { 0 };
+            let active_caps_gap = if include_caps { caps_gap } else { 0 };
+            let caps_span = include_caps.then_some((visible_left, active_caps_width));
+            let clock_visible_left = visible_left
+                .saturating_add(active_caps_width.min(i32::MAX as u32) as i32)
+                .saturating_add(active_caps_gap.min(i32::MAX as u32) as i32);
+            let clock_x = clock_visible_left.saturating_sub(leading_pad);
+            let tray_clock_right = include_tray.then_some(
+                clock_visible_left.saturating_add(content_width.min(i32::MAX as u32) as i32),
+            );
+            CenterModuleLayout {
+                caps_span,
+                clock_span: (clock_x, clock_width),
+                tray_clock_right,
+            }
+        };
 
     let left_bound = left.max(0);
     let right_bound = right.min(full_width.min(i32::MAX as u32) as i32);
@@ -356,8 +354,7 @@ fn center_module_layout_for_group(
             .saturating_add(content_width)
             .saturating_add(tray_gap)
             .saturating_add(tray_width);
-        let ideal_left = bar_center
-            .saturating_sub((group_width.min(i32::MAX as u32) / 2) as i32);
+        let ideal_left = bar_center.saturating_sub((group_width.min(i32::MAX as u32) / 2) as i32);
         let group_right = right_bound.saturating_sub(tray_gap.min(i32::MAX as u32) as i32);
         let max_left = group_right.saturating_sub(group_width.min(i32::MAX as u32) as i32);
         let visible_left = ideal_left.min(max_left);
@@ -372,8 +369,7 @@ fn center_module_layout_for_group(
         let group_width = visible_caps_width
             .saturating_add(caps_gap)
             .saturating_add(content_width);
-        let ideal_left = bar_center
-            .saturating_sub((group_width.min(i32::MAX as u32) / 2) as i32);
+        let ideal_left = bar_center.saturating_sub((group_width.min(i32::MAX as u32) / 2) as i32);
         let outer_gap = if tray_width > 1 { tray_gap } else { 0 };
         let group_right = right_bound.saturating_sub(outer_gap.min(i32::MAX as u32) as i32);
         let max_left = group_right.saturating_sub(group_width.min(i32::MAX as u32) as i32);
@@ -695,7 +691,8 @@ impl Bar {
         systray_width: u32,
         config: &Config,
     ) -> (i32, u32) {
-        self.status_icon_prefix_spans(network_span, status_x, systray_width, config).0
+        self.status_icon_prefix_spans(network_span, status_x, systray_width, config)
+            .0
     }
 
     /// Box `(x, width)` of the launcher button, right of the optional tray and
@@ -1195,8 +1192,7 @@ impl Bar {
         // cell is supplied by the dynamic Caps/clock/tray centre group.
         let center_caps = config.caps_lock_centered_with_clock();
         let caps_left = if cfg!(feature = "text") {
-            let (caps, launcher) =
-                self.status_icon_prefix_spans(net, status_x, tray, config);
+            let (caps, launcher) = self.status_icon_prefix_spans(net, status_x, tray, config);
             let (caps_x, caps_sz) = caps;
             if !center_caps && caps_x >= x {
                 let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
@@ -1639,9 +1635,11 @@ mod tests {
 
     #[test]
     fn dynamic_center_group_centres_caps_clock_and_tray_together() {
-        let layout = center_module_layout_for_group(140, 16, 180, 1400, 1600, 200, 10, 14, 10)
-            .unwrap();
-        let caps = layout.caps_span.expect("Caps Lock belongs to the centre group");
+        let layout =
+            center_module_layout_for_group(140, 16, 180, 1400, 1600, 200, 10, 14, 10).unwrap();
+        let caps = layout
+            .caps_span
+            .expect("Caps Lock belongs to the centre group");
         let clock_visible_left = layout.clock_span.0 + 8;
         let clock_visible_right = layout.tray_clock_right.unwrap();
         let tray_left = clock_visible_right + 10;
@@ -1654,11 +1652,9 @@ mod tests {
     #[test]
     fn dynamic_center_group_shifts_left_when_right_controls_encroach() {
         let centred =
-            center_module_layout_for_group(140, 16, 180, 1400, 1600, 200, 10, 14, 10)
-                .unwrap();
+            center_module_layout_for_group(140, 16, 180, 1400, 1600, 200, 10, 14, 10).unwrap();
         let crowded =
-            center_module_layout_for_group(140, 16, 180, 900, 1600, 200, 10, 14, 10)
-                .unwrap();
+            center_module_layout_for_group(140, 16, 180, 900, 1600, 200, 10, 14, 10).unwrap();
 
         let centred_caps = centred.caps_span.expect("centred Caps Lock cell");
         let crowded_caps = crowded.caps_span.expect("shifted Caps Lock cell");
@@ -1675,8 +1671,8 @@ mod tests {
 
     #[test]
     fn dynamic_center_group_keeps_caps_and_clock_when_tray_does_not_fit() {
-        let layout = center_module_layout_for_group(140, 16, 180, 500, 1600, 260, 10, 14, 10)
-            .unwrap();
+        let layout =
+            center_module_layout_for_group(140, 16, 180, 500, 1600, 260, 10, 14, 10).unwrap();
         assert!(layout.caps_span.is_some());
         assert!(layout.tray_clock_right.is_none());
         assert!(layout.clock_span.0 < 760);
@@ -1684,8 +1680,8 @@ mod tests {
 
     #[test]
     fn dynamic_center_group_falls_back_to_clock_when_caps_pair_does_not_fit() {
-        let layout = center_module_layout_for_group(140, 16, 710, 850, 1600, 300, 10, 14, 10)
-            .unwrap();
+        let layout =
+            center_module_layout_for_group(140, 16, 710, 850, 1600, 300, 10, 14, 10).unwrap();
         assert!(layout.caps_span.is_none());
         assert!(layout.tray_clock_right.is_none());
     }

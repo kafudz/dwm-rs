@@ -42,3 +42,16 @@ cargo build --release
 
 Then resize floating windows slowly and quickly, especially with a visible
 one-pixel border and with applications that redraw slowly after ConfigureNotify.
+
+## Settle repaints (follow-up)
+
+A client repaints its new backing pixmap some time after the resize, and its
+Damage report can cover only part of what it drew, so a strip along the edge
+(border or unpainted terminal padding, as with st-rust) could stay stale.
+
+Every resize (the WM's own `resize_window` and any real size change seen in
+`ConfigureNotify`) now schedules three repaints at +24 ms, +84 ms and +234 ms.
+Each one drops the named pixmap (it may be an intermediate size), re-names it
+from the server's current one, and repaints the whole outer rectangle. The
+event loop sleeps until the next due repaint via `poll(2)`; nothing runs when no
+window was resized.

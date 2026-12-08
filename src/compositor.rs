@@ -78,6 +78,17 @@ const MAX_DAMAGE_RECTS: usize = 32;
 /// seconds is far beyond any plausible vertical blank interval.
 const PENDING_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Gaps between the repaints that follow a resize. A client repaints its new
+/// backing pixmap some time after the ConfigureNotify, and a damage report can
+/// describe only part of what it drew; the repaints make sure a stale edge
+/// line (a border strip, or the unpainted padding of a terminal grid) never
+/// stays on screen once the client has settled.
+const RESIZE_SETTLE_STEPS: [Duration; 3] = [
+    Duration::from_millis(24),
+    Duration::from_millis(60),
+    Duration::from_millis(150),
+];
+
 /// Consecutive frames abandoned because a window surface was missing. Bounded
 /// so a genuinely dead window cannot stall presentation forever.
 const MAX_HOLE_RETRIES: u8 = 3;
@@ -293,6 +304,9 @@ pub struct Compositor {
     copy_mode: bool,
     /// Back buffer that holds the persistent image in copy mode.
     copy_buffer: Option<usize>,
+    /// Windows that were just resized: next repaint time and the index of the
+    /// settle step that is due next.
+    settling: HashMap<Window, (Instant, usize)>,
     /// XFixes is available, so partial update regions can be sent to Present.
     xfixes: bool,
     /// Sync >= 3.1 is available, so rendering can be fenced instead of stalled
@@ -421,6 +435,7 @@ impl Compositor {
             policy: PresentPolicy::from_env(),
             copy_mode: false,
             copy_buffer: None,
+            settling: HashMap::new(),
             xfixes: false,
             fences: false,
             damage_area: None,
@@ -900,9 +915,60 @@ impl Compositor {
                 release_surface(conn, entry);
                 let new = entry.outer_area();
                 self.add_damage(old.union(new));
+                self.begin_settle(window);
             }
         }
         self.dirty = true;
+    }
+
+    /// Schedule the follow-up repaints for a window whose size just changed.
+    fn begin_settle(&mut self, window: Window) {
+        self.settling
+            .insert(window, (Instant::now() + RESIZE_SETTLE_STEPS[0], 0));
+    }
+
+    /// How long the event loop may sleep before a settle repaint is due.
+    pub fn settle_timeout(&self) -> Option<Duration> {
+        if !self.active {
+            return None;
+        }
+        let now = Instant::now();
+        self.settling
+            .values()
+            .map(|(due, _)| due.saturating_duration_since(now))
+            .min()
+    }
+
+    /// Re-name and repaint every window whose settle step is due.
+    fn run_settle(&mut self, conn: &RustConnection) {
+        if self.settling.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let due: Vec<Window> = self
+            .settling
+            .iter()
+            .filter(|(_, (when, _))| *when <= now)
+            .map(|(&window, _)| window)
+            .collect();
+        for window in due {
+            let Some((_, step)) = self.settling.remove(&window) else {
+                continue;
+            };
+            if !self.windows.contains_key(&window) {
+                continue;
+            }
+            if let Some(entry) = self.windows.get_mut(&window) {
+                // Drop the named pixmap too: a surface taken mid-resize may be
+                // an intermediate size the server has since replaced.
+                release_surface(conn, entry);
+            }
+            self.damage_window(window);
+            self.dirty = true;
+            if let Some(gap) = RESIZE_SETTLE_STEPS.get(step + 1) {
+                self.settling.insert(window, (now + *gap, step + 1));
+            }
+        }
     }
 
     /// Feed one X event to the compositor. Call this exactly once per event:
@@ -1013,6 +1079,7 @@ impl Compositor {
                 if tracked {
                     self.damage_window(e.window);
                 }
+                let mut settle = false;
                 if let Some(entry) = self.windows.get_mut(&e.window) {
                     let resized =
                         entry.w != e.width || entry.h != e.height || entry.bw != e.border_width;
@@ -1023,7 +1090,11 @@ impl Compositor {
                     entry.bw = e.border_width;
                     if resized {
                         release_surface(conn, entry);
+                        settle = true;
                     }
+                }
+                if settle {
+                    self.begin_settle(e.window);
                 }
                 if tracked {
                     self.restack_child(e.window, e.above_sibling);
@@ -1157,7 +1228,11 @@ impl Compositor {
             above_position + 1
         };
         let window = self.children.remove(position);
-        let target = if position < target { target - 1 } else { target };
+        let target = if position < target {
+            target - 1
+        } else {
+            target
+        };
         self.children
             .insert(target.min(self.children.len()), window);
     }
@@ -1178,6 +1253,7 @@ impl Compositor {
                 self.dirty = true;
             }
         }
+        self.run_settle(conn);
         if !self.dirty {
             return;
         }
@@ -1591,6 +1667,7 @@ impl Compositor {
     }
 
     fn remove_window(&mut self, conn: &RustConnection, window: Window) {
+        self.settling.remove(&window);
         let Some(entry) = self.windows.remove(&window) else {
             return;
         };
@@ -1792,11 +1869,8 @@ fn create_surface(conn: &RustConnection, window: Window, entry: &mut WindowEntry
         return Err(error);
     }
 
-    let (interior_width, interior_height) = interior_size_from_pixmap(
-        pixmap_geometry.width,
-        pixmap_geometry.height,
-        entry.bw,
-    );
+    let (interior_width, interior_height) =
+        interior_size_from_pixmap(pixmap_geometry.width, pixmap_geometry.height, entry.bw);
     if entry.w != interior_width || entry.h != interior_height {
         tracing::debug!(
             window = window,
@@ -1842,6 +1916,13 @@ fn release_surface(conn: &RustConnection, entry: &mut WindowEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_settle_schedule_is_short_and_bounded() {
+        let total: Duration = RESIZE_SETTLE_STEPS.iter().sum();
+        assert!(total <= Duration::from_millis(500));
+        assert!(RESIZE_SETTLE_STEPS.iter().all(|step| !step.is_zero()));
+    }
 
     #[test]
     fn area_union_clamp_and_intersection() {

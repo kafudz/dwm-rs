@@ -1584,7 +1584,12 @@ mod tests {
         let command = vec!["top".to_owned(), "-b".to_owned()];
         assert_eq!(
             terminal_argv(&command),
-            vec!["st-rust".to_owned(), "-e".to_owned(), "top".to_owned(), "-b".to_owned()]
+            vec![
+                "st-rust".to_owned(),
+                "-e".to_owned(),
+                "top".to_owned(),
+                "-b".to_owned()
+            ]
         );
     }
 
@@ -1736,14 +1741,11 @@ Terminal=false
         assert_eq!(second_x, 2360);
         assert_eq!(second_y, 80);
 
-        let (anchored_x, _, _, _) =
-            menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, Some(1000));
+        let (anchored_x, _, _, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, Some(1000));
         assert_eq!(anchored_x, 800);
 
-        let (left_x, _, _, _) =
-            menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, Some(20));
-        let (right_x, _, _, _) =
-            menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, Some(1910));
+        let (left_x, _, _, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, Some(20));
+        let (right_x, _, _, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, Some(1910));
         assert_eq!(left_x, 0);
         assert_eq!(right_x, 1520);
     }

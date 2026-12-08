@@ -126,10 +126,7 @@ fn reaper_client() -> io::Result<ReaperClient> {
         return Ok(client.clone());
     }
 
-    let wake = Arc::new(eventfd(
-        0,
-        EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK,
-    )?);
+    let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
     let (sender, receiver) = mpsc::channel();
     let worker_wake = Arc::clone(&wake);
     thread::Builder::new()
@@ -264,8 +261,7 @@ fn fallback_wait(child: Child) {
             {
                 let _ = child.wait();
             }
-        })
-    {
+        }) {
         Ok(_) => {}
         Err(error) => {
             tracing::error!(%error, "could not start fallback child waiter; waiting synchronously");
@@ -337,9 +333,7 @@ fn reaper_loop(receiver: Receiver<ReaperMessage>, wake: Arc<OwnedFd>) {
         let exited_pids: Vec<u32> = watched_pids
             .iter()
             .enumerate()
-            .filter_map(|(index, pid)| {
-                (!poll_fds[index + 1].revents().is_empty()).then_some(*pid)
-            })
+            .filter_map(|(index, pid)| (!poll_fds[index + 1].revents().is_empty()).then_some(*pid))
             .collect();
         drop(poll_fds);
 
@@ -491,7 +485,8 @@ mod tests {
 
     #[test]
     fn parses_stat_lines() {
-        let stat = "339207 (st) Z 663 339207 339207 34817 339207 4228108 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0";
+        let stat =
+            "339207 (st) Z 663 339207 339207 34817 339207 4228108 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0";
         assert_eq!(parse_stat(stat), Some((339207, 663)));
     }
 
@@ -534,7 +529,9 @@ mod tests {
     fn centralized_reaper_does_not_steal_unregistered_child_status() {
         // The reaper must wait for exact registered PIDs, never waitpid(-1),
         // because popup and synchronous helper children are owned elsewhere.
-        let mut caller_owned = Command::new("true").spawn().expect("spawn caller-owned child");
+        let mut caller_owned = Command::new("true")
+            .spawn()
+            .expect("spawn caller-owned child");
 
         for _ in 0..16 {
             let detached = Command::new("true").spawn().expect("spawn detached child");

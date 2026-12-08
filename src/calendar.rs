@@ -520,8 +520,7 @@ fn popup_origin(
     } else if let Some(right) = anchor_right {
         right.saturating_sub(m.width as i32)
     } else {
-        area
-            .x
+        area.x
             .saturating_add((area.w.saturating_sub(m.width) / 2) as i32)
     };
     let y = if bottom {
