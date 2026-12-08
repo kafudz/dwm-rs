@@ -191,3 +191,26 @@ Inherited-child adoption is also called exactly once at startup. `Wm::new` used
 to repeat it, which spawned a second waiter thread for every inherited process
 and a second `/proc` janitor.
 
+
+## Copies were not synchronised to the vertical blank
+
+Every PresentPixmap request used `target_msc = 0, divisor = 0`. For Present
+that means "as soon as possible". A page flip still waits for the next vblank
+(the hardware only flips then), but a COPY is executed immediately, while the
+display is being scanned out. Wherever the driver refuses to flip (a pixmap that
+cannot be scanned out, several CRTCs under one overlay, Intel/modesetting
+after a resume) every frame was therefore an unsynchronised copy, which is
+the tear line seen at any copy size.
+
+All requests now use `divisor = 1`: the server picks the first vblank after the
+request, atomically, and holds the copy until then. Flips behave as before.
+
+The journal now says which path the server really takes:
+
+* `Present is page-flipping frames (tear-free path confirmed)`
+* `Present is copying frames at the vertical blank (copy mode)`
+* `Present is copying frames: the driver did not page-flip them`
+
+If tearing remains, send these lines. Server-side, `Option "TearFree"` for the
+modesetting driver exists only in newer X servers; `man modesetting` lists it
+when available.

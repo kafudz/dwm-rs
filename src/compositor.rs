@@ -156,6 +156,13 @@ fn suspended_between(prev: (Duration, Duration), now: (Duration, Duration)) -> D
     boot.saturating_sub(mono)
 }
 
+/// How Present completed a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentPath {
+    Flip,
+    Copy,
+}
+
 /// Axis-aligned rectangle in root coordinates, stored as two corners so that
 /// unions and clipping are plain min/max arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,6 +479,8 @@ pub struct Compositor {
     last_tick: Option<(Duration, Duration)>,
     /// No frames are submitted before this instant (resume / modeset settling).
     hold_until: Option<Instant>,
+    /// How the server last completed a frame, for the journal.
+    observed_path: Option<PresentPath>,
     /// Buffer whose fence was triggered as a client-render barrier that has not
     /// signalled yet, and since when. The wait is polled, never blocked on.
     barrier_pending: Option<usize>,
@@ -618,6 +627,7 @@ impl Compositor {
             last_msc: 0,
             last_tick: None,
             hold_until: None,
+            observed_path: None,
             barrier_pending: None,
             barrier_since: None,
             failed: false,
@@ -939,6 +949,27 @@ impl Compositor {
     /// True when this compositor is redirecting the screen.
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Log the path the server really uses, once per change. Whether frames
+    /// are page-flipped or copied decides how tear-free they can be, and the
+    /// answer depends on the driver, so it is worth one line in the journal.
+    fn note_path(&mut self, path: PresentPath) {
+        if self.observed_path == Some(path) {
+            return;
+        }
+        self.observed_path = Some(path);
+        match path {
+            PresentPath::Flip => {
+                tracing::info!("Present is page-flipping frames (tear-free path confirmed)");
+            }
+            PresentPath::Copy if self.copy_mode || self.force_copy => {
+                tracing::info!("Present is copying frames at the vertical blank (copy mode)");
+            }
+            PresentPath::Copy => {
+                tracing::info!("Present is copying frames: the driver did not page-flip them");
+            }
+        }
     }
 
     /// Pick flip or damage-limited copy from the policy and the CRTC layout.
@@ -1315,10 +1346,12 @@ impl Compositor {
                                 // page-flip: forget any earlier refusals.
                                 self.copy_downgrades = 0;
                                 self.skip_strikes = 0;
+                                self.note_path(PresentPath::Flip);
                             }
                             present_proto::CompleteMode::COPY
                             | present_proto::CompleteMode::SUBOPTIMAL_COPY => {
                                 self.skip_strikes = 0;
+                                self.note_path(PresentPath::Copy);
                                 if !self.force_copy && !self.copy_mode {
                                     self.copy_downgrades = self.copy_downgrades.saturating_add(1);
                                     if self.policy == PresentPolicy::Auto
@@ -1896,10 +1929,13 @@ impl Compositor {
 
         self.serial = self.serial.wrapping_add(1).max(1);
 
-        // `target_msc = 0` and `divisor = 0` ask Present for the next vertical
-        // blank, calculated by the server from its own current clock. Passing
-        // an absolute MSC derived from the last completion is subtly wrong: by
-        // the time the request is processed a vblank may already have elapsed.
+        // `target_msc = 0` with a divisor of 1 asks Present for the first
+        // vertical blank after the request, calculated by the server from its
+        // own current clock. `divisor = 0` would mean "as soon as possible":
+        // flips still wait for the next vblank, but a copy is executed at once,
+        // mid-scanout, which is the tear line. Passing an absolute MSC derived
+        // from the last completion is subtly wrong too: by the time the request
+        // is processed a vblank may already have elapsed.
         let options = if self.force_copy || self.copy_mode {
             PRESENT_OPTION_COPY
         } else {
@@ -1928,7 +1964,9 @@ impl Compositor {
             x11rb::NONE,
             options,
             0,
-            0,
+            // Next vertical blank, chosen by the server. See VSYNC_DIVISOR:
+            // with 0 a COPY runs immediately and tears.
+            present::VSYNC_DIVISOR,
             0,
             &[],
         )?

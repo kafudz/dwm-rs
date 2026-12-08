@@ -247,3 +247,5 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
 
 - Freeze after wake from deep sleep: the compositor's client-render barrier no longer uses the server-side `AwaitFence`, which blocks the whole X connection until the GPU finishes (and after resume it may take very long). The fence is now polled, so a late GPU only delays one frame; a barrier outstanding for 2 s restarts the compositor.
 - A small `stall-watchdog` thread logs `main loop has been stuck for Ns while compositor (...)` when compositor work does not return for 5 s. It only logs.
+
+- Tearing: Present requests now use a vblank divisor of 1. With 0, copies ran immediately (mid-scanout); flips were unaffected. The journal reports whether frames are flipped or copied.

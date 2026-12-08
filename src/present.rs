@@ -58,7 +58,23 @@ pub fn put_image(
     // `valid`/`update` of None mean "the whole pixmap", `target_crtc` None
     // lets the server pick the CRTC, and empty options means "wait for the
     // next vertical blank" rather than the tearing async modes.
-    let presented = conn.present_pixmap(window, pixmap, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &[]);
+    let presented = conn.present_pixmap(
+        window,
+        pixmap,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        VSYNC_DIVISOR,
+        0,
+        &[],
+    );
     // Present holds a reference until the frame is displayed, so dropping the
     // client's reference here is safe and keeps at most one pixmap alive.
     let _ = conn.free_pixmap(pixmap);
@@ -72,6 +88,18 @@ pub fn put_image(
     }
     Ok(())
 }
+
+/// `divisor` for every PresentPixmap request: present at the first MSC after
+/// `target_msc` whose value is a multiple of 1, i.e. at the NEXT vertical blank.
+///
+/// With divisor 0 and `target_msc` 0, Present treats the request as "as soon
+/// as possible". For a page flip that still means the next vblank, but a COPY
+/// is executed immediately, while the display is being scanned out: that is
+/// exactly what shows as a tear line. A non-zero divisor makes the server
+/// choose the next vblank itself, atomically with the request, so a copy is
+/// held until the blanking interval. (Computing an absolute MSC from the last
+/// completion instead can land in the past by the time the request is handled.)
+pub const VSYNC_DIVISOR: u64 = 1;
 
 /// Present an already-rendered pixmap to `window` at the next vertical blank.
 ///
@@ -99,7 +127,7 @@ pub fn present_pixmap(
         0,
         options,
         target_msc,
-        0,
+        VSYNC_DIVISOR,
         0,
         &[],
     )?;
@@ -131,7 +159,7 @@ pub fn present_pixmap_region(
         0,
         options,
         target_msc,
-        0,
+        VSYNC_DIVISOR,
         0,
         &[],
     )?;
@@ -187,4 +215,15 @@ pub fn available(conn: &RustConnection) -> bool {
             conn.extension_information(x11rb::protocol::present::X11_EXTENSION_NAME),
             Ok(Some(_))
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn present_requests_wait_for_the_next_vblank() {
+        // Divisor 0 would let a COPY execute immediately, mid-scanout.
+        assert!(VSYNC_DIVISOR >= 1);
+    }
 }

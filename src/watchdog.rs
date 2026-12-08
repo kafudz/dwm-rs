@@ -150,7 +150,10 @@ mod tests {
         }
         // A timestamp beyond the field is clamped, never wrapped into the
         // phase bits.
-        assert_eq!(unpack(pack(Phase::Compositor, u64::MAX)), (Phase::Compositor, MAX_MS));
+        assert_eq!(
+            unpack(pack(Phase::Compositor, u64::MAX)),
+            (Phase::Compositor, MAX_MS)
+        );
     }
 
     #[test]
