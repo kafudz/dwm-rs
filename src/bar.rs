@@ -73,7 +73,12 @@ pub enum PopupAnchor {
 /// to place the tray. It is `None` when the tray cannot fit without overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CenterModuleLayout {
+    /// Optional Caps Lock icon cell, placed before the clock as part of the
+    /// same dynamically centred group.
+    pub caps_span: Option<(i32, u32)>,
+    /// Clickable/rendered clock box.
     pub clock_span: (i32, u32),
+    /// Visible right edge of the clock content, used to anchor the tray.
     pub tray_clock_right: Option<i32>,
 }
 
@@ -191,10 +196,10 @@ where
         .map(|(index, _)| index)
 }
 
-/// Boxes `(caps, launcher)` for the right-side control cluster. When the tray
-/// is enabled, its slot is inserted between Caps Lock and the launcher:
-/// `Caps Lock -> system tray -> MENU -> status labels`. Gaps are visible pixel
-/// distances between the corresponding control edges.
+/// Boxes `(caps, launcher)` for legacy right-side control layouts. When the
+/// after-Caps tray mode is enabled, its slot is inserted between Caps Lock and
+/// MENU. The default dynamic-centre layout draws Caps Lock beside the clock
+/// instead and uses only the launcher span as the right-side boundary.
 ///
 /// `network_x` is the left edge of the status-label cluster; its first label is
 /// drawn `left_pad` pixels into that box. Without a status cluster the launcher
@@ -231,8 +236,9 @@ fn status_icon_prefix_spans_for(
 }
 
 /// Width of the clock's rendered content (the clock icon, its gap and the
-/// time), which is also the popup overline. The Caps Lock indicator is no longer
-/// part of the clock: it sits left of the status-label cluster.
+/// time), which is also the popup overline. In the default dynamic-centre
+/// layout, the Caps Lock cell is measured separately immediately to the left
+/// of this clock content; legacy layouts keep their own right-side placement.
 fn clock_overline_width_scaled(text_width: u32, clock_icon_size: u32, clock_icon_gap: u32) -> u32 {
     clock_icon_size
         .saturating_add(clock_icon_gap)
@@ -256,16 +262,9 @@ fn clock_visible_right(box_right: i32, lrpad: u32) -> i32 {
     box_right.saturating_sub(trailing_pad)
 }
 
-/// Place the visible clock content and its optional tray as one center group.
-/// The group is anchored to the *monitor midpoint*, not the midpoint of the
-/// remaining corridor: excluding the occupied workspace/layout prefix made
-/// the old algorithm drift to the right. If right-side controls encroach on the
-/// centered group, it is shifted left just enough to avoid them. The left edge
-/// is a hard boundary; the group is never pushed right to compensate for it.
-///
-/// When the complete clock + gap + tray group cannot fit, keep the clock
-/// centered (with the same left-only correction) and return no tray anchor so
-/// the XEmbed tray can hide instead of overlapping existing controls.
+/// Place the clock and optional tray as one centre group. The group is anchored
+/// to the monitor midpoint and shifts left only when right-side controls need
+/// room. `center_module_layout_for_group` adds the optional Caps Lock prefix.
 fn center_module_layout_for(
     clock_width: u32,
     lrpad: u32,
@@ -275,6 +274,36 @@ fn center_module_layout_for(
     tray_width: u32,
     tray_gap: u32,
 ) -> Option<CenterModuleLayout> {
+    center_module_layout_for_group(
+        clock_width,
+        lrpad,
+        left,
+        right,
+        full_width,
+        tray_width,
+        tray_gap,
+        0,
+        0,
+    )
+}
+
+/// Place an optional Caps Lock cell, clock and tray as one dynamic centre
+/// group. The visible order is `Caps Lock -> Clock -> Tray`. The group is
+/// centred on the monitor midpoint and only shifts left to avoid controls on
+/// its right; it is never pushed right to compensate for the workspace prefix.
+/// If the tray cannot fit, Caps Lock + clock are kept centred and the tray is
+/// hidden. If that pair cannot fit, the clock alone is retained where possible.
+fn center_module_layout_for_group(
+    clock_width: u32,
+    lrpad: u32,
+    left: i32,
+    right: i32,
+    full_width: u32,
+    tray_width: u32,
+    tray_gap: u32,
+    caps_width: u32,
+    caps_gap: u32,
+) -> Option<CenterModuleLayout> {
     if clock_width == 0 || full_width == 0 {
         return None;
     }
@@ -282,47 +311,81 @@ fn center_module_layout_for(
     let leading_pad = (lrpad / 2).min(i32::MAX as u32) as i32;
     let trailing_pad = lrpad.saturating_sub(lrpad / 2).min(i32::MAX as u32) as i32;
     let content_width = clock_width.saturating_sub(lrpad);
-    let content_left = left.saturating_add(leading_pad);
     let bar_center = (full_width.min(i32::MAX as u32) / 2) as i32;
+    let caps_gap = if caps_width > 0 { caps_gap } else { 0 };
+    let visible_caps_width = if caps_width > 0 { caps_width } else { 0 };
 
-    // Centre against the actual monitor midpoint, then clamp only toward the
-    // left when right-side controls need room. Do not use `left` as a centering
-    // origin: doing so makes a wide workspace prefix push the clock right.
+    let build_layout = |visible_left: i32,
+                        include_caps: bool,
+                        include_tray: bool| -> CenterModuleLayout {
+        let active_caps_width = if include_caps { visible_caps_width } else { 0 };
+        let active_caps_gap = if include_caps { caps_gap } else { 0 };
+        let caps_span = include_caps.then_some((visible_left, active_caps_width));
+        let clock_visible_left = visible_left
+            .saturating_add(active_caps_width.min(i32::MAX as u32) as i32)
+            .saturating_add(active_caps_gap.min(i32::MAX as u32) as i32);
+        let clock_x = clock_visible_left.saturating_sub(leading_pad);
+        let tray_clock_right = include_tray.then_some(
+            clock_visible_left
+                .saturating_add(content_width.min(i32::MAX as u32) as i32),
+        );
+        CenterModuleLayout {
+            caps_span,
+            clock_span: (clock_x, clock_width),
+            tray_clock_right,
+        }
+    };
+
+    let left_bound = left.max(0);
+    let right_bound = right.min(full_width.min(i32::MAX as u32) as i32);
+
+    // First preference: centre the complete Caps + clock + tray group. As in
+    // the previous clock/tray layout, reserve an outer gap after the tray for
+    // the right-side launcher/status cluster without biasing the group's centre.
     if tray_width > 1 {
-        let group_width = content_width
+        let group_width = visible_caps_width
+            .saturating_add(caps_gap)
+            .saturating_add(content_width)
             .saturating_add(tray_gap)
             .saturating_add(tray_width);
-        let ideal_left = bar_center.saturating_sub((group_width.min(i32::MAX as u32) / 2) as i32);
-        let group_right = right.saturating_sub(tray_gap.min(i32::MAX as u32) as i32);
+        let ideal_left = bar_center
+            .saturating_sub((group_width.min(i32::MAX as u32) / 2) as i32);
+        let group_right = right_bound.saturating_sub(tray_gap.min(i32::MAX as u32) as i32);
         let max_left = group_right.saturating_sub(group_width.min(i32::MAX as u32) as i32);
         let visible_left = ideal_left.min(max_left);
-
-        if visible_left >= content_left {
-            let clock_x = visible_left.saturating_sub(leading_pad);
-            let box_right = clock_x.saturating_add(clock_width.min(i32::MAX as u32) as i32);
-            return Some(CenterModuleLayout {
-                clock_span: (clock_x, clock_width),
-                tray_clock_right: Some(clock_visible_right(box_right, lrpad)),
-            });
+        if visible_left >= left_bound {
+            return Some(build_layout(visible_left, visible_caps_width > 0, true));
         }
     }
 
-    // The tray did not fit (or is empty): centre just the clock's visible
-    // content on the monitor, shifting left only if right-side controls require
-    // it. If the left prefix blocks that position, hide the clock rather than
-    // moving it right and breaking the requested centre alignment.
+    // If the tray would overlap another control, keep the Caps + clock pair
+    // centred and let the XEmbed tray hide itself for this refresh.
+    if visible_caps_width > 0 {
+        let group_width = visible_caps_width
+            .saturating_add(caps_gap)
+            .saturating_add(content_width);
+        let ideal_left = bar_center
+            .saturating_sub((group_width.min(i32::MAX as u32) / 2) as i32);
+        let outer_gap = if tray_width > 1 { tray_gap } else { 0 };
+        let group_right = right_bound.saturating_sub(outer_gap.min(i32::MAX as u32) as i32);
+        let max_left = group_right.saturating_sub(group_width.min(i32::MAX as u32) as i32);
+        let visible_left = ideal_left.min(max_left);
+        if visible_left >= left_bound {
+            return Some(build_layout(visible_left, true, false));
+        }
+    }
+
+    // Last fallback: centre only the clock. This preserves the highest-value
+    // control on narrow bars and never draws a Caps icon over workspace labels.
     let ideal_left = bar_center.saturating_sub((content_width.min(i32::MAX as u32) / 2) as i32);
-    let content_right = right.saturating_sub(trailing_pad);
+    let content_left = left_bound.saturating_add(leading_pad);
+    let content_right = right_bound.saturating_sub(trailing_pad);
     let max_left = content_right.saturating_sub(content_width.min(i32::MAX as u32) as i32);
     let visible_left = ideal_left.min(max_left);
     if visible_left < content_left {
         return None;
     }
-    let clock_x = visible_left.saturating_sub(leading_pad);
-    Some(CenterModuleLayout {
-        clock_span: (clock_x, clock_width),
-        tray_clock_right: None,
-    })
+    Some(build_layout(visible_left, false, false))
 }
 
 pub struct Bar {
@@ -580,7 +643,7 @@ impl Bar {
             .max(self.scaled_px(LAUNCHER_ICON_SIZE))
     }
 
-    fn caps_icon_size(&self) -> u32 {
+    pub(crate) fn caps_icon_size(&self) -> u32 {
         fit_icon_cell_size(
             self.scaled_px(CAPS_ICON_SIZE),
             self.height,
@@ -588,9 +651,8 @@ impl Bar {
         )
     }
 
-    /// Boxes for Caps Lock and launcher controls before the status-label cluster.
-    /// When enabled, the system tray is reserved between Caps Lock and MENU.
-    /// Drawing and click hit-testing share these exact spans.
+    /// Boxes for legacy Caps Lock and launcher controls before the status-label
+    /// cluster. Drawing and click hit-testing share these exact spans.
     fn status_icon_prefix_spans(
         &self,
         network_span: Option<(i32, u32)>,
@@ -789,6 +851,32 @@ impl Bar {
             full_width,
             tray_width,
             tray_gap,
+        )
+    }
+
+    /// Position Caps Lock, clock and systray as one dynamic centred group.
+    /// `caps_gap` is the visible gap from the Caps cell to the clock content.
+    pub fn center_module_layout_with_caps(
+        &self,
+        left: i32,
+        right: i32,
+        full_width: u32,
+        text: &str,
+        tray_width: u32,
+        tray_gap: u32,
+        caps_width: u32,
+        caps_gap: u32,
+    ) -> Option<CenterModuleLayout> {
+        center_module_layout_for_group(
+            self.clock_span_width(text)?,
+            self.workspace_lrpad(),
+            left,
+            right,
+            full_width,
+            tray_width,
+            tray_gap,
+            caps_width,
+            caps_gap,
         )
     }
 
@@ -1076,9 +1164,8 @@ impl Bar {
         }
 
         // Compact status labels are right-aligned immediately left of the
-        // status area. The XEmbed tray is a separate overlay window inserted
-        // between Caps Lock and MENU in the default layout.
-        // Text widths and click spans share the same measured font metrics.
+        // status area. In dynamic-centre mode Caps Lock joins the clock/tray
+        // group; otherwise it remains in the launcher/status control cluster.
         let mut right_limit = status_x;
         let mut overline: Option<(i32, u32)> = None;
         let net = network_span.filter(|&(nx, _)| nx >= x);
@@ -1094,14 +1181,15 @@ impl Bar {
             nx
         });
 
-        // Caps Lock icon and launcher use matching 14 px cells. Locked uses
-        // the accent; unlocked stays dimmer but remains visible. The state
-        // travels in the clock text.
+        // The launcher remains in the right-side control cluster. Caps Lock is
+        // drawn here only in legacy layouts; in the default layout its measured
+        // cell is supplied by the dynamic Caps/clock/tray centre group.
+        let center_caps = config.caps_lock_centered_with_clock();
         let caps_left = if cfg!(feature = "text") {
             let (caps, launcher) =
                 self.status_icon_prefix_spans(net, status_x, tray, config);
             let (caps_x, caps_sz) = caps;
-            if caps_x >= x {
+            if !center_caps && caps_x >= x {
                 let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
                 let (glyph, glyph_color) = if caps_lock {
                     (CAPS_ICON.chars().next(), c.sel_bg)
@@ -1139,8 +1227,9 @@ impl Bar {
                     overline = Some(launcher_overline);
                 }
             }
-            right_limit = right_limit.min(caps_x.max(0));
-            Some(caps_x)
+            let right_control_x = if center_caps { launcher_x } else { caps_x };
+            right_limit = right_limit.min(right_control_x.max(0));
+            (!center_caps).then_some(caps_x)
         } else {
             None
         };
@@ -1180,7 +1269,20 @@ impl Bar {
             } else {
                 0
             };
-            self.center_module_layout(x, right_limit, width, clock_text, active_tray, tray_gap)
+            if center_caps {
+                self.center_module_layout_with_caps(
+                    x,
+                    right_limit,
+                    width,
+                    clock_text,
+                    active_tray,
+                    tray_gap,
+                    self.caps_icon_size(),
+                    self.scaled_px(config.systray_network_gap),
+                )
+            } else {
+                self.center_module_layout(x, right_limit, width, clock_text, active_tray, tray_gap)
+            }
         } else {
             None
         };
@@ -1193,6 +1295,30 @@ impl Bar {
                     && cx.saturating_add(*cw as i32) <= width as i32
             })
         };
+        if let Some((caps_x, caps_sz)) = dynamic_layout.and_then(|layout| layout.caps_span) {
+            if caps_x >= x {
+                let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
+                let (glyph, glyph_color) = if caps_lock {
+                    (CAPS_ICON.chars().next(), c.sel_bg)
+                } else {
+                    (CAPS_UNLOCK_ICON.chars().next(), c.norm_fg)
+                };
+                if let Some(glyph) = glyph {
+                    self.font.draw_icon_at_baseline(
+                        &mut pixels,
+                        width,
+                        height,
+                        caps_x,
+                        self.font.baseline_y(height),
+                        caps_sz,
+                        caps_sz,
+                        glyph,
+                        glyph_color,
+                    );
+                }
+            }
+        }
+
         if let Some((cx, cw)) = clock_span {
             let left_pad = wlrpad / 2;
             let clock_sz = self.clock_icon_size();
@@ -1457,6 +1583,7 @@ mod tests {
     fn dynamic_center_module_centres_clock_and_tray_on_monitor_midpoint() {
         // 124 px of visible clock content, a 10 px gap, and a 200 px tray.
         let layout = center_module_layout_for(140, 16, 200, 1600, 1600, 200, 10).unwrap();
+        assert_eq!(layout.caps_span, None);
         assert_eq!(layout.clock_span, (625, 140));
         assert_eq!(layout.tray_clock_right, Some(757));
         let tray_left = layout.tray_clock_right.unwrap() + 10;
@@ -1487,6 +1614,59 @@ mod tests {
         let wider_left = center_module_layout_for(140, 16, 700, 1600, 1600, 200, 10).unwrap();
         assert_eq!(wider_left.tray_clock_right, None);
         assert_eq!(wider_left.clock_span, (730, 140));
+    }
+
+    #[test]
+    fn dynamic_center_group_centres_caps_clock_and_tray_together() {
+        let layout = center_module_layout_for_group(140, 16, 180, 1400, 1600, 200, 10, 14, 10)
+            .unwrap();
+        let caps = layout.caps_span.expect("Caps Lock belongs to the centre group");
+        let clock_visible_left = layout.clock_span.0 + 8;
+        let clock_visible_right = layout.tray_clock_right.unwrap();
+        let tray_left = clock_visible_right + 10;
+        let group_left = caps.0;
+        let group_right = tray_left + 200;
+        assert_eq!((group_left + group_right) / 2, 800);
+        assert_eq!(caps.0 + caps.1 as i32 + 10, clock_visible_left);
+    }
+
+    #[test]
+    fn dynamic_center_group_shifts_left_when_right_controls_encroach() {
+        let centred =
+            center_module_layout_for_group(140, 16, 180, 1400, 1600, 200, 10, 14, 10)
+                .unwrap();
+        let crowded =
+            center_module_layout_for_group(140, 16, 180, 900, 1600, 200, 10, 14, 10)
+                .unwrap();
+
+        let centred_caps = centred.caps_span.expect("centred Caps Lock cell");
+        let crowded_caps = crowded.caps_span.expect("shifted Caps Lock cell");
+        assert!(crowded_caps.0 < centred_caps.0);
+
+        let clock_right = crowded.tray_clock_right.expect("clock tray anchor");
+        let tray_left = clock_right + 10;
+        let tray_right = tray_left + 200;
+        // The dynamic group moves left only far enough to preserve the
+        // configured 10 px clearance before the right-side controls.
+        assert_eq!(tray_right + 10, 900);
+        assert_eq!(crowded.clock_span.0 + 8, crowded_caps.0 + 14 + 10);
+    }
+
+    #[test]
+    fn dynamic_center_group_keeps_caps_and_clock_when_tray_does_not_fit() {
+        let layout = center_module_layout_for_group(140, 16, 180, 500, 1600, 260, 10, 14, 10)
+            .unwrap();
+        assert!(layout.caps_span.is_some());
+        assert!(layout.tray_clock_right.is_none());
+        assert!(layout.clock_span.0 < 760);
+    }
+
+    #[test]
+    fn dynamic_center_group_falls_back_to_clock_when_caps_pair_does_not_fit() {
+        let layout = center_module_layout_for_group(140, 16, 710, 850, 1600, 300, 10, 14, 10)
+            .unwrap();
+        assert!(layout.caps_span.is_none());
+        assert!(layout.tray_clock_right.is_none());
     }
 
     #[test]

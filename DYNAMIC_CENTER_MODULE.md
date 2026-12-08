@@ -1,29 +1,33 @@
-# Dynamic center-module layout
+# Dynamic centre-module layout
 
-`dynamic_center_module` in `src/config.rs` is enabled by default.
+`dynamic_center_module` and `systray_centered` are enabled by default, and
+`systray_after_caps_lock` is disabled. The centre is therefore laid out as one
+dynamically measured group:
 
-When enabled, center-aligned status modules are positioned dynamically in the
-status-module area. The clock/tray group follows a separate, left-biased rule:
-it is anchored to the actual monitor midpoint, not the midpoint of the leftover
-corridor after removing the occupied workspace/layout prefix. That old corridor
-calculation could move the clock/tray group too far to the right.
+`Caps Lock -> Clock -> System tray`
 
-When `systray_centered` is also enabled, the clock and active XEmbed tray are
-measured as one group. The clock remains before the tray, using the configured
-`systray_network_gap`. If right-side controls encroach on the group, it shifts
-left just enough to avoid them. It never shifts right to compensate for a wider
-workspace/layout prefix. If the complete group cannot fit, the tray is hidden;
-the clock remains at its monitor-centered position with the same left-only
-collision correction when possible. If the clock itself cannot fit, it is not
-drawn rather than overlapping another control.
+The group is anchored to the actual monitor midpoint, not the midpoint of the
+remaining corridor after removing occupied workspace/layout labels. If
+right-side controls (MENU and status labels) encroach, the complete group
+shifts left just enough to avoid them. It never shifts right to compensate for
+a wider workspace/layout prefix.
 
-Centered status modules continue to use priority-based overflow, and hidden
-modules do not retain click hitboxes. The same measured geometry drives
-rendering, tray placement, and click hit-testing.
+The gaps are measured between visible edges. The Caps Lock-to-clock gap,
+clock-to-tray gap, and tray-to-MENU clearance use the configured
+`systray_network_gap`. The system tray's internal icon spacing remains
+controlled independently by `systray_spacing`.
 
-Set `dynamic_center_module: false` to restore the legacy fixed-midpoint behavior
-without left-only collision correction. The legacy systray placement options
-remain available through `systray_centered` and `systray_before_network`.
+If the tray does not fit, Caps Lock and clock remain centred and the tray is
+hidden for that layout. If even the Caps Lock + clock pair cannot fit, the
+clock remains as the fallback where possible. If the clock itself cannot fit
+without overlapping the workspace/layout prefix or right-side controls, it is
+not drawn. Hidden controls do not retain click hitboxes.
 
-Layout is recomputed from current text and tray widths during normal bar
-refreshes; no polling thread or additional background work is introduced.
+The same measured layout drives bar rendering, clock click hit-testing, Caps
+Lock placement, and XEmbed tray placement. As the clock text, status labels,
+monitor geometry, or tray icon widths change, the group is recomputed during
+normal bar refresh; no polling thread or additional background work is used.
+
+Set `systray_after_caps_lock: true` to restore the legacy right-side
+`Caps Lock -> System tray -> MENU` arrangement. Set `dynamic_center_module:
+false` to restore the legacy fixed-midpoint clock behavior.

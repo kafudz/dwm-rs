@@ -414,10 +414,10 @@ fn handle_button(
                 }) {
                     region = Click::Launcher;
                 } else {
-                    // Use the exact shared center-module geometry from the
-                    // renderer. The clock and tray are balanced as one group,
-                    // so hit-testing follows the clock when side widths or tray
-                    // contents change between redraws.
+                    // Use the exact shared centre-group geometry from the
+                    // renderer. Caps Lock, clock and tray are balanced together,
+                    // so the clock hitbox follows the group when its widths
+                    // change between redraws.
                     let span = wm
                         .center_module_layout_for_monitor(idx)
                         .map(|layout| layout.clock_span)

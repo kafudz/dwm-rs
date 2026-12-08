@@ -87,20 +87,20 @@ pub struct Config {
     pub show_systray: bool,
     /// `None` means "follow the selected monitor"; `Some(n)` pins to monitor n.
     pub systray_pinning: Option<usize>,
-    /// Place the system tray immediately to the right of the Caps Lock
-    /// indicator, before the launcher. The Caps Lock/tray/launcher group is
-    /// laid out as one right-aligned cluster and keeps the existing status
-    /// label and launcher hitboxes synchronized with the rendered positions.
+    /// Legacy placement: place the system tray immediately to the right of
+    /// Caps Lock, before the launcher. Disabled by default so Caps Lock, clock
+    /// and system tray can form one dynamically centred group.
     pub systray_after_caps_lock: bool,
-    /// Legacy placement: place the tray to the clock's right and before the
-    /// right-side status controls. Used when systray_after_caps_lock is false
-    /// (or when the build omits the `text` feature) and dynamic centering is on.
+    /// Place the tray after the clock as part of the dynamic centre group.
+    /// When dynamic centering is active, Caps Lock joins the same group on
+    /// the clock's left; the group reserves space before the launcher/status
+    /// controls and shifts left only when those controls encroach.
     pub systray_centered: bool,
-    /// Dynamically balance center-aligned status modules and, when legacy
-    /// `systray_centered` placement is active, keep the combined clock + tray
-    /// group on the monitor midpoint. When the tray follows Caps Lock, only
-    /// the clock is centered and the right-side control cluster reserves space.
-    /// When false, center modules and the clock use the fixed monitor midpoint.
+    /// Dynamically balance center-aligned status modules and, when
+    /// `systray_centered` placement is active, keep the Caps Lock + clock + tray
+    /// group on the monitor midpoint. The group shifts left when right-side
+    /// controls need room; the workspace/layout prefix remains a hard left
+    /// boundary. When false, the clock uses its legacy fixed midpoint.
     pub dynamic_center_module: bool,
     /// Legacy placement: place the tray immediately before the right-side
     /// status controls when systray_centered is false.
@@ -109,9 +109,10 @@ pub struct Config {
     /// centered-clock modes remove the leading inset so their outer gap reaches
     /// the first icon directly.
     pub systray_spacing: u32,
-    /// Outer gap from Caps Lock to the tray in after-Caps mode. Legacy centered
-    /// mode uses it between clock/tray and tray/status controls. The tray hides
-    /// itself rather than overlapping adjacent bar controls when space is narrow.
+    /// Outer gap used between Caps Lock and clock, clock and tray, and tray and
+    /// the launcher/status controls in dynamic-centre mode. Legacy placements
+    /// reuse it for their corresponding adjacent controls. The tray hides rather
+    /// than overlapping neighbours when the available space is too narrow.
     pub systray_network_gap: u32,
     pub systray_icon_size: u32,
     pub systray_pinning_fail_first: bool,
@@ -124,6 +125,15 @@ impl Config {
     /// relies on the Caps Lock/launcher controls supplied by the `text` feature.
     pub fn systray_after_caps_lock_active(&self) -> bool {
         self.systray_after_caps_lock && cfg!(feature = "text")
+    }
+
+    /// Whether Caps Lock is part of the same dynamically centred group as the
+    /// clock. The legacy after-Caps mode remains available as an override.
+    pub fn caps_lock_centered_with_clock(&self) -> bool {
+        self.dynamic_center_module
+            && self.systray_centered
+            && !self.systray_after_caps_lock_active()
+            && cfg!(feature = "text")
     }
 
     /// UI scale derived from the configured bar height. Font sizes, icon cells,
@@ -411,7 +421,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     refresh_rate: 60,
     show_systray: true,
     systray_pinning: None,
-    systray_after_caps_lock: true,
+    systray_after_caps_lock: false,
     systray_centered: true,
     dynamic_center_module: true,
     systray_before_network: true,
@@ -539,15 +549,31 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.layout_font, "Iosevka Nerd Font:size=16");
         assert_eq!(DEFAULT_CONFIG.systray_icon_size, 14);
         const {
-            assert!(DEFAULT_CONFIG.systray_after_caps_lock);
+            assert!(!DEFAULT_CONFIG.systray_after_caps_lock);
             assert!(DEFAULT_CONFIG.systray_centered);
             assert!(DEFAULT_CONFIG.dynamic_center_module);
         }
+        #[cfg(feature = "text")]
+        assert!(DEFAULT_CONFIG.caps_lock_centered_with_clock());
         assert_eq!(DEFAULT_CONFIG.systray_spacing, 12);
         assert_eq!(DEFAULT_CONFIG.systray_network_gap, 10);
         assert_eq!(DEFAULT_CONFIG.rules.len(), 2);
         assert!(!DEFAULT_CONFIG.keys.is_empty());
         assert!(!DEFAULT_CONFIG.buttons.is_empty());
+    }
+
+    #[cfg(feature = "text")]
+    #[test]
+    fn caps_lock_joins_the_clock_only_in_dynamic_centred_mode() {
+        let mut config = DEFAULT_CONFIG;
+        assert!(config.caps_lock_centered_with_clock());
+
+        config.dynamic_center_module = false;
+        assert!(!config.caps_lock_centered_with_clock());
+
+        config.dynamic_center_module = true;
+        config.systray_after_caps_lock = true;
+        assert!(!config.caps_lock_centered_with_clock());
     }
 
     #[test]
