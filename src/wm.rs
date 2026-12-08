@@ -688,12 +688,8 @@ impl Wm {
             }
         };
         if finished {
-            let popup_monitor = self.active_popup.map(|(mon_idx, _)| mon_idx);
             self.popup_child = None;
-            self.active_popup = None;
-            if let Some(mon_idx) = popup_monitor {
-                self.draw_bar(mon_idx);
-            }
+            self.clear_active_popup();
         }
     }
 
@@ -718,8 +714,26 @@ impl Wm {
                 }
             }
         }
-        if let Some((mon_idx, _)) = self.active_popup.take() {
-            self.draw_bar(mon_idx);
+        self.clear_active_popup();
+    }
+
+    /// Update the popup anchor and redraw affected bars as one state change.
+    /// The overline is derived from this state during bar rendering, so the
+    /// indicator appears only while its associated popup is actually active.
+    fn set_active_popup(&mut self, monitor_idx: usize, anchor: PopupAnchor) {
+        let previous = self.active_popup.replace((monitor_idx, anchor));
+        if let Some((previous_monitor, _)) = previous {
+            if previous_monitor != monitor_idx {
+                self.draw_bar(previous_monitor);
+            }
+        }
+        self.draw_bar(monitor_idx);
+    }
+
+    /// Clear the active popup anchor and redraw the bar that owned the popup.
+    fn clear_active_popup(&mut self) {
+        if let Some((monitor_idx, _)) = self.active_popup.take() {
+            self.draw_bar(monitor_idx);
         }
     }
 
@@ -2768,13 +2782,10 @@ impl Wm {
         {
             Ok(child) => {
                 self.popup_child = Some((kind, child));
-                self.active_popup = Some((self.focused_monitor, anchor));
-                self.draw_bar(self.focused_monitor);
+                self.set_active_popup(self.focused_monitor, anchor);
             }
             Err(e) => {
-                if let Some(mon_idx) = self.active_popup.take().map(|(idx, _)| idx) {
-                    self.draw_bar(mon_idx);
-                }
+                self.clear_active_popup();
                 tracing::error!("failed to open {flag} popup: {e}");
             }
         }
@@ -2856,8 +2867,7 @@ impl Wm {
         {
             Ok(child) => {
                 self.popup_child = Some((PopupKind::Menu, child));
-                self.active_popup = Some((monitor_idx, PopupAnchor::Launcher));
-                self.draw_bar(monitor_idx);
+                self.set_active_popup(monitor_idx, PopupAnchor::Launcher);
             }
             Err(error) => {
                 tracing::error!("failed to open applications menu: {error}");

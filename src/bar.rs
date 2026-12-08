@@ -245,13 +245,21 @@ fn clock_overline_width_scaled(text_width: u32, clock_icon_size: u32, clock_icon
         .saturating_add(text_width)
 }
 
-/// The launcher uses the same top-edge popup indicator as textual status
-/// controls while its application menu is open.
-fn launcher_overline_span(
+/// Resolve the single overline from the same popup anchor used by the click
+/// handler and popup process lifecycle. Geometry is supplied by the renderer,
+/// so the indicator cannot drift from the clickable control when the bar
+/// layout changes.
+fn popup_overline_span(
     active_popup: Option<PopupAnchor>,
-    launcher_span: (i32, u32),
+    clock_span: Option<(i32, u32)>,
+    launcher_span: Option<(i32, u32)>,
+    status_span: Option<(i32, u32)>,
 ) -> Option<(i32, u32)> {
-    (active_popup == Some(PopupAnchor::Launcher)).then_some(launcher_span)
+    match active_popup? {
+        PopupAnchor::Clock => clock_span,
+        PopupAnchor::Launcher => launcher_span,
+        PopupAnchor::Status(_) => status_span,
+    }
 }
 
 /// Convert the right edge of the padded clock hitbox to the visible content
@@ -1167,19 +1175,20 @@ impl Bar {
         // status area. In dynamic-centre mode Caps Lock joins the clock/tray
         // group; otherwise it remains in the launcher/status control cluster.
         let mut right_limit = status_x;
-        let mut overline: Option<(i32, u32)> = None;
         let net = network_span.filter(|&(nx, _)| nx >= x);
         let network_left = net.map(|(nx, nw)| {
             FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
             self.draw_status_labels(&mut pixels, width, height, nx, network_text, c.norm_fg);
-            if let Some(PopupAnchor::Status(icon)) = active_popup {
-                if let Some(index) = status_label_index_for(network_text, icon) {
-                    overline = self.status_label_span((nx, nw), network_text, index);
-                }
-            }
             right_limit = right_limit.min(nx);
             nx
         });
+        let status_overline = match (active_popup, net) {
+            (Some(PopupAnchor::Status(icon)), Some(span)) => {
+                status_label_index_for(network_text, icon)
+                    .and_then(|index| self.status_label_span(span, network_text, index))
+            }
+            _ => None,
+        };
 
         // The launcher remains in the right-side control cluster. Caps Lock is
         // drawn here only in legacy layouts; in the default layout its measured
@@ -1223,9 +1232,6 @@ impl Bar {
                     LAUNCHER_LABEL,
                     c.norm_fg,
                 );
-                if let Some(launcher_overline) = launcher_overline_span(active_popup, launcher) {
-                    overline = Some(launcher_overline);
-                }
             }
             let right_control_x = if center_caps { launcher_x } else { caps_x };
             right_limit = right_limit.min(right_control_x.max(0));
@@ -1319,6 +1325,7 @@ impl Bar {
             }
         }
 
+        let mut clock_overline = None;
         if let Some((cx, cw)) = clock_span {
             let left_pad = wlrpad / 2;
             let clock_sz = self.clock_icon_size();
@@ -1344,12 +1351,10 @@ impl Bar {
                     .saturating_add(clock_sz as i32)
                     .saturating_add(clock_gap as i32);
                 let tail_width = self.workspace_text_width(tail);
-                if active_popup == Some(PopupAnchor::Clock) {
-                    overline = Some((
-                        icon_x,
-                        clock_overline_width_scaled(tail_width, clock_sz, clock_gap),
-                    ));
-                }
+                clock_overline = Some((
+                    icon_x,
+                    clock_overline_width_scaled(tail_width, clock_sz, clock_gap),
+                ));
                 wfont.draw_text(
                     &mut pixels,
                     width,
@@ -1362,6 +1367,10 @@ impl Bar {
                     c.sel_fg,
                 );
             } else {
+                clock_overline = Some((
+                    cx.saturating_add(left_pad.min(i32::MAX as u32) as i32),
+                    self.workspace_text_width(clock_text),
+                ));
                 wfont.draw_text(
                     &mut pixels,
                     width,
@@ -1376,6 +1385,18 @@ impl Bar {
             }
         }
 
+        let launcher_overline = if cfg!(feature = "text") {
+            let (_, launcher) = self.status_icon_prefix_spans(net, status_x, tray, config);
+            (launcher.0 >= x).then_some(launcher)
+        } else {
+            None
+        };
+        let overline = popup_overline_span(
+            active_popup,
+            clock_overline,
+            launcher_overline,
+            status_overline,
+        );
         if let Some((ox, ow)) = overline {
             FontSet::fill_rect(
                 &mut pixels,
@@ -1864,16 +1885,47 @@ mod tests {
     }
 
     #[test]
-    fn launcher_overline_matches_its_clickable_cell_only_while_open() {
-        let launcher_span = (120, 14);
-        assert_eq!(launcher_overline_span(None, launcher_span), None);
+    fn popup_overline_tracks_the_active_clock_or_status_popup() {
+        let clock = Some((400, 74));
+        let launcher = Some((720, 32));
+        let network = Some((900, 44));
+        let volume = Some((956, 36));
+
+        assert_eq!(popup_overline_span(None, clock, launcher, network), None);
         assert_eq!(
-            launcher_overline_span(Some(PopupAnchor::Clock), launcher_span),
-            None
+            popup_overline_span(Some(PopupAnchor::Clock), clock, launcher, network),
+            clock
         );
         assert_eq!(
-            launcher_overline_span(Some(PopupAnchor::Launcher), launcher_span),
-            Some(launcher_span)
+            popup_overline_span(Some(PopupAnchor::Launcher), clock, launcher, network),
+            launcher
+        );
+        assert_eq!(
+            popup_overline_span(
+                Some(PopupAnchor::Status(StatusIcon::Network)),
+                clock,
+                launcher,
+                network,
+            ),
+            network
+        );
+        assert_eq!(
+            popup_overline_span(
+                Some(PopupAnchor::Status(StatusIcon::Volume)),
+                clock,
+                launcher,
+                volume,
+            ),
+            volume
+        );
+        assert_eq!(
+            popup_overline_span(
+                Some(PopupAnchor::Status(StatusIcon::Battery)),
+                clock,
+                launcher,
+                None,
+            ),
+            None
         );
     }
 
