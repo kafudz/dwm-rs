@@ -15,6 +15,12 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+#[cfg(target_os = "linux")]
+use rustix::event::{poll, PollFd, PollFlags};
+#[cfg(target_os = "linux")]
+use rustix::io::Errno;
+#[cfg(target_os = "linux")]
+use rustix::process::{pidfd_open, Pid, PidfdFlags};
 use x11rb::connection::Connection;
 use x11rb::image::Image;
 use x11rb::protocol::xproto::{
@@ -1385,12 +1391,65 @@ impl<'a> PopupSession<'a> {
 /// dwm-rs and sit on the screen of the next session.
 pub(crate) fn exit_when_orphaned() {
     let parent = std::os::unix::process::parent_id();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(500));
-        if std::os::unix::process::parent_id() != parent {
-            std::process::exit(0);
+    let result = std::thread::Builder::new()
+        .name("dwm-rs-popup-parent-watch".into())
+        .stack_size(128 * 1024)
+        .spawn(move || watch_parent_exit(parent));
+    if let Err(error) = result {
+        tracing::error!(%error, "could not start popup parent watcher; closing popup safely");
+        std::process::exit(1);
+    }
+}
+
+/// Sleep in the kernel until the window-manager parent exits. Linux pidfds
+/// avoid the old 500 ms timer wake-up while a popup is open. Older kernels or
+/// restricted environments retain a low-frequency parent-ID fallback.
+#[cfg(target_os = "linux")]
+fn watch_parent_exit(parent: u32) {
+    if std::os::unix::process::parent_id() != parent {
+        std::process::exit(0);
+    }
+
+    let parent_pid = i32::try_from(parent).ok().and_then(Pid::from_raw);
+    if let Some(parent_pid) = parent_pid {
+        match pidfd_open(parent_pid, PidfdFlags::empty()) {
+            Ok(parent_fd) => {
+                if std::os::unix::process::parent_id() != parent {
+                    std::process::exit(0);
+                }
+                let mut fds = [PollFd::new(&parent_fd, PollFlags::IN)];
+                loop {
+                    match poll(&mut fds, None) {
+                        // A pidfd becomes readable when the referenced process
+                        // exits. The popup must not outlive its window manager.
+                        Ok(_) => std::process::exit(0),
+                        Err(Errno::INTR) => continue,
+                        Err(error) => {
+                            tracing::warn!(%error, "pidfd parent watch failed; using timed fallback");
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "pidfd parent watch unavailable; using timed fallback");
+            }
         }
-    });
+    }
+
+    while std::os::unix::process::parent_id() == parent {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::process::exit(0);
+}
+
+/// Non-Linux Unix targets use the conservative, low-frequency fallback.
+#[cfg(not(target_os = "linux"))]
+fn watch_parent_exit(parent: u32) {
+    while std::os::unix::process::parent_id() == parent {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::process::exit(0);
 }
 
 /// Closes a popup when the user switches workspace.

@@ -18,6 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::process::{kill_process_group, Pid, Signal};
 
 use anyhow::{anyhow, Result};
 use x11rb::connection::Connection;
@@ -148,6 +149,9 @@ pub(crate) fn output_with_timeout(
     timeout: Duration,
 ) -> io::Result<ProcessOutput> {
     command
+        // Isolate the helper and any descendants so timeout cleanup never
+        // signals the window manager or another desktop application.
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -200,6 +204,10 @@ pub(crate) fn output_with_timeout(
         }
 
         if stdout_close_deadline.is_some_and(|close_deadline| Instant::now() >= close_deadline) {
+            // The command exited, but a descendant still owns the pipe. Kill
+            // the isolated process group before returning so it cannot leak.
+            terminate_child_group(&child);
+            let _ = child.wait();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "command stdout pipe stayed open after the command exited",
@@ -255,6 +263,7 @@ pub(crate) fn output_with_timeout(
 
 fn status_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<ExitStatus> {
     command
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -285,12 +294,34 @@ fn status_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<E
     }
 }
 
-fn stop_child(child: &mut Child) -> io::Result<()> {
-    match child.kill() {
-        Ok(()) => child.wait().map(|_| ()),
-        Err(error) if error.kind() == io::ErrorKind::InvalidInput => child.wait().map(|_| ()),
-        Err(error) => Err(error),
+/// Kill the private process group created for a timed helper command.
+///
+/// All callers must set `Command::process_group(0)` before spawning. The
+/// direct-child kill in `stop_child` remains as a fallback for commands that
+/// deliberately leave their original process group.
+fn terminate_child_group(child: &Child) {
+    let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
+        return;
+    };
+    if let Err(error) = kill_process_group(group, Signal::KILL) {
+        if error != rustix::io::Errno::SRCH {
+            tracing::debug!(pid = child.id(), %error, "could not terminate helper process group");
+        }
     }
+}
+
+fn stop_child(child: &mut Child) -> io::Result<()> {
+    terminate_child_group(child);
+    match child.kill() {
+        Ok(()) => {}
+        // The process may already have exited (and been observed by
+        // `try_wait`) while a descendant still remains in its process group.
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+        Err(error) => {
+            tracing::debug!(pid = child.id(), %error, "direct child kill fallback failed");
+        }
+    }
+    child.wait().map(|_| ())
 }
 
 // Popup headings and other in-popup controls still use Nerd Font glyphs.
@@ -1141,6 +1172,7 @@ fn connect_with_password(ssid: &str, password: &str) -> Result<()> {
     let existed = saved_profile_exists(ssid);
     let mut child = Command::new("nmcli")
         .args(["--ask", "device", "wifi", "connect", ssid])
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1161,11 +1193,13 @@ fn connect_with_password(ssid: &str, password: &str) -> Result<()> {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = stop_child(&mut child);
                 return Err(anyhow!("connecting to {ssid} timed out"));
             }
-            Err(err) => return Err(anyhow!("could not wait for nmcli: {err}")),
+            Err(err) => {
+                let _ = stop_child(&mut child);
+                return Err(anyhow!("could not wait for nmcli: {err}"));
+            }
         }
     };
     if status.success() {
@@ -3826,6 +3860,56 @@ mod process_tests {
         .expect_err("unbounded command output should be rejected");
 
         assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    fn proc_state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let end = stat.rfind(')')?;
+        stat[end + 1..].split_whitespace().next()?.chars().next()
+    }
+
+    #[test]
+    fn exited_helper_cannot_leave_a_descendant_holding_stdout_open() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_nanos();
+        let pid_file = std::env::temp_dir().join(format!(
+            "dwm-rs-command-descendant-{}-{nonce}.pid",
+            std::process::id()
+        ));
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "sleep 30 & echo $! > \"$DWM_TEST_CHILD_PID_FILE\"; exit 0",
+            ])
+            .env("DWM_TEST_CHILD_PID_FILE", &pid_file);
+
+        let error = output_with_timeout(&mut command, Duration::from_secs(2))
+            .expect_err("an inherited pipe should be closed after its grace period");
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+
+        let pid_text = std::fs::read_to_string(&pid_file).expect("child PID was recorded");
+        let child_pid = pid_text.trim().parse::<u32>().expect("valid child PID");
+        let _ = std::fs::remove_file(&pid_file);
+
+        // A killed grandchild may briefly remain as a zombie until the system
+        // reaper adopts it. It must not remain runnable after this call.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match proc_state(child_pid) {
+                None | Some('Z') => break,
+                Some(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Some(state) => {
+                    panic!("helper descendant {child_pid} is still running (state {state})");
+                }
+            }
+        }
     }
 
     #[test]
