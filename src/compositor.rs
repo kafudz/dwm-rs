@@ -220,6 +220,11 @@ struct WindowEntry {
     /// requires.
     pixmap: Option<Pixmap>,
     picture: Option<Picture>,
+    /// Exact dimensions reported by the named Composite pixmap. During an
+    /// interactive resize these can briefly differ from cached ConfigureNotify
+    /// geometry, so rendering must use the pixmap's real dimensions.
+    surface_width: u16,
+    surface_height: u16,
     format: Pictformat,
     depth: u8,
     /// Outer top-left corner in root coordinates, as reported by X.
@@ -1306,6 +1311,7 @@ impl Compositor {
         }
 
         let mut missing_surface = false;
+        let mut geometry_repaired = false;
         for &window in &children {
             if window == self.overlay || window == self.selection_window {
                 continue;
@@ -1316,21 +1322,32 @@ impl Compositor {
             if !region.intersects(entry.outer_area()) {
                 continue;
             }
-            if entry.picture.is_none() && create_surface(conn, window, entry).is_err() {
-                missing_surface = true;
-                continue;
+            if entry.picture.is_none() {
+                let old_geometry = (entry.x, entry.y, entry.w, entry.h, entry.bw);
+                if create_surface(conn, window, entry).is_err() {
+                    missing_surface = true;
+                    continue;
+                }
+                // Composite allocates a new backing pixmap on resize. The
+                // server's pixmap can get ahead of a queued ConfigureNotify,
+                // so reconcile our cached geometry with the exact dimensions
+                // returned for the named pixmap and retry with fresh damage.
+                if old_geometry != (entry.x, entry.y, entry.w, entry.h, entry.bw) {
+                    geometry_repaired = true;
+                    // Do not draw with a clip region calculated from the stale
+                    // dimensions. The next pass will rebuild a full-screen
+                    // damage region and use the reconciled window extent.
+                    continue;
+                }
             }
             let Some(picture) = entry.picture else {
                 continue;
             };
-            let border = u32::from(entry.bw) * 2;
-            let width = u32::from(entry.w).saturating_add(border);
-            let height = u32::from(entry.h).saturating_add(border);
+            let (width, height) = (entry.surface_width, entry.surface_height);
             if width == 0 || height == 0 {
+                missing_surface = true;
                 continue;
             }
-            let width = width.min(u32::from(u16::MAX)) as u16;
-            let height = height.min(u32::from(u16::MAX)) as u16;
             let op = if entry.depth == 32 {
                 PictOp::OVER
             } else {
@@ -1350,6 +1367,16 @@ impl Compositor {
                 width,
                 height,
             )?;
+        }
+
+        // A freshly named pixmap can expose the server's new size before the
+        // corresponding ConfigureNotify has been consumed. Never present a
+        // frame clipped with the old geometry: rebuild the damage region and
+        // compose again using the reconciled dimensions.
+        if geometry_repaired {
+            self.damage_everything();
+            self.dirty = true;
+            return Ok(());
         }
 
         // A window whose surface could not be named would leave the freshly
@@ -1708,6 +1735,8 @@ fn make_entry(
     Some(WindowEntry {
         pixmap: None,
         picture: None,
+        surface_width: 0,
+        surface_height: 0,
         format,
         depth: geom.depth,
         x: geom.x,
@@ -1721,17 +1750,82 @@ fn make_entry(
 fn create_surface(conn: &RustConnection, window: Window, entry: &mut WindowEntry) -> Result<()> {
     let pixmap = conn.generate_id()?;
     conn.composite_name_window_pixmap(window, pixmap)?.check()?;
-    let picture = conn.generate_id()?;
-    if let Err(err) = conn
-        .render_create_picture(picture, pixmap, entry.format, &CreatePictureAux::new())?
-        .check()
-    {
+
+    // Do not derive the Render destination size from cached window attributes
+    // while the user is resizing. ConfigureNotify can be queued behind pointer
+    // motion, while Composite has already replaced the backing pixmap. Query
+    // the named pixmap itself and use its authoritative dimensions.
+    let pixmap_geometry = match conn.get_geometry(pixmap) {
+        Ok(cookie) => match cookie.reply() {
+            Ok(geometry) => geometry,
+            Err(error) => {
+                let _ = conn.free_pixmap(pixmap);
+                return Err(error.into());
+            }
+        },
+        Err(error) => {
+            let _ = conn.free_pixmap(pixmap);
+            return Err(error.into());
+        }
+    };
+
+    if pixmap_geometry.width == 0 || pixmap_geometry.height == 0 {
         let _ = conn.free_pixmap(pixmap);
-        return Err(err.into());
+        return Err(anyhow!(
+            "Composite returned an empty named pixmap for {window:#x}"
+        ));
     }
+
+    let picture = match conn.generate_id() {
+        Ok(picture) => picture,
+        Err(error) => {
+            let _ = conn.free_pixmap(pixmap);
+            return Err(error.into());
+        }
+    };
+    let picture_result = conn
+        .render_create_picture(picture, pixmap, entry.format, &CreatePictureAux::new())
+        .map_err(anyhow::Error::from)
+        .and_then(|cookie| cookie.check().map_err(anyhow::Error::from));
+    if let Err(error) = picture_result {
+        let _ = conn.free_pixmap(pixmap);
+        return Err(error);
+    }
+
+    let (interior_width, interior_height) = interior_size_from_pixmap(
+        pixmap_geometry.width,
+        pixmap_geometry.height,
+        entry.bw,
+    );
+    if entry.w != interior_width || entry.h != interior_height {
+        tracing::debug!(
+            window = window,
+            cached_width = entry.w,
+            cached_height = entry.h,
+            pixmap_width = pixmap_geometry.width,
+            pixmap_height = pixmap_geometry.height,
+            border_width = entry.bw,
+            "reconciled window geometry with the resized Composite pixmap"
+        );
+        entry.w = interior_width;
+        entry.h = interior_height;
+    }
+
+    entry.surface_width = pixmap_geometry.width;
+    entry.surface_height = pixmap_geometry.height;
     entry.pixmap = Some(pixmap);
     entry.picture = Some(picture);
     Ok(())
+}
+
+/// Convert the server-reported named pixmap dimensions into the window's
+/// interior size. Composite backing pixmaps include the window border.
+fn interior_size_from_pixmap(width: u16, height: u16, border_width: u16) -> (u16, u16) {
+    let border = border_width.saturating_mul(2);
+    (
+        width.saturating_sub(border).max(1),
+        height.saturating_sub(border).max(1),
+    )
 }
 
 fn release_surface(conn: &RustConnection, entry: &mut WindowEntry) {
@@ -1741,6 +1835,8 @@ fn release_surface(conn: &RustConnection, entry: &mut WindowEntry) {
     if let Some(pixmap) = entry.pixmap.take() {
         let _ = conn.free_pixmap(pixmap);
     }
+    entry.surface_width = 0;
+    entry.surface_height = 0;
 }
 
 #[cfg(test)]
@@ -1770,6 +1866,33 @@ mod tests {
         assert_eq!((rect.x, rect.y, rect.width, rect.height), (4, 6, 100, 50));
         assert!(Area::new(0, 0, 1920, 1080).covers(1920, 1080));
         assert!(!area.covers(1920, 1080));
+    }
+
+    #[test]
+    fn named_pixmap_dimensions_reconcile_interior_and_border() {
+        assert_eq!(interior_size_from_pixmap(642, 482, 1), (640, 480));
+        assert_eq!(interior_size_from_pixmap(640, 480, 0), (640, 480));
+        assert_eq!(interior_size_from_pixmap(1, 1, 2), (1, 1));
+    }
+
+    #[test]
+    fn named_pixmap_render_size_uses_server_dimensions() {
+        // A resize may update the Composite pixmap before cached WM geometry.
+        // The render source must use the named pixmap's actual size.
+        let server_size = (803_u16, 603_u16);
+        let cached_window_size = (800_u16, 600_u16);
+        let border_width = 1_u16;
+        assert_ne!(
+            server_size,
+            (
+                cached_window_size.0 + border_width * 2,
+                cached_window_size.1 + border_width * 2
+            )
+        );
+        assert_eq!(
+            interior_size_from_pixmap(server_size.0, server_size.1, border_width),
+            (801, 601)
+        );
     }
 
     #[test]
