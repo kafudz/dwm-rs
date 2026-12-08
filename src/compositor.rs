@@ -59,8 +59,8 @@ use x11rb::protocol::xfixes::{ConnectionExt as XfixesConnectionExt, Region};
 use x11rb::protocol::xproto::EXPOSE_EVENT;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConnectionExt as XprotoConnectionExt,
-    CreateWindowAux, EventMask, ExposeEvent, ImageFormat, MapState, Pixmap, Rectangle, Visualid,
-    Window, WindowClass,
+    CreateWindowAux, EventMask, ExposeEvent, Gravity, ImageFormat, MapState, Pixmap, Rectangle,
+    Visualid, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -977,6 +977,7 @@ impl Compositor {
                 // Drop the named pixmap too: a surface taken mid-resize may be
                 // an intermediate size the server has since replaced.
                 release_surface(conn, entry);
+                forget_contents_on_resize(conn, window);
                 // Repainting what the client left in its pixmap cannot fix a
                 // strip the client never drew (the padding beside a terminal's
                 // cell grid, say): the stale pixels live in the window itself.
@@ -1934,6 +1935,17 @@ fn interior_size_from_pixmap(width: u16, height: u16, border_width: u16) -> (u16
         width.saturating_sub(border).max(1),
         height.saturating_sub(border).max(1),
     )
+}
+
+/// Stop the server carrying a window's old pixels (border strips included)
+/// into its resized backing pixmap. With `BitForgotten` nothing is retained and
+/// the client has to repaint the whole window, which the settle repaints ask
+/// for explicitly.
+pub fn forget_contents_on_resize(conn: &RustConnection, window: Window) {
+    let _ = conn.change_window_attributes(
+        window,
+        &ChangeWindowAttributesAux::new().bit_gravity(Gravity::BIT_FORGOTTEN),
+    );
 }
 
 fn release_surface(conn: &RustConnection, entry: &mut WindowEntry) {

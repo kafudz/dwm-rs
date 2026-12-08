@@ -1097,6 +1097,14 @@ impl Wm {
         ) {
             tracing::warn!("failed to set border colour on {window:#x}: {err}");
         }
+        // Under Composite the window's backing pixmap includes its border.
+        // With the usual NorthWest bit gravity the server copies the old
+        // pixmap into the resized one, so the old right and bottom border
+        // strips end up inside the new interior as stale lines that clients
+        // such as terminals never redraw.
+        if self.compositor.as_ref().is_some_and(Compositor::is_active) {
+            crate::compositor::forget_contents_on_resize(&self.conn, window);
+        }
         if let Err(err) = self.grab_buttons(key, false) {
             tracing::warn!("failed to grab buttons on {window:#x}: {err}");
         }

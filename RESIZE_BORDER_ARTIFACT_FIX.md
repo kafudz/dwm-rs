@@ -64,3 +64,16 @@ client does not draw after a resize), so no compositor repaint can remove it.
 From the second settle step on, the compositor now also sends the window a
 synthetic `Expose` for its whole interior. Clients redraw on Expose, exactly as
 they would on a server that does not composite. The event changes no pixels.
+
+## Trail of old borders (root cause)
+
+The photographed artifact, many thin lines in the border colour spread over the
+window and growing denser toward its far corner, is a trail of old right and
+bottom borders. The Composite backing pixmap includes the border, and the
+default NorthWest bit gravity makes the server copy the old pixmap into the
+resized one, so every drag step leaves one border strip inside the interior.
+Terminals draw only changed cells and never overwrite them.
+
+Managed windows now get `BitForgotten` gravity (set when managed under an
+active compositor, and again on every settle repaint), so nothing is carried
+over; the settle repaints' synthetic `Expose` makes the client redraw it all.
