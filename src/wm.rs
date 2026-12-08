@@ -210,7 +210,11 @@ pub struct Wm {
 
 impl Wm {
     pub fn new(config: &'static Config) -> Result<Self> {
-        crate::children::adopt_inherited_children();
+        // Inherited children must be registered before this WM instance can
+        // launch new processes; otherwise an exec-restart could leave them
+        // unreaped. Propagate initialization/adoption failures instead of
+        // silently discarding the reaper's Result.
+        crate::children::adopt_inherited_children()?;
         let (conn, screen_num) = x11rb::connect(None)?;
         let screen = conn
             .setup()
