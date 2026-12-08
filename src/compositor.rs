@@ -1989,10 +1989,7 @@ pub fn queue_forget_contents_on_resize(conn: &RustConnection, window: Window) ->
 /// windows miss the normal manage-time BitForget setup. Set the gravity now
 /// and request a full repaint to erase border strips that may already have
 /// been copied into the client's current backing pixmap.
-pub fn prepare_existing_window_for_compositor(
-    conn: &RustConnection,
-    window: Window,
-) -> Result<()> {
+pub fn prepare_existing_window_for_compositor(conn: &RustConnection, window: Window) -> Result<()> {
     forget_contents_on_resize(conn, window)?;
 
     let geometry = conn.get_geometry(window)?.reply()?;

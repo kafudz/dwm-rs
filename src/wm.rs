@@ -50,12 +50,7 @@ const fn opaque_border(color: u32) -> u32 {
 
 /// Whether a ConfigureWindow request changes the window's backing-surface
 /// geometry. Position-only moves do not require resetting bit gravity.
-fn client_geometry_requires_forget(
-    old: Rect,
-    old_border: u16,
-    new: Rect,
-    new_border: u16,
-) -> bool {
+fn client_geometry_requires_forget(old: Rect, old_border: u16, new: Rect, new_border: u16) -> bool {
     old.w != new.w || old.h != new.h || old_border != new_border
 }
 
@@ -465,11 +460,9 @@ impl Wm {
                 // resizes. Re-arm BitForget and request a complete repaint for
                 // each one before the first composited frame is submitted.
                 for window in self.clients.iter().map(|(_, client)| client.window) {
-                    if let Err(error) =
-                        crate::compositor::prepare_existing_window_for_compositor(
-                            &self.conn, window,
-                        )
-                    {
+                    if let Err(error) = crate::compositor::prepare_existing_window_for_compositor(
+                        &self.conn, window,
+                    ) {
                         tracing::debug!(
                             window = window,
                             error = %error,
@@ -1120,9 +1113,7 @@ impl Wm {
         // newly managed startup/restored clients get Forget gravity before the
         // border-width request can trigger a backing-pixmap resize.
         if self.config.compositor {
-            if let Err(err) =
-                crate::compositor::forget_contents_on_resize(&self.conn, window)
-            {
+            if let Err(err) = crate::compositor::forget_contents_on_resize(&self.conn, window) {
                 tracing::debug!(
                     window = window,
                     error = %err,
@@ -1756,13 +1747,28 @@ impl Wm {
     /// change. Some toolkits change bit-gravity after the window is managed;
     /// setting it only in `manage()` is therefore not sufficient to prevent
     /// the X server from copying stale pixels during a later resize.
+    /// Remove the X border just before a resize whose ConfigureWindow request
+    /// puts the border back (every caller sets `border_width` explicitly).
+    ///
+    /// The Composite backing pixmap includes the border, and the server copies
+    /// the old pixmap into the resized one whatever the bit gravity says. A
+    /// border still present at that moment is copied into the new interior,
+    /// where terminals never overwrite it, and one strip stays behind per
+    /// resize step. With no border at the time of the copy nothing can trail.
+    pub(crate) fn strip_border_before_resize(&self, window: Window) {
+        if !self.config.compositor {
+            return;
+        }
+        self.conn
+            .configure_window(window, &ConfigureWindowAux::new().border_width(0))
+            .ok();
+    }
+
     pub(crate) fn prepare_client_resize(&self, window: Window) {
         if !self.config.compositor {
             return;
         }
-        if let Err(error) =
-            crate::compositor::queue_forget_contents_on_resize(&self.conn, window)
-        {
+        if let Err(error) = crate::compositor::queue_forget_contents_on_resize(&self.conn, window) {
             tracing::debug!(
                 window = window,
                 error = %error,
@@ -1804,6 +1810,7 @@ impl Wm {
 
             if client_geometry_requires_forget(old_geom, bw, geom, bw) {
                 self.prepare_client_resize(window);
+                self.strip_border_before_resize(window);
             }
             if let Some(client) = self.clients.get_mut(key) {
                 client.is_floating = true;
@@ -1879,6 +1886,7 @@ impl Wm {
         let border = self.clients[key].restore_border;
         if client_geometry_requires_forget(old.0, old.2, restore, border) {
             self.prepare_client_resize(window);
+            self.strip_border_before_resize(window);
         }
         let client = &mut self.clients[key];
         client.is_fullscreen = false;
@@ -1936,6 +1944,7 @@ impl Wm {
             );
             if size_or_border_changed {
                 self.prepare_client_resize(window);
+                self.strip_border_before_resize(window);
             }
             self.conn
                 .configure_window(
@@ -3656,6 +3665,22 @@ impl Wm {
         // applied on release, even if a frame was still in flight.
         let mut applied = (start.w, start.h);
         let mut released = false;
+        // Drop the border for the whole drag so no border strip is ever copied
+        // into the growing backing pixmap; it is put back on release. The
+        // window moves by the border width so its interior stays where it was.
+        let border = self.clients.get(key).map_or(0, |c| c.border_width);
+        let border_dropped = self.config.compositor && border > 0;
+        if border_dropped {
+            self.conn
+                .configure_window(
+                    win,
+                    &ConfigureWindowAux::new()
+                        .x(start.x + i32::from(border))
+                        .y(start.y + i32::from(border))
+                        .border_width(0),
+                )
+                .ok();
+        }
         while !released {
             let Ok(first) = self.conn.wait_for_event() else {
                 break;
@@ -3714,11 +3739,14 @@ impl Wm {
                         &ConfigureWindowAux::new().width(desired.0).height(desired.1),
                     )
                     .ok();
-                let bw = self
-                    .clients
-                    .get(key)
-                    .map(|c| c.border_width)
-                    .unwrap_or(self.config.border_px);
+                let bw = if border_dropped {
+                    0
+                } else {
+                    self.clients
+                        .get(key)
+                        .map(|c| c.border_width)
+                        .unwrap_or(self.config.border_px)
+                };
                 if let Some(compositor) = self.compositor.as_mut() {
                     compositor.resize_window(
                         &self.conn,
@@ -3738,19 +3766,21 @@ impl Wm {
         }
 
         // Apply the final size even if a frame was still in flight when the
-        // button was released.
+        // button was released, and put the border back in the same request.
         if let Some(client) = self.clients.get(key) {
             let desired = (client.geom.w, client.geom.h);
-            if desired != applied {
+            if desired != applied || border_dropped {
                 if desired.0 != applied.0 || desired.1 != applied.1 {
                     self.prepare_client_resize(win);
                 }
-                self.conn
-                    .configure_window(
-                        win,
-                        &ConfigureWindowAux::new().width(desired.0).height(desired.1),
-                    )
-                    .ok();
+                let mut aux = ConfigureWindowAux::new().width(desired.0).height(desired.1);
+                if border_dropped {
+                    aux = aux
+                        .x(client.geom.x)
+                        .y(client.geom.y)
+                        .border_width(u32::from(client.border_width));
+                }
+                self.conn.configure_window(win, &aux).ok();
                 let bw = client.border_width;
                 if let Some(compositor) = self.compositor.as_mut() {
                     compositor.resize_window(

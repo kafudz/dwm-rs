@@ -106,3 +106,21 @@ The follow-up correction now:
 This closes the startup-order hole that left restored windows with the old
 NorthWest gravity. The change does not add polling, threads, or per-frame
 synchronization work.
+
+## Border removed during the resize itself (real fix for the trail)
+
+Bit gravity did not stop the trail: the Composite server copies the old backing
+pixmap, border included, into the resized one regardless of gravity, so each
+resize step left one old border strip inside the interior.
+
+Now no border exists at the moment of the copy:
+
+- Interactive resize: the border is dropped when the drag starts (the window
+  moves by the border width so its interior stays put) and restored together
+  with the final geometry in one request on release.
+- Layout, float toggle, fullscreen exit and client ConfigureRequest resizes:
+  `strip_border_before_resize` sends `border_width(0)` immediately before the
+  ConfigureWindow that already sets the border again (the ConfigureRequest path
+  now sets it explicitly).
+
+The border is therefore not drawn while dragging a resize; it returns on release.
