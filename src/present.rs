@@ -224,6 +224,6 @@ mod tests {
     #[test]
     fn present_requests_wait_for_the_next_vblank() {
         // Divisor 0 would let a COPY execute immediately, mid-scanout.
-        assert!(VSYNC_DIVISOR >= 1);
+        const { assert!(VSYNC_DIVISOR >= 1) };
     }
 }

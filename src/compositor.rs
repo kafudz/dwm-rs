@@ -602,6 +602,11 @@ impl Compositor {
         }
 
         let force_copy = env_flag("DWM_PRESENT_FORCE_COPY");
+        let policy = if force_copy {
+            PresentPolicy::DamageCopy
+        } else {
+            PresentPolicy::from_env()
+        };
 
         let mut comp = Self {
             root,
@@ -632,7 +637,7 @@ impl Compositor {
             barrier_since: None,
             failed: false,
             force_copy,
-            policy: PresentPolicy::from_env(),
+            policy,
             copy_mode: false,
             copy_buffer: None,
             xfixes: false,
@@ -1823,6 +1828,7 @@ impl Compositor {
         }
 
         let mut missing_surface = false;
+        let mut missing_windows: Vec<Window> = Vec::new();
         let mut waiting_for_repaint = false;
         let mut stale_areas: Vec<Area> = Vec::new();
         for &window in children {
@@ -1852,6 +1858,7 @@ impl Compositor {
             }
             if entry.picture.is_none() && create_surface(conn, window, entry).is_err() {
                 missing_surface = true;
+                missing_windows.push(window);
                 continue;
             }
             let Some(picture) = entry.picture else {
@@ -1864,8 +1871,10 @@ impl Compositor {
             // it cannot paint over the neighbours.
             let outer_w = u32::from(entry.w).saturating_add(u32::from(entry.bw) * 2);
             let outer_h = u32::from(entry.h).saturating_add(u32::from(entry.bw) * 2);
-            let width = entry.surface_w.min(outer_w.min(u32::from(u16::MAX)) as u16);
-            let height = entry.surface_h.min(outer_h.min(u32::from(u16::MAX)) as u16);
+            let outer_w = outer_w.min(u32::from(u16::MAX)) as u16;
+            let outer_h = outer_h.min(u32::from(u16::MAX)) as u16;
+            let width = entry.surface_w.min(outer_w);
+            let height = entry.surface_h.min(outer_h);
             if width == 0 || height == 0 {
                 continue;
             }
@@ -1888,6 +1897,64 @@ impl Compositor {
                 width,
                 height,
             )?;
+
+            // During a resize we may keep an old, smaller pixmap until the
+            // client repaints. Painting only that pixmap leaves the newly
+            // exposed area as background (transparent/wallpaper artifact).
+            // Fill the uncovered strips with an opaque color for non-ARGB
+            // windows so the window never shows desktop through it.
+            if entry.depth != 32 && (width < outer_w || height < outer_h) {
+                let mut pads: [Rectangle; 2] = [
+                    Rectangle {
+                        x: 0,
+                        y: 0,
+                        width: 0,
+                        height: 0,
+                    },
+                    Rectangle {
+                        x: 0,
+                        y: 0,
+                        width: 0,
+                        height: 0,
+                    },
+                ];
+                let mut n = 0usize;
+                let x = entry.x;
+                let y = entry.y;
+                let w_i16 = i16::try_from(width).unwrap_or(i16::MAX);
+                let h_i16 = i16::try_from(height).unwrap_or(i16::MAX);
+                if width < outer_w {
+                    pads[n] = Rectangle {
+                        x: x.saturating_add(w_i16),
+                        y,
+                        width: outer_w - width,
+                        height,
+                    };
+                    n += 1;
+                }
+                if height < outer_h {
+                    pads[n] = Rectangle {
+                        x,
+                        y: y.saturating_add(h_i16),
+                        width: outer_w,
+                        height: outer_h - height,
+                    };
+                    n += 1;
+                }
+                if n > 0 {
+                    conn.render_fill_rectangles(
+                        PictOp::SRC,
+                        buffer_picture,
+                        Color {
+                            red: 0,
+                            green: 0,
+                            blue: 0,
+                            alpha: u16::MAX,
+                        },
+                        &pads[..n],
+                    )?;
+                }
+            }
         }
 
         // A window whose surface could not be named would leave the freshly
@@ -1895,11 +1962,20 @@ impl Compositor {
         // exactly the "wallpaper through the window" artifact, so abandon the
         // frame and retry instead. Bounded: a window that really is gone must
         // not block presentation forever.
-        if missing_surface && self.hole_retries < MAX_HOLE_RETRIES {
+        if missing_surface {
             self.hole_retries = self.hole_retries.saturating_add(1);
             self.sync_needed = true;
             self.dirty = true;
             self.add_damage(region);
+            if self.hole_retries >= MAX_HOLE_RETRIES {
+                // The window is likely gone or no longer nameable. Drop stale
+                // entries so the next sync rebuilds state instead of presenting
+                // a transparent hole forever.
+                for window in missing_windows {
+                    self.remove_window(conn, window);
+                }
+                self.hole_retries = 0;
+            }
             return Ok(());
         }
 
