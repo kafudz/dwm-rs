@@ -34,10 +34,9 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
         }
         Event::ResizeRequest(e) => {
             let config = wm.config;
-            let resized = wm
-                .systray
-                .as_mut()
-                .is_some_and(|tray| tray.handle_resize_request(e.window, e.width, e.height, config));
+            let resized = wm.systray.as_mut().is_some_and(|tray| {
+                tray.handle_resize_request(e.window, e.width, e.height, config)
+            });
             if resized {
                 let _ = wm.refresh_systray();
                 wm.draw_all_bars();

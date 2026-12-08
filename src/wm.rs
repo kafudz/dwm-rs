@@ -801,8 +801,12 @@ impl Wm {
             &[self.current_desktop_index()],
         )?;
         let selected: Vec<u32> = self.monitors.iter().map(|m| m.selected_tags).collect();
-        self.atoms
-            .set_u32(&self.conn, self.root, self.atoms.dwm_selected_tags, &selected)?;
+        self.atoms.set_u32(
+            &self.conn,
+            self.root,
+            self.atoms.dwm_selected_tags,
+            &selected,
+        )?;
         let workareas: Vec<u32> = self
             .monitors
             .iter()
@@ -934,7 +938,9 @@ impl Wm {
             }
         }
 
-        let key = self.clients.insert(Client::new(window, mon_idx, tags, rect));
+        let key = self
+            .clients
+            .insert(Client::new(window, mon_idx, tags, rect));
         self.client_index.insert(window, key);
 
         let client = &mut self.clients[key];
@@ -1215,7 +1221,9 @@ impl Wm {
         // `scan()` and tag switches the stack has already changed before this
         // call; deriving it from the stack left visible clients without their
         // click-to-focus grab.
-        let previous_key = self.focused.filter(|&k| k != key && self.clients.contains(k));
+        let previous_key = self
+            .focused
+            .filter(|&k| k != key && self.clients.contains(k));
         let previous = previous_key.and_then(|k| self.clients.get(k).map(|c| c.window));
         let (window, never_focus, was_urgent) = match self.clients.get(key) {
             Some(c) => (c.window, c.never_focus, c.is_urgent),
@@ -2415,13 +2423,12 @@ impl Wm {
             right = right.min(tray_left.saturating_sub(tray_gap).max(0));
         }
         if self.config.dynamic_center_module && self.config.systray_centered {
-            let tray_width = if self.config.show_systray
-                && !self.config.systray_after_caps_lock_active()
-            {
-                tray_width
-            } else {
-                0
-            };
+            let tray_width =
+                if self.config.show_systray && !self.config.systray_after_caps_lock_active() {
+                    tray_width
+                } else {
+                    0
+                };
             let tray_gap = if tray_width > 1 {
                 self.bar.scaled_px(self.config.systray_network_gap)
             } else {
@@ -2491,7 +2498,9 @@ impl Wm {
     /// The status label under bar x coordinate `x` on monitor `mon_idx`.
     pub fn status_label_at(&self, mon_idx: usize, x: i32) -> Option<StatusIcon> {
         let span = self.network_span(mon_idx)?;
-        let index = self.bar.status_label_index_at(span, &self.network_text, x)?;
+        let index = self
+            .bar
+            .status_label_index_at(span, &self.network_text, x)?;
         self.network_text
             .split_whitespace()
             .nth(index)
