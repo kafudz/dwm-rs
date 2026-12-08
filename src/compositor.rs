@@ -133,6 +133,14 @@ const BARRIER_RETRY: Duration = Duration::from_millis(4);
 /// finishing its work (typical right after deep sleep): restart the compositor.
 const BARRIER_STALL: Duration = Duration::from_secs(2);
 
+/// Structure events are coalesced: the fullscreen check runs at most this
+/// often, so a window drag or resize does not cost round trips per event.
+const UNREDIRECT_EVAL_DELAY: Duration = Duration::from_millis(50);
+/// A window must stay opaque and fullscreen this long before the compositor
+/// steps aside (picom's `unredir-if-possible-delay`). Menus, transitions and
+/// windows that flash fullscreen briefly never cause a redirect round trip.
+const UNREDIRECT_HOLD: Duration = Duration::from_millis(400);
+
 /// `(CLOCK_MONOTONIC, CLOCK_BOOTTIME)` right now. Only the BOOTTIME clock keeps
 /// counting while the machine sleeps, and unlike the wall clock nobody can step
 /// it (NTP, `date`, a timezone change), so the gap between the two is exactly
@@ -169,6 +177,16 @@ fn flip_stride_hint(width: u16, depth: u8) -> Option<String> {
              page-flip a buffer of this size and will copy frames instead (see INTEL_TEARING.md)"
         )
     })
+}
+
+/// Whether a window at `pos` with interior `size` (width, height, border)
+/// covers the whole `screen`, border included.
+fn covers_screen(pos: (i16, i16), size: (u16, u16, u16), screen: (u16, u16)) -> bool {
+    let border = i32::from(size.2) * 2;
+    i32::from(pos.0) <= 0
+        && i32::from(pos.1) <= 0
+        && i32::from(pos.0) + i32::from(size.0) + border >= i32::from(screen.0)
+        && i32::from(pos.1) + i32::from(size.1) + border >= i32::from(screen.1)
 }
 
 /// How Present completed a frame.
@@ -466,6 +484,16 @@ pub struct Compositor {
     /// Small unmapped window that owns `_NET_WM_CM_Sn`.
     selection_window: Window,
     redirected: bool,
+    /// picom's `unredir-if-possible`: while one opaque window covers the whole
+    /// screen the compositor stops redirecting, so that window reaches the
+    /// display directly with its own page flips (tear-free video and games).
+    unredirect_enabled: bool,
+    /// True while the screen is unredirected for a fullscreen window.
+    unredirected: bool,
+    /// Fullscreen window seen by the last check, and since when.
+    fullscreen_candidate: Option<(Window, Instant)>,
+    /// When the next fullscreen check is due.
+    unredirect_due: Option<Instant>,
     selection_owned: bool,
     active: bool,
     /// A frame is waiting to be rendered.
@@ -627,6 +655,17 @@ impl Compositor {
             overlay_acquired: false,
             selection_window: x11rb::NONE,
             redirected: false,
+            unredirect_enabled: !matches!(
+                std::env::var("DWM_UNREDIRECT")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "0" | "false" | "no" | "off"
+            ),
+            unredirected: false,
+            fullscreen_candidate: None,
+            unredirect_due: None,
             selection_owned: false,
             active: false,
             dirty: true,
@@ -1254,6 +1293,131 @@ impl Compositor {
         self.dirty = true;
     }
 
+    /// Ask for a fullscreen check soon. Coalesces bursts of structure events;
+    /// leaving fullscreen is noticed at once because the screen is blank of our
+    /// frames meanwhile.
+    fn schedule_unredirect_check(&mut self) {
+        let delay = if self.unredirected {
+            Duration::ZERO
+        } else {
+            UNREDIRECT_EVAL_DELAY
+        };
+        let due = Instant::now() + delay;
+        if self.unredirect_due.map_or(true, |current| due < current) {
+            self.unredirect_due = Some(due);
+        }
+    }
+
+    /// The topmost viewable window if it is opaque and covers the whole root.
+    fn fullscreen_window(&mut self, conn: &RustConnection) -> Result<Option<Window>> {
+        if self.sync_needed {
+            self.sync_needed = false;
+            self.sync_tree(conn)?;
+        }
+        for &window in self.children.iter().rev() {
+            if window == self.overlay || window == self.selection_window {
+                continue;
+            }
+            let Some(entry) = self.windows.get(&window) else {
+                continue;
+            };
+            let attrs = conn.get_window_attributes(window)?.reply()?;
+            if attrs.class == WindowClass::INPUT_ONLY || attrs.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            // The first viewable window from the top decides: anything above
+            // a fullscreen window would be hidden if we stopped compositing.
+            if entry.depth == 32 {
+                return Ok(None);
+            }
+            let geom = conn.get_geometry(window)?.reply()?;
+            let covers = covers_screen(
+                (geom.x, geom.y),
+                (geom.width, geom.height, geom.border_width),
+                (self.width, self.height),
+            );
+            return Ok(covers.then_some(window));
+        }
+        Ok(None)
+    }
+
+    /// picom's `unredir-if-possible`: step aside for an opaque fullscreen
+    /// window and take the screen back the moment something else appears.
+    fn update_unredirect(&mut self, conn: &RustConnection) -> Result<()> {
+        let Some(due) = self.unredirect_due else {
+            return Ok(());
+        };
+        if Instant::now() < due {
+            return Ok(());
+        }
+        self.unredirect_due = None;
+        match self.fullscreen_window(conn)? {
+            Some(window) if self.unredirected => {
+                self.fullscreen_candidate = Some((window, Instant::now()));
+            }
+            Some(window) => {
+                let since = match self.fullscreen_candidate {
+                    Some((current, since)) if current == window => since,
+                    _ => Instant::now(),
+                };
+                self.fullscreen_candidate = Some((window, since));
+                if since.elapsed() >= UNREDIRECT_HOLD {
+                    self.unredirect(conn)?;
+                } else {
+                    // Look again when the hold time is over.
+                    self.unredirect_due = Some(since + UNREDIRECT_HOLD);
+                }
+            }
+            None => {
+                self.fullscreen_candidate = None;
+                if self.unredirected {
+                    self.redirect_again(conn)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop compositing: hide the overlay and release the redirection. The
+    /// fullscreen window then reaches the display directly and its own Present
+    /// requests page-flip.
+    fn unredirect(&mut self, conn: &RustConnection) -> Result<()> {
+        if self.unredirected || !self.redirected {
+            return Ok(());
+        }
+        conn.unmap_window(self.overlay)?;
+        conn.composite_unredirect_subwindows(self.root, Redirect::MANUAL)?
+            .check()?;
+        self.redirected = false;
+        self.unredirected = true;
+        // Named pixmaps do not survive unredirection.
+        for entry in self.windows.values_mut() {
+            release_surface(conn, entry);
+        }
+        tracing::info!("fullscreen window found; compositing paused so it can page-flip directly");
+        Ok(())
+    }
+
+    /// Resume compositing after the fullscreen window went away or was covered.
+    fn redirect_again(&mut self, conn: &RustConnection) -> Result<()> {
+        if !self.unredirected {
+            return Ok(());
+        }
+        conn.composite_redirect_subwindows(self.root, Redirect::MANUAL)?
+            .check()?;
+        conn.map_window(self.overlay)?;
+        self.redirected = true;
+        self.unredirected = false;
+        self.fullscreen_candidate = None;
+        // Everything on screen changed behind our back; repaint all of it from
+        // freshly named pixmaps.
+        self.sync_needed = true;
+        self.damage_everything();
+        self.dirty = true;
+        tracing::info!("fullscreen window gone; compositing resumed");
+        Ok(())
+    }
+
     /// Hold frames back briefly while the display settles.
     fn settle(&mut self) {
         self.hold_until = Some(Instant::now() + SETTLE_DELAY);
@@ -1289,7 +1453,8 @@ impl Compositor {
         // event, so the loop must not block indefinitely while it is active.
         let resume_check = Some(Instant::now() + RESUME_CHECK_INTERVAL);
         let barrier = self.barrier_pending.map(|_| Instant::now() + BARRIER_RETRY);
-        [self.hold_until, watchdog, resume_check, barrier]
+        let unredirect = self.unredirect_due;
+        [self.hold_until, watchdog, resume_check, barrier, unredirect]
             .into_iter()
             .flatten()
             .min()
@@ -1326,6 +1491,20 @@ impl Compositor {
     pub fn observe(&mut self, conn: &RustConnection, event: &Event) {
         if !self.active {
             return;
+        }
+        if self.unredirect_enabled
+            && matches!(
+                event,
+                Event::MapNotify(_)
+                    | Event::UnmapNotify(_)
+                    | Event::DestroyNotify(_)
+                    | Event::ConfigureNotify(_)
+                    | Event::ReparentNotify(_)
+                    | Event::CirculateNotify(_)
+                    | Event::CreateNotify(_)
+            )
+        {
+            self.schedule_unredirect_check();
         }
         match event {
             Event::DamageNotify(e) => {
@@ -1676,6 +1855,24 @@ impl Compositor {
             }
             self.hold_until = None;
             self.dirty = true;
+        }
+        if self.unredirect_enabled {
+            if let Err(err) = self.update_unredirect(conn) {
+                // Never leave the screen unredirected after a failure.
+                tracing::warn!("fullscreen unredirect failed: {err:#}");
+                self.unredirect_enabled = false;
+                if self.unredirected {
+                    if let Err(err) = self.redirect_again(conn) {
+                        self.fail(conn, &err);
+                        return;
+                    }
+                }
+            }
+            if self.unredirected {
+                // The fullscreen window draws straight to the display.
+                self.dirty = false;
+                return;
+            }
         }
 
         // A frame that never completes must not block every later frame. Only
@@ -2528,6 +2725,18 @@ mod tests {
         );
         // Never negative, even if a clock reads slightly backwards.
         assert_eq!(suspended_between((s(10), s(10)), (s(12), s(11))), s(0));
+    }
+
+    #[test]
+    fn fullscreen_detection_needs_the_whole_screen_covered() {
+        let screen = (1920, 1080);
+        assert!(covers_screen((0, 0), (1920, 1080, 0), screen));
+        // Borders count towards the covered area.
+        assert!(covers_screen((-2, -2), (1916, 1076, 2), screen));
+        // A tiled window leaving the bar strip uncovered is not fullscreen.
+        assert!(!covers_screen((0, 20), (1920, 1060, 0), screen));
+        assert!(!covers_screen((10, 0), (1910, 1080, 0), screen));
+        assert!(!covers_screen((0, 0), (1900, 1080, 0), screen));
     }
 
     #[test]

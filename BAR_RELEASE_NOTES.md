@@ -251,3 +251,5 @@ Validation: static review only (rustfmt applied). Run `cargo clippy` and
 - Tearing: Present requests now use a vblank divisor of 1. With 0, copies ran immediately (mid-scanout); flips were unaffected. The journal reports whether frames are flipped or copied.
 
 - Tearing on Intel: the journal reports a likely flip-stride mismatch; INTEL_TEARING.md and contrib/xorg/*.conf describe server-side options (xf86-video-intel TearFree, PSR/FBC kernel parameters).
+
+- Added picom-style unredirect of an opaque fullscreen window (video and games page-flip directly); disable with DWM_UNREDIRECT=0.

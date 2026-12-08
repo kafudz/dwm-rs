@@ -214,3 +214,20 @@ The journal now says which path the server really takes:
 If tearing remains, send these lines. Server-side, `Option "TearFree"` for the
 modesetting driver exists only in newer X servers; `man modesetting` lists it
 when available.
+
+## Fullscreen windows bypass the compositor (picom's `unredir-if-possible`)
+
+The page-flip path is unreliable for buffers the compositor allocates, but a
+fullscreen application (video player, game, browser fullscreen) allocates its
+own scanout-capable buffers and page-flips them itself, if nothing sits between
+it and the display. While one opaque window covers the whole screen and is the
+topmost viewable window for 0.4 s, the compositor now unmaps its overlay and
+releases the redirection, exactly as picom does. The moment another window
+maps above it, or it leaves fullscreen, compositing resumes and every window is
+repainted from new pixmaps.
+
+* Journal: `fullscreen window found; compositing paused ...` and
+  `fullscreen window gone; compositing resumed`.
+* Disable with `DWM_UNREDIRECT=0` in the environment.
+* Only a window that spans the whole root counts, so on a multi-monitor desktop
+  a window fullscreen on one output is still composited.
