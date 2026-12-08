@@ -924,8 +924,22 @@ impl Compositor {
 
     /// Schedule the follow-up repaints for a window whose size just changed.
     fn begin_settle(&mut self, window: Window) {
-        self.settling
-            .insert(window, (Instant::now() + RESIZE_SETTLE_STEPS[0], 0));
+        let now = Instant::now();
+        let first = now + RESIZE_SETTLE_STEPS[0];
+        match self.settling.get_mut(&window) {
+            Some((due, _step)) => {
+                // Keep the existing repair sequence progressing during a
+                // continuous drag; resetting to step 0 on every motion would
+                // prevent the later Expose step from ever firing. Just make
+                // sure a repair is due soon.
+                if *due > first {
+                    *due = first;
+                }
+            }
+            None => {
+                self.settling.insert(window, (first, 0));
+            }
+        }
     }
 
     /// How long the event loop may sleep before a settle repaint is due.
