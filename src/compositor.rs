@@ -1970,6 +1970,19 @@ pub fn forget_contents_on_resize(conn: &RustConnection, window: Window) -> Resul
     Ok(())
 }
 
+/// Queue Forget bit gravity before a WM-owned ConfigureWindow resize without
+/// synchronously waiting for an X11 round trip. Requests on this connection
+/// are processed in order, so the following ConfigureWindow sees the updated
+/// attribute. This variant is used by interactive resize paths, which may run
+/// at display refresh rate.
+pub fn queue_forget_contents_on_resize(conn: &RustConnection, window: Window) -> Result<()> {
+    conn.change_window_attributes(
+        window,
+        &ChangeWindowAttributesAux::new().bit_gravity(Gravity::BIT_FORGET),
+    )?;
+    Ok(())
+}
+
 /// Prepare a window that was already managed before the compositor started.
 ///
 /// `Wm::new()` scans existing windows before `start_compositor()`, so those

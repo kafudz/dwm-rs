@@ -122,6 +122,11 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
                     }
                     if visible && wm.clients[key].geom != previous {
                         let rect = wm.clients[key].geom;
+                        if rect.w != previous.w || rect.h != previous.h {
+                            // Re-arm Forget gravity after the client has had a
+                            // chance to change its own bit-gravity since manage.
+                            wm.prepare_client_resize(e.window);
+                        }
                         wm.conn
                             .configure_window(
                                 wm.clients[key].window,

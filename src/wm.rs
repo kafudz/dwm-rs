@@ -48,6 +48,17 @@ const fn opaque_border(color: u32) -> u32 {
     color | 0xff00_0000
 }
 
+/// Whether a ConfigureWindow request changes the window's backing-surface
+/// geometry. Position-only moves do not require resetting bit gravity.
+fn client_geometry_requires_forget(
+    old: Rect,
+    old_border: u16,
+    new: Rect,
+    new_border: u16,
+) -> bool {
+    old.w != new.w || old.h != new.h || old_border != new_border
+}
+
 /// Maximum frequency for mouse-driven X11 geometry updates. A 60 Hz cap is a
 /// good default for ordinary displays; higher polling-rate mice still get
 /// their newest queued position, but do not force hundreds of configure/flush
@@ -1741,45 +1752,80 @@ impl Wm {
         self.arrange(idx);
     }
 
+    /// Re-arm Forget bit gravity immediately before a WM-owned size/border
+    /// change. Some toolkits change bit-gravity after the window is managed;
+    /// setting it only in `manage()` is therefore not sufficient to prevent
+    /// the X server from copying stale pixels during a later resize.
+    pub(crate) fn prepare_client_resize(&self, window: Window) {
+        if !self.config.compositor {
+            return;
+        }
+        if let Err(error) =
+            crate::compositor::queue_forget_contents_on_resize(&self.conn, window)
+        {
+            tracing::debug!(
+                window = window,
+                error = %error,
+                "could not queue Forget bit gravity before client resize"
+            );
+        }
+    }
+
     pub fn toggle_floating(&mut self) {
         let Some(key) = self.focused_client() else {
             return;
         };
-        if self.clients[key].is_fullscreen {
+        let Some(client) = self.clients.get(key) else {
+            return;
+        };
+        if client.is_fullscreen {
             return;
         }
-        let mon_idx = self.clients[key].monitor;
-        let is_fixed = self.clients[key].is_fixed;
-        let floating_geom = self.clients[key].floating_geom;
-        let client = &mut self.clients[key];
-        client.is_floating = !client.is_floating || is_fixed;
-        if client.is_floating {
+
+        let mon_idx = client.monitor;
+        let is_fixed = client.is_fixed;
+        let will_float = !client.is_floating || is_fixed;
+        let floating_geom = client.floating_geom;
+        let old_geom = client.geom;
+        let window = client.window;
+        let bw = client.border_width;
+
+        if will_float {
             let Some(area) = self.monitors.get(mon_idx).map(|m| m.geometry) else {
                 return;
             };
             // Restore the size from before tiling instead of floating the
             // tiled rectangle, then centre that original window.
-            client.geom.w = floating_geom.w.max(1);
-            client.geom.h = floating_geom.h.max(1);
-            client.geom.x = (area.x + (area.w as i32 - client.geom.w as i32) / 2).max(area.x);
-            client.geom.y = (area.y + (area.h as i32 - client.geom.h as i32) / 2).max(area.y);
-            client.remember_floating_geom();
+            let mut geom = floating_geom;
+            geom.w = geom.w.max(1);
+            geom.h = geom.h.max(1);
+            geom.x = (area.x + (area.w as i32 - geom.w as i32) / 2).max(area.x);
+            geom.y = (area.y + (area.h as i32 - geom.h as i32) / 2).max(area.y);
+
+            if client_geometry_requires_forget(old_geom, bw, geom, bw) {
+                self.prepare_client_resize(window);
+            }
+            if let Some(client) = self.clients.get_mut(key) {
+                client.is_floating = true;
+                client.geom = geom;
+                client.remember_floating_geom();
+            }
             // `arrange` skips floating clients, so push the restored geometry
-            // to the X window here (upstream calls `resize()`); otherwise the
-            // window stays at its tiled rectangle while `geom` says otherwise.
-            let (window, g, bw) = (client.window, client.geom, client.border_width);
+            // to the X window here (upstream calls `resize()`).
             self.conn
                 .configure_window(
                     window,
                     &ConfigureWindowAux::new()
-                        .x(g.x)
-                        .y(g.y)
-                        .width(g.w)
-                        .height(g.h)
+                        .x(geom.x)
+                        .y(geom.y)
+                        .width(geom.w)
+                        .height(geom.h)
                         .border_width(bw as u32),
                 )
                 .ok();
             self.send_configure_notify(key);
+        } else if let Some(client) = self.clients.get_mut(key) {
+            client.is_floating = false;
         }
         self.arrange(mon_idx);
     }
@@ -1801,6 +1847,9 @@ impl Wm {
         };
         let old = (client.geom, client.is_floating, client.border_width);
         if enabled {
+            if client_geometry_requires_forget(old.0, old.2, area, 0) {
+                self.prepare_client_resize(window);
+            }
             self.write_net_wm_state(window, &[self.atoms.net_wm_state_fullscreen]);
             let client = &mut self.clients[key];
             client.is_fullscreen = true;
@@ -1828,6 +1877,9 @@ impl Wm {
         let restore = self.clients[key].restore_geom.take().unwrap_or(old.0);
         let floating = self.clients[key].restore_floating;
         let border = self.clients[key].restore_border;
+        if client_geometry_requires_forget(old.0, old.2, restore, border) {
+            self.prepare_client_resize(window);
+        }
         let client = &mut self.clients[key];
         client.is_fullscreen = false;
         client.is_floating = floating;
@@ -1869,21 +1921,34 @@ impl Wm {
         };
         let rects = layout::arrange(&ctx);
         for (key, rect) in rects {
+            let Some(client) = self.clients.get(key) else {
+                continue;
+            };
+            if client.geom == rect && client.border_width == self.config.border_px {
+                continue;
+            }
+            let window = client.window;
+            let size_or_border_changed = client_geometry_requires_forget(
+                client.geom,
+                client.border_width,
+                rect,
+                self.config.border_px,
+            );
+            if size_or_border_changed {
+                self.prepare_client_resize(window);
+            }
+            self.conn
+                .configure_window(
+                    window,
+                    &ConfigureWindowAux::new()
+                        .x(rect.x)
+                        .y(rect.y)
+                        .width(rect.w)
+                        .height(rect.h)
+                        .border_width(self.config.border_px as u32),
+                )
+                .ok();
             if let Some(client) = self.clients.get_mut(key) {
-                if client.geom == rect && client.border_width == self.config.border_px {
-                    continue;
-                }
-                self.conn
-                    .configure_window(
-                        client.window,
-                        &ConfigureWindowAux::new()
-                            .x(rect.x)
-                            .y(rect.y)
-                            .width(rect.w)
-                            .height(rect.h)
-                            .border_width(self.config.border_px as u32),
-                    )
-                    .ok();
                 client.geom = rect;
                 client.border_width = self.config.border_px;
             }
@@ -1902,23 +1967,30 @@ impl Wm {
             .collect();
         let area = self.monitors[mon_idx].full_geometry;
         for key in fullscreens {
-            if let Some(c) = self.clients.get_mut(key) {
-                if c.geom == area && c.border_width == 0 {
-                    continue;
-                }
-                self.conn
-                    .configure_window(
-                        c.window,
-                        &ConfigureWindowAux::new()
-                            .x(area.x)
-                            .y(area.y)
-                            .width(area.w)
-                            .height(area.h)
-                            .border_width(0),
-                    )
-                    .ok();
-                c.geom = area;
-                c.border_width = 0;
+            let Some(client) = self.clients.get(key) else {
+                continue;
+            };
+            if client.geom == area && client.border_width == 0 {
+                continue;
+            }
+            let window = client.window;
+            if client_geometry_requires_forget(client.geom, client.border_width, area, 0) {
+                self.prepare_client_resize(window);
+            }
+            self.conn
+                .configure_window(
+                    window,
+                    &ConfigureWindowAux::new()
+                        .x(area.x)
+                        .y(area.y)
+                        .width(area.w)
+                        .height(area.h)
+                        .border_width(0),
+                )
+                .ok();
+            if let Some(client) = self.clients.get_mut(key) {
+                client.geom = area;
+                client.border_width = 0;
             }
         }
 
@@ -3633,6 +3705,9 @@ impl Wm {
             let ready =
                 !compositor_active || self.compositor.as_ref().is_some_and(Compositor::ready);
             if ready && desired != applied {
+                if desired.0 != applied.0 || desired.1 != applied.1 {
+                    self.prepare_client_resize(win);
+                }
                 self.conn
                     .configure_window(
                         win,
@@ -3667,6 +3742,9 @@ impl Wm {
         if let Some(client) = self.clients.get(key) {
             let desired = (client.geom.w, client.geom.h);
             if desired != applied {
+                if desired.0 != applied.0 || desired.1 != applied.1 {
+                    self.prepare_client_resize(win);
+                }
                 self.conn
                     .configure_window(
                         win,
@@ -3856,8 +3934,8 @@ fn normalize_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
 #[cfg(test)]
 mod tests {
     use super::{
-        mouse_frame_interval, next_layout_kind, normalize_rects, opaque_border,
-        strip_deleted_suffix, toggle_gap_layout,
+        client_geometry_requires_forget, mouse_frame_interval, next_layout_kind, normalize_rects,
+        opaque_border, strip_deleted_suffix, toggle_gap_layout,
     };
     use crate::layout::LayoutKind;
     use crate::util::Rect;
@@ -3878,6 +3956,24 @@ mod tests {
             mouse_frame_interval(u32::MAX),
             Duration::from_nanos(1_000_000_000 / 240)
         );
+    }
+
+    #[test]
+    fn bit_gravity_is_rearmed_for_size_or_border_changes_not_moves() {
+        let old = Rect::new(10, 20, 640, 480);
+        assert!(!client_geometry_requires_forget(
+            old,
+            1,
+            Rect::new(30, 40, 640, 480),
+            1,
+        ));
+        assert!(client_geometry_requires_forget(
+            old,
+            1,
+            Rect::new(10, 20, 800, 480),
+            1,
+        ));
+        assert!(client_geometry_requires_forget(old, 1, old, 0));
     }
 
     #[test]
