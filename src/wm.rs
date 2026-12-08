@@ -38,18 +38,30 @@ use crate::util::{effective_status_width, resolve_status_text, Rect, NUM_TAGS, T
 /// The X11 socket is polled by the kernel, so this timeout does not spin a CPU.
 const CHILD_CLEANUP_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Delay between attempts to rebuild the compositor after it failed.
-///
-/// Deep sleep invalidates the overlay, the Present event context and the
-/// compositor selection. The compositor reports that through
-/// `needs_restart()`; without a retry the session stayed on direct rendering
-/// (tearing) until dwm-rs was restarted by hand. The delay keeps a driver that
-/// is still coming back from being hammered.
-const COMPOSITOR_RETRY: Duration = Duration::from_millis(500);
-
 /// Floor for a poll timeout. A deadline that has already passed must still
 /// yield to the kernel rather than turn the loop into a busy spin.
 const MIN_POLL_WAIT: Duration = Duration::from_millis(1);
+
+/// Backoff between attempts to rebuild the compositor after it failed.
+///
+/// Deep sleep invalidates the overlay, the Present event context, the damage
+/// objects and the selection ownership. The compositor reports that through
+/// `needs_restart()`; without acting on it the session stayed on direct
+/// rendering (tearing) until dwm-rs was restarted by hand. The backoff keeps a
+/// driver that is still coming back — or another compositor that owns the
+/// screen — from being hammered.
+const COMPOSITOR_RETRY: [Duration; 5] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
+
+fn compositor_backoff(attempts: u8) -> Duration {
+    let index = usize::from(attempts.saturating_sub(1)).min(COMPOSITOR_RETRY.len() - 1);
+    COMPOSITOR_RETRY[index]
+}
 
 /// Convert a `Duration` to the `Timespec` rustix's `poll` expects.
 fn timespec_from_duration(value: Duration) -> Timespec {
@@ -80,7 +92,10 @@ fn mouse_frame_interval(refresh_rate: u32) -> Duration {
 }
 
 /// Keep interactive geometry updates on a steady cadence without adding a full
-/// frame of latency after every pointer event.
+/// frame of latency after every pointer event. The previous unconditional
+/// sleep was added after blocking for the next X event, so event wait time
+/// and the sleep accumulated (for example, a 10 ms event wait plus a 16 ms
+/// sleep produced an irregular ~38 Hz drag).
 fn pace_mouse_frame(interval: Option<Duration>, last_frame: &mut Instant) {
     if let Some(interval) = interval {
         if let Some(remaining) = interval.checked_sub(last_frame.elapsed()) {
@@ -118,6 +133,8 @@ fn caps_lock_active(conn: &RustConnection) -> Option<bool> {
 /// `XkbStateNotify` is delivered directly to clients that select it.
 fn watch_caps_lock(conn: &RustConnection) -> bool {
     use x11rb::protocol::xkb;
+    // The extension must be initialised before event selection is honoured;
+    // without this the server accepts the request but sends no notifications.
     if !xkb::use_extension(conn, 1, 0)
         .ok()
         .and_then(|cookie| cookie.reply().ok())
@@ -188,6 +205,8 @@ pub struct Wm {
     pub compositor: Option<Compositor>,
     /// Earliest instant to try building the compositor again after a failure.
     compositor_retry_at: Option<Instant>,
+    /// Consecutive failed build attempts, for the backoff.
+    compositor_attempts: u8,
     pub systray: Option<Systray>,
     pub wm_check: Window,
     pub running: bool,
@@ -198,20 +217,26 @@ pub struct Wm {
     popup_child: Option<(PopupKind, Child)>,
     /// Bar icon that opened the active popup, and the monitor it sits on.
     active_popup: Option<(usize, PopupAnchor)>,
-    /// Events that arrived while a pointer grab was active.
+    /// Events that arrived while a pointer grab was active. The nested grab
+    /// loop consumes motion/release events and defers everything else so the
+    /// main dispatch loop still sees it.
     deferred_events: VecDeque<Event>,
     /// A root-window click grab is installed while a dismissible popup is
     /// mapped, so a click outside it can close it.
     popup_grab: bool,
-    /// True while adopting windows that already existed at startup.
+    /// True while adopting windows that already existed at startup (a
+    /// restart): they keep their workspace and position.
     restoring: bool,
-    /// Formatted local time drawn in the available clock slot of every bar.
+    /// Formatted local time drawn in the available clock slot of every bar;
+    /// refreshed once a minute by [`Wm::update_clock`].
     pub clock_text: String,
     /// Mirrors the server's XKB Caps Lock state for the bar indicator.
     caps_lock: bool,
-    /// Network/volume/power labels drawn in the right-side controls.
+    /// Network/volume/power labels drawn in the right-side controls, left of
+    /// the external status area; published by the ticker thread, empty until
+    /// the first poll.
     pub network_text: String,
-    /// Raw ticker property, retained to detect updates.
+    /// Raw ticker property, retained to detect updates and support older WMs.
     system_text: String,
     /// Structured module values used by the native bar renderer and hit tester.
     system_modules: Vec<ModuleValue>,
@@ -219,8 +244,9 @@ pub struct Wm {
 
 impl Wm {
     pub fn new(config: &'static Config) -> Result<Self> {
-        // Adopt inherited children before anything is spawned, so a restart
-        // does not leave the previous image's programs unwaited.
+        // Adopt inherited children before anything is spawned, so an
+        // exec-style restart does not leave the previous image's programs
+        // unwaited, and start the stall watchdog before the first frame.
         crate::children::adopt_inherited_children();
         crate::watchdog::start();
 
@@ -239,6 +265,8 @@ impl Wm {
             screen.height_in_pixels as u32,
         );
 
+        // WM selection handshake: claiming SUBSTRUCTURE_REDIRECT fails if
+        // another WM already owns it.
         conn.change_window_attributes(
             root,
             &ChangeWindowAttributesAux::new().event_mask(
@@ -254,6 +282,10 @@ impl Wm {
         .map_err(|_| anyhow!("another window manager is already running"))?;
 
         let atoms = Atoms::new(&conn)?;
+        // Keep the last published label sequence visible immediately on a WM
+        // restart. The status ticker republishes it shortly afterwards, but
+        // the bar must not start with an empty (and therefore unclickable)
+        // status region while that background connection is starting.
         let initial_network_text = atoms
             .get_text_opt(&conn, root, atoms.network_status)
             .unwrap_or_default();
@@ -261,6 +293,9 @@ impl Wm {
             .get_text_opt(&conn, root, atoms.system_status)
             .unwrap_or_default();
 
+        // Upstream `setup()` gives the root window a left_ptr cursor; without
+        // one the pointer can be invisible. The core "cursor" font needs no
+        // extra crate features or theme files.
         set_root_cursor(&conn, root);
 
         let wm_check = conn.generate_id()?;
@@ -280,6 +315,7 @@ impl Wm {
                 .event_mask(EventMask::STRUCTURE_NOTIFY),
         )?;
 
+        // Same order and membership as upstream's `netatom[NetLast]` array.
         let supported = [
             atoms.net_supported,
             atoms.net_wm_name,
@@ -335,9 +371,13 @@ impl Wm {
             keymap.keysyms.clone(),
         );
 
+        // Initialise XKB before querying its state so the first bar draw is
+        // already correct, then subscribe to later lock-modifier changes.
         let _ = watch_caps_lock(&conn);
         let caps_lock = caps_lock_active(&conn).unwrap_or(false);
 
+        // Probe once at startup. RandR is optional: a missing or broken
+        // extension must never keep the WM from starting.
         let randr = cfg!(feature = "multi-monitor")
             && conn
                 .query_extension(b"RANDR")
@@ -368,6 +408,7 @@ impl Wm {
             keymap,
             compositor: None,
             compositor_retry_at: None,
+            compositor_attempts: 0,
             systray: None,
             wm_check,
             running: true,
@@ -400,6 +441,8 @@ impl Wm {
                 RandrNotifyMask::SCREEN_CHANGE | RandrNotifyMask::CRTC_CHANGE,
             );
         }
+        // Read what the previous process recorded before `update_geometry`
+        // overwrites it with the defaults.
         let saved_tags = wm
             .atoms
             .get_u32(&wm.conn, wm.root, wm.atoms.dwm_selected_tags);
@@ -420,6 +463,8 @@ impl Wm {
 
         wm.start_compositor();
         if wm.compositor.is_some() {
+            // The bar was painted before redirection. Repaint it into the
+            // redirected storage and show the first complete frame.
             wm.draw_all_bars();
             wm.present_compositor();
             wm.conn.flush()?;
@@ -431,7 +476,7 @@ impl Wm {
 
     /// Start the built-in compositor when it is enabled and the server
     /// supports it. Failure leaves the normal direct-rendering path intact
-    /// and schedules a retry.
+    /// and schedules a retry with backoff.
     fn start_compositor(&mut self) {
         if !self.config.compositor || self.compositor.is_some() {
             return;
@@ -441,11 +486,17 @@ impl Wm {
                 crate::present::set_compositor_active(true);
                 self.compositor = Some(compositor);
                 self.compositor_retry_at = None;
+                self.compositor_attempts = 0;
                 tracing::info!("built-in compositor enabled");
             }
             Err(err) => {
-                tracing::warn!("built-in compositor unavailable: {err:#}");
-                self.compositor_retry_at = Some(Instant::now() + COMPOSITOR_RETRY);
+                self.compositor_attempts = self.compositor_attempts.saturating_add(1);
+                let delay = compositor_backoff(self.compositor_attempts);
+                self.compositor_retry_at = Some(Instant::now() + delay);
+                tracing::warn!(
+                    "built-in compositor unavailable: {err:#}; retrying in {:.1}s",
+                    delay.as_secs_f32()
+                );
             }
         }
     }
@@ -460,8 +511,8 @@ impl Wm {
     /// Drive the compositor, and bring it back when it reports a failure.
     ///
     /// `Compositor::check_for_resume` tears the compositor down after deep
-    /// sleep and sets `needs_restart()`. Nothing else acted on that flag, so
-    /// the session stayed on direct rendering — the reported "compositor not
+    /// sleep and sets `needs_restart()`. Nothing acted on that flag, so the
+    /// session stayed on direct rendering — the reported "compositor not
     /// active after deep sleep". Recovery is completed here.
     fn present_compositor(&mut self) {
         let mut failed = false;
@@ -472,7 +523,9 @@ impl Wm {
         if failed {
             tracing::info!("compositor reported a failure; scheduling a rebuild");
             self.stop_compositor();
-            self.compositor_retry_at = Some(Instant::now() + COMPOSITOR_RETRY);
+            self.compositor_attempts = self.compositor_attempts.saturating_add(1);
+            self.compositor_retry_at =
+                Some(Instant::now() + compositor_backoff(self.compositor_attempts));
         }
 
         if self.compositor.is_none()
@@ -520,6 +573,9 @@ impl Wm {
         self.place_bar_windows()
     }
 
+    /// Create/configure and map/unmap bar windows from each monitor's current
+    /// `showbar` state. Geometry is derived from `full_geometry`, so repeated
+    /// calls are idempotent.
     fn place_bar_windows(&mut self) -> Result<()> {
         let bar_height = self.bar.height;
         for mon in &mut self.monitors {
@@ -560,6 +616,9 @@ impl Wm {
     }
 
     fn grab_keys(&mut self) -> Result<()> {
+        // Clear previous grabs so MappingNotify can safely re-grab. Button
+        // grabs matter too: a stale root ANY/ANY grab can preempt every
+        // client's click-to-focus grab after an exec-style restart.
         self.conn.ungrab_key(0u8, self.root, ModMask::ANY)?;
         self.conn
             .ungrab_button(ButtonIndex::ANY, self.root, ModMask::ANY)?;
@@ -591,6 +650,9 @@ impl Wm {
         self.conn
             .ungrab_button(ButtonIndex::ANY, client.window, ModMask::ANY)?;
         if !focused {
+            // Click-to-focus, as upstream `grabbuttons()`: freeze the pointer
+            // on any click in an unfocused client; the button handler focuses
+            // it and replays the click to the application.
             self.conn.grab_button(
                 false,
                 client.window,
@@ -710,6 +772,8 @@ impl Wm {
         }
     }
 
+    /// Check the popup at each event-loop wake-up. During idle periods the
+    /// timed X11 descriptor poll bounds detection latency to 250 ms.
     fn poll_popup_child(&mut self) {
         let Some((_, child)) = self.popup_child.as_mut() else {
             return;
@@ -734,10 +798,18 @@ impl Wm {
     }
 
     /// Hand a launched program to its own reaper thread.
+    ///
+    /// One waiter per application means the exit is collected the instant the
+    /// kernel reports it, without a shared polling loop and without any chance
+    /// of the reaper falling behind or of two reapers competing for the same
+    /// exit status.
     fn track_child(child: Child) {
         crate::children::reap(child);
     }
 
+    /// Terminate the active built-in popup and wait for it to release its X11
+    /// connection. This prevents overlapping popup children from fighting for
+    /// the global keyboard/pointer grabs and also makes restart/quit reliable.
     fn stop_popup_child(&mut self) {
         if let Some((_, mut child)) = self.popup_child.take() {
             match child.try_wait() {
@@ -789,6 +861,12 @@ impl Wm {
         Ok(())
     }
 
+    /// Update `_NET_WM_DESKTOP` for a single client after its tags changed.
+    ///
+    /// This used to be done for every client from [`Self::update_client_list`],
+    /// which is also called on focus changes: switching focus then wrote one
+    /// property per window for no reason. The value is only meaningful when the
+    /// tag assignment actually moves.
     pub(crate) fn update_client_desktop(&self, key: usize) {
         let Some(client) = self.clients.get(key) else {
             return;
@@ -863,6 +941,10 @@ impl Wm {
         self.focused.filter(|&k| self.clients.contains(k))
     }
 
+    /// Add a client at the end of the tiling order, so windows appear in the
+    /// order they were opened: the clockwise layout puts the first one on
+    /// the left, the second to its right, and so on. It still goes on top of the
+    /// focus stack.
     pub(crate) fn attach_client(&mut self, key: usize, mon_idx: usize) {
         let Some(mon) = self.monitors.get_mut(mon_idx) else {
             return;
@@ -900,6 +982,7 @@ impl Wm {
             rules::RuleResult::default()
         };
 
+        // Transient windows inherit the tag and monitor of their parent.
         let trans = self
             .atoms
             .get_first_u32(&self.conn, window, self.atoms.wm_transient_for);
@@ -919,6 +1002,8 @@ impl Wm {
             };
             let mon_idx = result.monitor.unwrap_or(default_monitor).min(last);
             let rule_tags = result.tags & TAGMASK;
+            // After a restart the workspace dwm recorded in `_NET_WM_DESKTOP`
+            // wins over the rules, so a window moved by hand stays where it is.
             let saved_tags = if self.restoring {
                 self.atoms
                     .get_first_u32(&self.conn, window, self.atoms.net_wm_desktop)
@@ -950,6 +1035,8 @@ impl Wm {
             if rect.y + rect.h as i32 > area.y + area.h as i32 {
                 rect.y = (area.y + area.h as i32 - rect.h as i32).max(area.y);
             }
+            // A window left hidden off-screen by a crashed dwm would stay
+            // unreachable; pull it back to the monitor's left edge.
             if self.restoring && rect.x + rect.w as i32 <= area.x {
                 rect.x = area.x;
             }
@@ -977,6 +1064,9 @@ impl Wm {
         let is_fixed = client.is_fixed;
         client.is_floating |= is_fixed;
 
+        // The client is tracked from this point on. Later X requests report
+        // errors instead of returning early, because a half-managed entry in
+        // the slab (and its reverse index) would otherwise leak forever.
         if let Err(err) = self.conn.change_window_attributes(
             window,
             &ChangeWindowAttributesAux::new().event_mask(
@@ -1012,6 +1102,8 @@ impl Wm {
         }
         self.update_window_type(key);
         self.update_wm_hints(key);
+        // `update_wm_hints` derives never_focus purely from WM_HINTS; a dock
+        // that advertises input=True must still never take keyboard focus.
         if is_dock {
             if let Some(c) = self.clients.get_mut(key) {
                 c.never_focus = true;
@@ -1034,6 +1126,7 @@ impl Wm {
             }
         }
 
+        // Tiling will overwrite `geom`; keep the mapped size for floating mode.
         self.clients[key].remember_floating_geom();
 
         match self.conn.map_window(window) {
@@ -1061,6 +1154,8 @@ impl Wm {
         let Some(key) = self.client_key(window) else {
             return;
         };
+        // Must be computed before the slab entry goes away, otherwise focus
+        // stays on a dead window after every close.
         let was_focused = self.focused == Some(key);
         self.client_index.remove(&window);
         let client = self.clients.remove(key);
@@ -1080,6 +1175,9 @@ impl Wm {
         let _ = self.update_focus();
     }
 
+    /// Replace a client's `_NET_WM_STATE` with the given ATOM list, using the
+    /// correct property type. Upstream keeps this list to one state at a time
+    /// (`_NET_WM_STATE_FULLSCREEN` or `_NET_WM_STATE_DEMANDS_ATTENTION`).
     fn write_net_wm_state(&self, window: Window, states: &[u32]) {
         if states.is_empty() {
             self.atoms
@@ -1092,6 +1190,8 @@ impl Wm {
         }
     }
 
+    /// Port of upstream `updatewindowtype()`: fullscreen and dialog hints are
+    /// applied when a client is managed or changes `_NET_WM_WINDOW_TYPE`.
     pub(crate) fn update_window_type(&mut self, key: usize) {
         let Some(client) = self.clients.get(key) else {
             return;
@@ -1115,6 +1215,7 @@ impl Wm {
         }
     }
 
+    /// Port of upstream `updatewmhints()`: urgency and keyboard-input hints.
     pub(crate) fn update_wm_hints(&mut self, key: usize) {
         let Some(client) = self.clients.get(key) else {
             return;
@@ -1131,6 +1232,8 @@ impl Wm {
         let urgent = flags & URGENCY_HINT != 0;
         let mut clear_focused_urgency = false;
         if is_focused && urgent {
+            // Upstream clears the hint in the property but leaves the
+            // in-memory urgency bit alone for the selected client.
             values[0] &= !URGENCY_HINT;
             clear_focused_urgency = true;
         }
@@ -1154,6 +1257,9 @@ impl Wm {
         }
     }
 
+    /// Port of upstream `seturgent()`: urgency lives in `WM_HINTS`, not in
+    /// `_NET_WM_STATE`. The latter is reserved for the fullscreen property this
+    /// fork replaces wholesale.
     pub fn set_urgent(&mut self, key: usize, urgent: bool) {
         let Some(client) = self.clients.get_mut(key) else {
             return;
@@ -1187,6 +1293,9 @@ impl Wm {
 
     // --------------------------------------------------------------- focus
 
+    /// Port of upstream `focus()`. A hidden client falls back to the first
+    /// visible one on its monitor; `never_focus` clients are still selected,
+    /// raised and recorded in `_NET_ACTIVE_WINDOW`, but never take X input.
     pub fn focus(&mut self, key: usize) {
         let mut key = key;
         let Some(mon_idx) = self.clients.get(key).map(|c| c.monitor) else {
@@ -1210,6 +1319,10 @@ impl Wm {
             key = visible;
         }
 
+        // The previous focus is explicit, not inferred from the stack. During
+        // `scan()` and tag switches the stack has already changed before this
+        // call; deriving it from the stack left visible clients without their
+        // click-to-focus grab.
         let previous_key = self.focused.filter(|&k| k != key && self.clients.contains(k));
         let previous = previous_key.and_then(|k| self.clients.get(k).map(|c| c.window));
         let (window, never_focus, was_urgent) = match self.clients.get(key) {
@@ -1231,6 +1344,7 @@ impl Wm {
             }
         }
         if let Some(pk) = previous_key {
+            // Upstream `unfocus()`: the old client goes back to click-to-focus.
             self.grab_buttons(pk, false).ok();
         }
 
@@ -1262,6 +1376,8 @@ impl Wm {
         self.grab_buttons(key, true).ok();
         self.focused = Some(key);
 
+        // Upstream's `setfocus()` always sends WM_TAKE_FOCUS, even to clients
+        // that declined keyboard input.
         let event = crate::systray::client_message_bytes(
             window,
             self.atoms.wm_protocols,
@@ -1279,6 +1395,8 @@ impl Wm {
         self.draw_all_bars();
     }
 
+    /// Upstream `focusstack()`: walk `m->clients` (tiling order), not the
+    /// focus stack, and skip hidden clients.
     pub fn focus_stack(&mut self, dir: i32) {
         let idx = self.focused_monitor;
         let Some(mon) = self.monitors.get(idx) else {
@@ -1312,6 +1430,8 @@ impl Wm {
                 target = order.iter().copied().find(|&k| visible(k));
             }
         } else {
+            // Last visible client before the selection; if none, the last
+            // visible client at or after it (upstream wraps this way).
             for &k in order.iter().take(pos) {
                 if visible(k) {
                     target = Some(k);
@@ -1344,6 +1464,8 @@ impl Wm {
         if let Some(k) = next {
             self.focus(k);
         } else {
+            // Upstream `focus(NULL)` deletes the active-window property and
+            // restores the click grab on the client that just lost focus.
             if let Some(k) = self.focused.take().filter(|&k| self.clients.contains(k)) {
                 let window = self.clients.get(k).map(|c| c.window);
                 if let Some(window) = window {
@@ -1394,6 +1516,7 @@ impl Wm {
         let new = (old as i32 + dir).rem_euclid(n) as usize;
         self.monitors[old].detach(key);
         self.clients[key].monitor = new;
+        // Upstream `sendmon()` adopts the destination monitor's active tags.
         self.clients[key].tags = self.monitors[new].selected_tags;
         self.attach_client(key, new);
         self.update_client_desktop(key);
@@ -1405,6 +1528,8 @@ impl Wm {
 
     // ---------------------------------------------------------------- tags
 
+    /// Upstream `view()`: switch the active tag slot, writing a new tag set
+    /// only when the requested mask is non-zero.
     pub fn view(&mut self, mask: u32) {
         let idx = self.focused_monitor;
         let mask = mask & TAGMASK;
@@ -1412,6 +1537,8 @@ impl Wm {
         if mask == old {
             return;
         }
+        // The calendar/network popups belong to the workspace they were opened
+        // on; leaving it must not carry them along.
         self.close_popups();
         let mon = &mut self.monitors[idx];
         mon.selected_tagset ^= 1;
@@ -1426,8 +1553,12 @@ impl Wm {
         self.draw_all_bars();
     }
 
+    /// Load the layout, master count/size and bar visibility of the workspace
+    /// that just became active, so every workspace behaves individually.
     fn apply_tag_settings(&mut self, idx: usize) {
         let bar_changed = self.monitors[idx].switch_tag_settings();
+        // Work area depends on the restored bar state even when visibility did
+        // not change, but bar/tray X work only matters when it actually did.
         let bar_height = self.bar.height;
         self.monitors[idx].sync_geometry(bar_height, self.config.top_bar);
         if !bar_changed {
@@ -1437,6 +1568,8 @@ impl Wm {
         self.refresh_systray().ok();
     }
 
+    /// Upstream `toggleview()`: mutate only the active slot; a zero result is
+    /// ignored so the user can never land on an empty tag set.
     pub fn toggle_view(&mut self, mask: u32) {
         let idx = self.focused_monitor;
         let mask = mask & TAGMASK;
@@ -1460,6 +1593,8 @@ impl Wm {
         let Some(key) = self.focused_client() else {
             return;
         };
+        // Upstream ignores an empty tag mask; applying it would hide the
+        // client on every tag with no way to bring it back.
         if mask & TAGMASK == 0 {
             return;
         }
@@ -1475,6 +1610,8 @@ impl Wm {
         let Some(key) = self.focused_client() else {
             return;
         };
+        // Upstream `toggletag()` ignores a result of 0: an untagged client is
+        // invisible on every tag with no way to bring it back.
         let new = self.clients[key].tags ^ (mask & TAGMASK);
         if new == 0 {
             return;
@@ -1554,6 +1691,8 @@ impl Wm {
         if tiled.first() == Some(&key) && tiled.len() == 1 {
             return;
         }
+        // Upstream `pop()`: move the focused client to the head of the
+        // tiling order, making it the master window.
         let mon = &mut self.monitors[idx];
         mon.clients.retain(|&k| k != key);
         mon.clients.insert(0, key);
@@ -1576,11 +1715,16 @@ impl Wm {
             let Some(area) = self.monitors.get(mon_idx).map(|m| m.geometry) else {
                 return;
             };
+            // Restore the size from before tiling instead of floating the
+            // tiled rectangle, then centre that original window.
             client.geom.w = floating_geom.w.max(1);
             client.geom.h = floating_geom.h.max(1);
             client.geom.x = (area.x + (area.w as i32 - client.geom.w as i32) / 2).max(area.x);
             client.geom.y = (area.y + (area.h as i32 - client.geom.h as i32) / 2).max(area.y);
             client.remember_floating_geom();
+            // `arrange` skips floating clients, so push the restored geometry
+            // to the X window here (upstream calls `resize()`); otherwise the
+            // window stays at its tiled rectangle while `geom` says otherwise.
             let (window, g, bw) = (client.window, client.geom, client.border_width);
             self.conn
                 .configure_window(
@@ -1598,6 +1742,9 @@ impl Wm {
         self.arrange(mon_idx);
     }
 
+    /// Port of upstream `setfullscreen()`. Entering fullscreen saves the
+    /// floating/border state and resizes and raises the client; leaving it
+    /// restores that state and rearranges the monitor.
     pub fn set_fullscreen(&mut self, key: usize, enabled: bool) {
         let Some(client) = self.clients.get(key) else {
             return;
@@ -1606,6 +1753,7 @@ impl Wm {
             return;
         }
         let (window, mon_idx) = (client.window, client.monitor);
+        // Fullscreen covers the whole output, including the bar area.
         let Some(area) = self.monitors.get(mon_idx).map(|m| m.full_geometry) else {
             return;
         };
@@ -1699,6 +1847,7 @@ impl Wm {
             }
         }
 
+        // Fullscreen clients override any layout geometry, covering the bar.
         let fullscreens: Vec<usize> = self.monitors[mon_idx]
             .stack
             .iter()
@@ -1736,6 +1885,8 @@ impl Wm {
         self.draw_bar(mon_idx);
     }
 
+    /// Port of upstream `restack()`: keep tiled clients below the bar in focus
+    /// order, and raise a floating selection above everything else.
     pub(crate) fn restack(&mut self, mon_idx: usize) {
         let Some(mon) = self.monitors.get(mon_idx) else {
             return;
@@ -1796,6 +1947,8 @@ impl Wm {
         self.monitors[mon_idx].restack_applied = Some(signature);
     }
 
+    /// Send the synthetic `ConfigureNotify` upstream uses to tell a tiled or
+    /// border-changed client about the geometry dwm assigned it.
     pub(crate) fn send_configure_notify(&self, key: usize) {
         let Some(client) = self.clients.get(key) else {
             return;
@@ -1818,6 +1971,8 @@ impl Wm {
             .ok();
     }
 
+    /// Upstream's `showhide()` moves hidden clients off-screen instead of
+    /// unmapping them, so tag switches do not generate UnmapNotify events.
     fn show_hide(&mut self, mon_idx: usize) {
         let Some(mon) = self.monitors.get(mon_idx) else {
             return;
@@ -1850,6 +2005,8 @@ impl Wm {
             } else if let Some(client) = self.clients.get(key) {
                 if !client.offscreen {
                     let (window, geom) = (client.window, client.geom);
+                    // Include the border and clamp to >= 1: `-2 * 0 == 0` left
+                    // "hidden" zero-width windows visible at the origin.
                     let hide_x = -2 * (geom.w as i32 + 2 * client.border_width as i32).max(1);
                     self.conn
                         .configure_window(window, &ConfigureWindowAux::new().x(hide_x).y(geom.y))
@@ -1858,6 +2015,8 @@ impl Wm {
                 }
             }
         }
+        // A popup moved off-screen by a tag change must not keep the root
+        // click grab that would otherwise swallow every client ButtonPress.
         self.sync_popup_grab();
     }
 
@@ -1916,6 +2075,12 @@ impl Wm {
             network_span,
             active_popup,
         );
+        // Do not raise the bar here: restacking it on every redraw generates
+        // events that trigger another redraw. The bar is stacked once when it
+        // is created and kept below floating windows by `restack()`.
+        //
+        // The upload was queued on this connection, so rendering now is
+        // ordered after it and shows the new bar without waiting for Damage.
         if let Some(bar_window) = self.monitors.get(mon_idx).map(|mon| mon.bar_window) {
             if let Some(compositor) = self.compositor.as_mut() {
                 compositor.mark_window_dirty(bar_window);
@@ -1936,6 +2101,7 @@ impl Wm {
         let Some(mon) = self.monitors.get_mut(idx) else {
             return;
         };
+        // Upstream toggles only `selmon`.
         mon.showbar = !mon.showbar;
         mon.sync_geometry(bar_height, self.config.top_bar);
         self.place_bar_windows().ok();
@@ -1946,6 +2112,8 @@ impl Wm {
 
     // ------------------------------------------------------------ lifecycle
 
+    /// Ask `window` to close with `WM_DELETE_WINDOW`. Returns `false`, having
+    /// sent nothing, when the client does not support the protocol.
     fn request_close(&self, window: Window) -> bool {
         let supports_delete = self
             .atoms
@@ -1981,6 +2149,10 @@ impl Wm {
         self.popup_grab
     }
 
+    /// Install or remove the root click grab depending on whether a dismissible
+    /// popup is currently mapped. The grab is synchronous: every click is
+    /// frozen until the handler has replayed it to the application below, so
+    /// ordinary clicks still work while a popup is open.
     pub(crate) fn sync_popup_grab(&mut self) {
         let wanted = self.clients.iter().any(|(_, c)| {
             c.dismiss_on_outside_click
@@ -1990,45 +2162,6 @@ impl Wm {
                     .get(c.monitor)
                     .is_some_and(|m| c.is_visible_on(m.selected_tags))
         });
-    /// A popup window was mapped. If it is one of the dismissible popups the
-    /// WM tracks as a client, the root click grab has to follow it so a click
-    /// outside closes it.
-    ///
-    /// Built-in popups are override-redirect children of a separate process,
-    /// so they are not managed clients; their lifetime is handled by
-    /// `poll_popup_child` instead and this is a no-op for them.
-    pub(crate) fn on_popup_map(&mut self, window: Window) {
-        let Some(key) = self.client_key(window) else {
-            return;
-        };
-        let Some(client) = self.clients.get_mut(key) else {
-            return;
-        };
-        client.is_mapped = true;
-        if client.dismiss_on_outside_click {
-            self.sync_popup_grab();
-        }
-    }
-
-    /// A popup window went away. Clear the mapped flag before re-syncing the
-    /// grab: leaving it set kept a synchronous root button grab installed,
-    /// which freezes every client click until the WM replays it.
-    pub(crate) fn on_popup_unmap(&mut self, window: Window) {
-        let Some(key) = self.client_key(window) else {
-            return;
-        };
-        let dismissible = match self.clients.get_mut(key) {
-            Some(client) => {
-                client.is_mapped = false;
-                client.dismiss_on_outside_click
-            }
-            None => false,
-        };
-        if dismissible {
-            self.sync_popup_grab();
-            let _ = self.conn.flush();
-        }
-    }
         if wanted == self.popup_grab {
             return;
         }
@@ -2055,6 +2188,7 @@ impl Wm {
         }
     }
 
+    /// Whether a click on top-level `window` counts as "inside" a popup.
     pub(crate) fn is_popup_window(&self, window: Window) -> bool {
         if window == x11rb::NONE {
             return false;
@@ -2063,6 +2197,9 @@ impl Wm {
             .is_some_and(|key| self.clients[key].dismiss_on_outside_click)
     }
 
+    /// Close every mapped dismissible popup. Clients that do not speak
+    /// `WM_DELETE_WINDOW` are unmapped, never killed: `XKillClient` would take
+    /// down the whole connection of a client that may own other windows.
     pub(crate) fn dismiss_popups(&mut self) {
         let windows: Vec<Window> = self
             .clients
@@ -2073,6 +2210,8 @@ impl Wm {
         for window in windows {
             if !self.request_close(window) {
                 self.conn.unmap_window(window).ok();
+                // Reflect the unmap now; waiting for UnmapNotify kept the
+                // synchronous root grab installed one event cycle too long.
                 if let Some(key) = self.client_key(window) {
                     if let Some(c) = self.clients.get_mut(key) {
                         c.is_mapped = false;
@@ -2084,11 +2223,15 @@ impl Wm {
         self.conn.flush().ok();
     }
 
+    /// Close the built-in popup process and any dismissible popup window.
     fn close_popups(&mut self) {
         self.stop_popup_child();
         self.dismiss_popups();
     }
 
+    /// Move every window hidden for another workspace back to its real
+    /// position. Hidden windows live at a far-negative x; without this a
+    /// restarted (or replaced) window manager would adopt them there.
     fn reveal_hidden_windows(&mut self) {
         for (_, client) in self.clients.iter_mut() {
             if client.offscreen {
@@ -2103,6 +2246,7 @@ impl Wm {
         }
     }
 
+    /// Re-select the workspaces recorded by the previous dwm-rs process.
     fn restore_selected_tags(&mut self, saved: &[u32]) {
         for (mon, &mask) in self.monitors.iter_mut().zip(saved) {
             let mask = mask & TAGMASK;
@@ -2117,6 +2261,8 @@ impl Wm {
         self.stop_popup_child();
         self.update_focus().ok();
         self.reveal_hidden_windows();
+        // Show the final state before dropping the redirect, otherwise the
+        // screen would flash with windows still parked off-screen.
         self.present_compositor();
         self.stop_compositor();
         self.conn.flush().ok();
@@ -2125,23 +2271,32 @@ impl Wm {
 
     pub fn restart(&mut self) -> Result<()> {
         self.stop_popup_child();
+        // Record the visible workspaces and put hidden windows back where they
+        // belong, so the new process adopts them in place.
         self.update_focus().ok();
         self.reveal_hidden_windows();
         let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
+        // After a package upgrade the running process still points at the old,
+        // replaced file: /proc/self/exe ends in " (deleted)". Exec the installed
+        // path instead so Alt+Shift+R works without a full session restart.
         let exe = strip_deleted_suffix(exe);
 
+        // Drop any pointer/root button grabs owned by this connection before
+        // exec. Normally the socket close does this, but doing it explicitly
+        // keeps a failed exec from leaving the session with dead mouse input.
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
         self.conn
             .ungrab_button(ButtonIndex::ANY, self.root, ModMask::ANY)
             .ok();
         self.popup_grab = false;
+        // The new process must be able to claim the screen itself.
         self.present_compositor();
         self.stop_compositor();
         self.conn.flush().ok();
 
         let err = std::os::unix::process::CommandExt::exec(&mut Command::new(exe));
-        // exec failed: restore the grabs and the compositor, or the session
-        // is left with dead input and no vsync until the next restart.
+        // exec failed: the grabs were already dropped, so restore them or the
+        // session is left with dead keyboard/mouse input until next restart.
         self.start_compositor();
         self.grab_keys().ok();
         self.refresh();
@@ -2160,7 +2315,7 @@ impl Wm {
         self.update_status();
         self.refresh_systray().ok();
         // `Mod+R` is the manual recovery for a presentation path invalidated
-        // by a modeset or a resume.
+        // by a modeset or a resume from suspend.
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.revalidate(&self.conn);
         }
@@ -2170,6 +2325,9 @@ impl Wm {
 
     // ----------------------------------------------------------- status
 
+    /// Width reserved for the tray on one monitor. Upstream's
+    /// `getsystraywidth(m)` returns zero on every monitor the tray does not
+    /// currently belong to.
     pub(crate) fn systray_width_for(&self, mon_idx: usize) -> u32 {
         if !cfg!(feature = "systray") {
             return 0;
@@ -2186,6 +2344,7 @@ impl Wm {
         }
     }
 
+    /// Space reserved for the root-window status text before the systray.
     pub fn status_width(&self, mon_idx: usize) -> u32 {
         let text = self
             .monitors
@@ -2222,6 +2381,8 @@ impl Wm {
             .saturating_add(between)
     }
 
+    /// Resolve a configured module click using the same rectangles as the
+    /// renderer. Coordinates are relative to the bar window.
     pub fn module_click_action(
         &self,
         mon_idx: usize,
@@ -2247,6 +2408,9 @@ impl Wm {
             .bar
             .scaled_px(self.config.status_gap)
             .min(bar_width.max(0) as u32) as i32;
+        // Match the renderer's tag + layout prefix when the status slot is
+        // wider than the remaining free area. This keeps hitboxes pixel-exact
+        // even on narrow monitors.
         let mut content_left = 0i32;
         for label in self.config.tags.iter() {
             content_left = content_left.saturating_add(
@@ -2281,6 +2445,8 @@ impl Wm {
             .map(|click| click.action)
     }
 
+    /// Box `(x, width)` of the right-aligned status-label cluster on monitor
+    /// `mon_idx`, immediately left of the external status area.
     pub fn network_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
         if self.network_text.is_empty() {
             return None;
@@ -2289,17 +2455,25 @@ impl Wm {
         self.bar.network_span(status_x, &self.network_text)
     }
 
+    /// Box `(x, width)` of the Caps Lock indicator on monitor `mon_idx`, leftmost
+    /// of the controls before the status-label cluster. Mirrors `Bar::draw`.
     pub fn caps_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
         let status_x = self.status_x(mon_idx)?;
         Some(self.bar.caps_span(self.network_span(mon_idx), status_x))
     }
 
+    /// Box `(x, width)` of the launcher icon on monitor `mon_idx`: right of
+    /// Caps Lock, immediately left of the status-label cluster. Mirrors `Bar::draw`.
     pub fn launcher_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
         let status_x = self.status_x(mon_idx)?;
         self.bar
             .launcher_span_for_status(self.network_span(mon_idx), status_x)
     }
 
+    /// Shared center-module geometry for rendering, tray placement, and mouse
+    /// hit-testing. The clock/tray group is anchored to the monitor midpoint
+    /// and shifts left only when right-side controls encroach; a wider workspace
+    /// prefix never pushes it to the right.
     pub(crate) fn center_module_layout_for_monitor(
         &self,
         mon_idx: usize,
@@ -2322,6 +2496,9 @@ impl Wm {
         if let Some((caps_x, _)) = caps {
             right = right.min(caps_x);
         }
+        // Preserve the legacy before-status tray reservation in non-centered
+        // systray modes. This matches Bar::draw and the previous event
+        // hit-test geometry exactly.
         let tray_width = self.systray_width_for(mon_idx);
         if tray_width > 1 && !self.config.systray_centered && self.config.systray_before_network {
             let tray_gap = self
@@ -2366,6 +2543,7 @@ impl Wm {
         }
     }
 
+    /// Left edge of the status text area: where right-aligned bar content ends.
     fn status_x(&self, mon_idx: usize) -> Option<i32> {
         let full = self.monitors.get(mon_idx)?.bar_width;
         let tray = self.systray_width_for(mon_idx).min(full);
@@ -2380,6 +2558,8 @@ impl Wm {
         } else {
             0
         };
+        // The clock-following and legacy before-status tray layouts overlay
+        // the full-width bar. Only the legacy far-right mode shortens it.
         let width = if self.config.systray_centered || self.config.systray_before_network {
             full
         } else {
@@ -2388,6 +2568,9 @@ impl Wm {
         Some(width as i32 - reserved as i32 - gap)
     }
 
+    /// Box `(x, width)` of the first status label for `kind` on monitor
+    /// `mon_idx`. `None` when the cluster has no such label (for example no
+    /// battery on a desktop).
     pub fn status_label_span(&self, mon_idx: usize, kind: StatusIcon) -> Option<(i32, u32)> {
         let span = self.network_span(mon_idx)?;
         let index = self
@@ -2397,6 +2580,7 @@ impl Wm {
         self.bar.status_label_span(span, &self.network_text, index)
     }
 
+    /// The status label under bar x coordinate `x` on monitor `mon_idx`.
     pub fn status_label_at(&self, mon_idx: usize, x: i32) -> Option<StatusIcon> {
         let span = self.network_span(mon_idx)?;
         let index = self.bar.status_label_index_at(span, &self.network_text, x)?;
@@ -2406,6 +2590,7 @@ impl Wm {
             .and_then(status_label_kind)
     }
 
+    /// Read the root window name, falling back to a fixed label.
     fn read_status_text(&self) -> String {
         let wm_name = self
             .atoms
@@ -2413,6 +2598,8 @@ impl Wm {
         let net_wm_name = self
             .atoms
             .get_text_opt(&self.conn, self.root, self.atoms.net_wm_name);
+        // No built-in "dwm-rs <version>" label: with nothing set on the root
+        // window the right-hand status area stays empty.
         let external = resolve_status_text(wm_name.as_deref(), net_wm_name.as_deref());
         let legacy_modules = if self.system_text.starts_with("@dwm-modules-v1\n") {
             ""
@@ -2427,6 +2614,8 @@ impl Wm {
         }
     }
 
+    /// Root-name change (`xsetroot -name`): redraw only when the text really
+    /// differs, since status scripts often rewrite it on a timer.
     pub fn update_status_if_changed(&mut self) {
         let text = self.read_status_text();
         if self.monitors.iter().all(|m| m.status_text == text) {
@@ -2435,6 +2624,7 @@ impl Wm {
         self.apply_status_text(text);
     }
 
+    /// Minute tick: re-read the local time and redraw only when it changed.
     pub fn update_clock(&mut self) {
         let text = crate::clock::clock_text(self.caps_lock);
         if text == self.clock_text {
@@ -2445,6 +2635,7 @@ impl Wm {
         self.draw_all_bars();
     }
 
+    /// XKB state notification: refresh the clock label only when Caps Lock flips.
     pub fn set_caps_lock_from_mods(&mut self, locked_mods: u16) {
         self.set_caps_lock(locked_mods & LOCK != 0);
     }
@@ -2453,8 +2644,8 @@ impl Wm {
     ///
     /// This must not query the server: `XkbStateNotify` is subscribed at
     /// startup and is authoritative for the Caps key itself, so the event's
-    /// own bit is enough. Asking XKB cost a synchronous round trip on every
-    /// key press and every key release.
+    /// own modifier bit is enough here. Asking XKB cost a synchronous round
+    /// trip on every key press and every key release.
     pub fn update_caps_lock_from_event(&mut self, event_state: u16) {
         self.set_caps_lock(event_state & LOCK != 0);
     }
@@ -2469,6 +2660,7 @@ impl Wm {
         self.draw_all_bars();
     }
 
+    /// Refresh built-in system modules after the ticker publishes a snapshot.
     pub fn update_system_status(&mut self) {
         let text = self
             .atoms
@@ -2482,12 +2674,16 @@ impl Wm {
         self.update_status();
     }
 
+    /// The ticker thread published a new network label on the root window.
     pub fn update_network(&mut self) {
         let text = self
             .atoms
             .get_text_opt(&self.conn, self.root, self.atoms.network_status)
             .unwrap_or_default();
         if text == self.network_text {
+            // A previous tray manager may still own the selection for a short
+            // time while the old WM connection is being torn down by exec.
+            // The ticker heartbeat gives us another chance to acquire it.
             if self.systray.as_ref().is_some_and(|tray| tray.failed) {
                 self.refresh_systray().ok();
             }
@@ -2527,10 +2723,14 @@ impl Wm {
         }
     }
 
+    /// Open the month-calendar popup as a short-lived child process, anchored
+    /// to the bar edge of the focused monitor (it is centred, like the clock).
     pub fn spawn_calendar(&mut self) {
         self.spawn_popup(PopupKind::Calendar, "--calendar", None, PopupAnchor::Clock);
     }
 
+    /// Open a status popup hanging exactly below its own bar icon: the popup is
+    /// centred on the icon's centre.
     fn spawn_status_popup(&mut self, kind: PopupKind, flag: &str, icon: StatusIcon) {
         let anchor = self.monitors.get(self.focused_monitor).and_then(|mon| {
             self.status_label_span(self.focused_monitor, icon)
@@ -2539,22 +2739,27 @@ impl Wm {
         self.spawn_popup(kind, flag, anchor, PopupAnchor::Status(icon));
     }
 
+    /// Network status, Wi-Fi networks and the connection editor.
     pub fn spawn_network(&mut self) {
         self.spawn_status_popup(PopupKind::Network, "--network", StatusIcon::Network);
     }
 
+    /// Volume slider.
     pub fn spawn_volume(&mut self) {
         self.spawn_status_popup(PopupKind::Volume, "--volume", StatusIcon::Volume);
     }
 
+    /// Brightness and battery level, below the battery icon.
     pub fn spawn_battery(&mut self) {
         self.spawn_status_popup(PopupKind::System, "--system", StatusIcon::Battery);
     }
 
+    /// Bluetooth controls, opened from the network popup's bar entry.
     pub fn spawn_bluetooth(&mut self) {
         self.spawn_status_popup(PopupKind::Network, "--network", StatusIcon::Bluetooth);
     }
 
+    /// Start `dwm-rs <flag> --geometry <work area> [--bottom]` as a child.
     fn spawn_popup(
         &mut self,
         kind: PopupKind,
@@ -2569,6 +2774,8 @@ impl Wm {
                 Ok(None) => active_kind = Some(*active),
                 Ok(Some(_)) => finished = true,
                 Err(error) => {
+                    // Never drop a possibly-live child after a wait error:
+                    // it may still own the global X11 input grabs.
                     tracing::warn!("could not inspect popup child state: {error}; stopping it");
                     let _ = child.kill();
                     let _ = child.wait();
@@ -2580,6 +2787,8 @@ impl Wm {
             self.popup_child = None;
         }
         if let Some(active) = active_kind {
+            // Clicking the same bar item toggles its popup closed. Choosing a
+            // different popup replaces the old one instead of stacking grabs.
             self.stop_popup_child();
             if active == kind {
                 return;
@@ -2621,6 +2830,9 @@ impl Wm {
         }
     }
 
+    /// Launch the built-in menu as a short-lived child process. Reusing the
+    /// current executable avoids depending on an external `dmenu` binary while
+    /// keeping the WM event loop responsive while the menu owns the keyboard.
     pub fn spawn_menu(&mut self, mode: MenuMode) {
         let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
         let exe = strip_deleted_suffix(exe);
@@ -2636,6 +2848,8 @@ impl Wm {
             .args(argv)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            // Keep stderr so menu failures reach the session log instead of
+            // vanishing (the menu child has no tracing subscriber of its own).
             .stderr(Stdio::inherit())
             .spawn()
         {
@@ -2644,6 +2858,9 @@ impl Wm {
         }
     }
 
+    /// Open the applications menu from the bar launcher and keep the launcher
+    /// marked with the same top overline used by the other active popup
+    /// controls. A second launcher click toggles this menu closed.
     pub fn spawn_launcher_menu(&mut self, mode: MenuMode) {
         let menu_is_running = if let Some((kind, child)) = self.popup_child.as_mut() {
             if *kind == PopupKind::Menu {
@@ -2667,6 +2884,7 @@ impl Wm {
             self.stop_popup_child();
             return;
         }
+        // Only one built-in popup/menu child may be active at a time.
         self.stop_popup_child();
         let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
         let exe = strip_deleted_suffix(exe);
@@ -2744,6 +2962,13 @@ impl Wm {
 
     // --------------------------------------------------------- randr / bars
 
+    /// Return the geometry of every active RandR monitor.
+    ///
+    /// RandR 1.5's `GetMonitors` is preferred: it already collapses cloned
+    /// outputs into one logical monitor. Servers without that request are
+    /// handled by walking connected outputs and resolving their CRTC, which
+    /// avoids treating disabled CRTCs and disconnected outputs as screens.
+    /// An empty result tells the caller to fall back to the root window.
     fn randr_monitor_rects(&self) -> Vec<Rect> {
         if !self.randr {
             return Vec::new();
@@ -2807,6 +3032,8 @@ impl Wm {
         normalize_rects(rects)
     }
 
+    /// Detect active RandR monitors and rebuild our monitors when the geometry
+    /// changes. Falls back to a single monitor when RandR is unavailable.
     pub fn update_geometry(&mut self) -> Result<()> {
         let mut rects = self.randr_monitor_rects();
         if rects.is_empty() {
@@ -2821,6 +3048,9 @@ impl Wm {
             return Ok(());
         }
 
+        // Preserve all per-monitor state across hotplug. Upstream's
+        // updategeom() keeps the same Monitor objects; rebuilding them from
+        // scratch here would silently reset tags, layouts and the focus stack.
         let old_monitors = std::mem::take(&mut self.monitors);
         let last = old_monitors.len().saturating_sub(1);
         let mut monitors = Vec::with_capacity(rects.len());
@@ -2846,6 +3076,8 @@ impl Wm {
                 mon.status_text = old.status_text.clone();
                 mon.showbar = old.showbar;
                 if old.full_geometry == rect {
+                    // An unchanged output keeps its applied caches; otherwise
+                    // the first arrange after hotplug would reconfigure it.
                     mon.bar_applied = old.bar_applied;
                     mon.restack_applied = old.restack_applied.clone();
                 }
@@ -2853,12 +3085,14 @@ impl Wm {
             monitors.push(mon);
         }
 
+        // Release bar windows belonging to outputs that disappeared.
         for old in old_monitors.iter().skip(monitors.len()) {
             if old.bar_created {
                 self.conn.destroy_window(old.bar_window).ok();
             }
         }
 
+        // Remap client monitor indices and rebuild insertion/focus order.
         let new_last = monitors.len().saturating_sub(1);
         for (_, client) in self.clients.iter_mut() {
             client.monitor = client.monitor.min(new_last);
@@ -2879,6 +3113,8 @@ impl Wm {
                     .collect();
             }
         }
+        // Clients from removed outputs move to the last output. Iterate in
+        // reverse so the old head stays at the head of the merged stack.
         for old_idx in (0..old_monitors.len()).rev() {
             if old_idx < monitors.len() {
                 continue;
@@ -2900,6 +3136,8 @@ impl Wm {
         self.monitors = monitors;
         self.focused_monitor = self.focused_monitor.min(new_last);
 
+        // Preserve each monitor's `showbar` state; `create_bar_windows()` would
+        // reset a user-toggled bar back to the config default.
         let bar_height = self.bar.height;
         for mon in &mut self.monitors {
             mon.sync_geometry(bar_height, self.config.top_bar);
@@ -2922,6 +3160,10 @@ impl Wm {
         if !cfg!(feature = "systray") {
             return Ok(());
         }
+        // On a fast `exec` restart the previous X connection can take a short
+        // moment to release _NET_SYSTEM_TRAY_S0. Do not leave the tray
+        // permanently disabled after one failed startup attempt: the status
+        // ticker heartbeat calls this method again and lets us retry.
         if self.systray.as_ref().is_some_and(|tray| tray.failed) {
             match Systray::start(&self.conn, &self.atoms, self.root, self.config) {
                 Ok(Some(tray)) => self.systray = Some(tray),
@@ -2935,6 +3177,8 @@ impl Wm {
         let (status_width, network_left, clock_text_right) = match target {
             Some(idx) => (
                 self.status_width(idx),
+                // The tray follows the clock within the dynamically balanced
+                // center module and remains before right-side controls.
                 self.caps_span(idx).map(|(x, _)| x),
                 self.center_module_layout_for_monitor(idx)
                     .and_then(|layout| layout.tray_clock_right),
@@ -3029,6 +3273,8 @@ impl Wm {
         let floating = self.clients[key].is_floating
             || self.monitors[mon_idx].layout() == LayoutKind::Floating;
 
+        // A failed grab (e.g. `AlreadyGrabbed`) must not enter the nested loop:
+        // no ButtonRelease would ever arrive and the WM would hang.
         let grabbed = self
             .conn
             .grab_pointer(
@@ -3055,6 +3301,12 @@ impl Wm {
         };
         let mut last_frame = Instant::now();
 
+        // Smooth dragging: coalesce queued motion events and let Present's
+        // completion notification pace geometry updates. Applying the window
+        // move immediately after a frame completes keeps the next request a
+        // full refresh away from the vblank; a wall-clock sleep can instead
+        // land the request just before it, where the server may fall back to
+        // an unsynchronized copy. The final position is applied on release.
         let mut applied = (start.x, start.y);
         let mut released = false;
         while !released {
@@ -3095,6 +3347,10 @@ impl Wm {
                 Some(client) => (client.geom.x, client.geom.y),
                 None => break,
             };
+            // Wait for the compositor to accept another frame before moving
+            // the real window. With a compositor, Present completion is the
+            // pacing clock and no wall-clock sleep is needed. Without one, the
+            // refresh-rate cap still protects direct rendering.
             let compositor_active = self.compositor.as_ref().is_some_and(Compositor::is_active);
             let ready =
                 !compositor_active || self.compositor.as_ref().is_some_and(Compositor::ready);
@@ -3114,6 +3370,8 @@ impl Wm {
             }
         }
 
+        // Apply the final position even if a frame was still in flight when
+        // the button was released.
         if let Some(client) = self.clients.get(key) {
             let desired = (client.geom.x, client.geom.y);
             if desired != applied {
@@ -3126,6 +3384,8 @@ impl Wm {
             }
         }
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        // ICCCM: tell the client its final geometry (the resize path already
+        // does this; the move path must too).
         self.send_configure_notify(key);
         self.present_compositor();
         let _ = self.conn.flush();
@@ -3158,6 +3418,8 @@ impl Wm {
             || self.monitors[mon_idx].layout() == LayoutKind::Floating;
         let hints = self.clients[key].hints;
 
+        // A failed grab must not enter the nested loop: no ButtonRelease would
+        // ever arrive and the WM would hang.
         let grabbed = self
             .conn
             .grab_pointer(
@@ -3184,6 +3446,9 @@ impl Wm {
         };
         let mut last_frame = Instant::now();
 
+        // Smooth resizing: coalesce queued motion events and let Present's
+        // completion notification pace geometry updates. The final size is
+        // applied on release, even if a frame was still in flight.
         let mut applied = (start.w, start.h);
         let mut released = false;
         while !released {
@@ -3263,6 +3528,8 @@ impl Wm {
             }
         }
 
+        // Apply the final size even if a frame was still in flight when the
+        // button was released.
         if let Some(client) = self.clients.get(key) {
             let desired = (client.geom.w, client.geom.h);
             if desired != applied {
@@ -3290,6 +3557,7 @@ impl Wm {
         let _ = self.conn.flush();
     }
 
+    /// Resolve the keysym selected by the event's shift state.
     pub fn keysym_for(&self, keycode: u8, state: u16) -> u32 {
         let level = if state & CLEANMASK & crate::keys::SHIFT != 0 {
             1
@@ -3325,7 +3593,8 @@ impl Wm {
 
 impl Drop for Wm {
     fn drop(&mut self) {
-        // A popup owns a separate X11 connection and its own input grabs.
+        // A popup owns a separate X11 connection and its own input grabs, so
+        // dropping the WM connection alone would not close that window.
         self.stop_popup_child();
         // Release the Composite overlay and the screen selection on every
         // exit path, not just the explicit quit/restart ones.
@@ -3334,6 +3603,7 @@ impl Drop for Wm {
 }
 
 /// Define the root window's pointer as the classic `left_ptr` glyph.
+/// Failure is non-fatal: the WM works without a custom cursor.
 fn set_root_cursor(conn: &RustConnection, root: Window) {
     const XC_LEFT_PTR: u16 = 68;
     let Ok(font) = conn.generate_id() else { return };
@@ -3359,6 +3629,7 @@ fn set_root_cursor(conn: &RustConnection, root: Window) {
     if created.is_ok() {
         conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().cursor(cursor))
             .ok();
+        // The window keeps its own reference; the id is no longer needed.
         conn.free_cursor(cursor).ok();
     }
     conn.close_font(font).ok();
@@ -3366,6 +3637,8 @@ fn set_root_cursor(conn: &RustConnection, root: Window) {
 
 /// Read the fields of `WM_NORMAL_HINTS` we honour.
 pub(crate) fn read_size_hints(atoms: &Atoms, conn: &RustConnection, window: Window) -> SizeHints {
+    // XSizeHints field order (Xutil.h): flags, x, y, width, height, min*,
+    // max*, width_inc, height_inc, min_aspect.x/y, max_aspect.x/y, base*.
     const P_MIN_SIZE: u32 = 1 << 4;
     const P_MAX_SIZE: u32 = 1 << 5;
     const P_RESIZE_INC: u32 = 1 << 6;
@@ -3406,6 +3679,8 @@ pub(crate) fn read_size_hints(atoms: &Atoms, conn: &RustConnection, window: Wind
     hints
 }
 
+/// Next layout in configured order. `NextLayout` used to flip between two
+/// remembered slots, which could never reach all configured layouts.
 fn next_layout_kind(layouts: &[LayoutKind], current: LayoutKind) -> LayoutKind {
     if layouts.is_empty() {
         return current;
@@ -3417,6 +3692,9 @@ fn next_layout_kind(layouts: &[LayoutKind], current: LayoutKind) -> LayoutKind {
     layouts[(pos + 1) % layouts.len()]
 }
 
+/// The layout `ToggleGaps` switches to: plain tiling when the gapped layout is
+/// active, the gapped layout from everywhere else. Unchanged when the gapped
+/// layout is not configured.
 fn toggle_gap_layout(layouts: &[LayoutKind], current: LayoutKind) -> LayoutKind {
     if !layouts.contains(&LayoutKind::ClockwiseGaps) {
         return current;
@@ -3430,6 +3708,10 @@ fn toggle_gap_layout(layouts: &[LayoutKind], current: LayoutKind) -> LayoutKind 
     }
 }
 
+/// Put RandR rectangles into a stable top-to-bottom, left-to-right order and
+/// drop duplicates. Cloned outputs can otherwise produce two bars/tag sets on
+/// the same screen, and an unordered reply would shuffle per-monitor state on
+/// every hotplug event.
 fn normalize_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
     rects.retain(|r| r.w > 0 && r.h > 0);
     rects.sort_by_key(|r| (r.y, r.x));
@@ -3440,9 +3722,9 @@ fn normalize_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
 #[cfg(test)]
 mod tests {
     use super::{
-        mouse_frame_interval, next_layout_kind, normalize_rects, opaque_border,
-        strip_deleted_suffix, timespec_from_duration, toggle_gap_layout, CHILD_CLEANUP_INTERVAL,
-        COMPOSITOR_RETRY, MIN_POLL_WAIT,
+        compositor_backoff, mouse_frame_interval, next_layout_kind, normalize_rects,
+        opaque_border, strip_deleted_suffix, timespec_from_duration, toggle_gap_layout,
+        CHILD_CLEANUP_INTERVAL, MIN_POLL_WAIT,
     };
     use crate::layout::LayoutKind;
     use crate::util::Rect;
@@ -3479,11 +3761,20 @@ mod tests {
 
     #[test]
     fn periodic_wakeups_are_frequent_enough_to_notice_a_resume() {
-        // The compositor's own resume check runs on a one-second cadence;
-        // the retry and the poll floor must both be well inside it.
-        assert!(COMPOSITOR_RETRY < Duration::from_secs(1));
+        // The compositor checks for resume once a second; the poll floor and
+        // the child-cleanup tick must both be well inside that.
         assert!(MIN_POLL_WAIT <= Duration::from_millis(5));
         assert!(CHILD_CLEANUP_INTERVAL <= Duration::from_millis(250));
+    }
+
+    #[test]
+    fn compositor_retry_backoff_grows_and_is_capped() {
+        assert_eq!(compositor_backoff(0), Duration::from_millis(500));
+        assert_eq!(compositor_backoff(1), Duration::from_millis(500));
+        assert_eq!(compositor_backoff(2), Duration::from_secs(1));
+        assert_eq!(compositor_backoff(200), Duration::from_secs(30));
+        // Recovery must stay automatic, so the cap is bounded.
+        assert!(compositor_backoff(u8::MAX) <= Duration::from_secs(30));
     }
 
     #[test]
@@ -3513,9 +3804,15 @@ mod tests {
             LayoutKind::ClockwiseGaps
         );
         assert_eq!(
+            toggle_gap_layout(&layouts, LayoutKind::Monocle),
+            LayoutKind::ClockwiseGaps
+        );
+        // Without the gapped layout configured the key does nothing.
+        assert_eq!(
             toggle_gap_layout(&layouts[..3], LayoutKind::Clockwise),
             LayoutKind::Clockwise
         );
+        // Without plain tiling configured it stays put instead of vanishing.
         let only_gaps = [LayoutKind::ClockwiseGaps, LayoutKind::Monocle];
         assert_eq!(
             toggle_gap_layout(&only_gaps, LayoutKind::ClockwiseGaps),
@@ -3534,6 +3831,14 @@ mod tests {
         assert_eq!(
             next_layout_kind(&layouts, LayoutKind::Clockwise),
             LayoutKind::Floating
+        );
+        assert_eq!(
+            next_layout_kind(&layouts, LayoutKind::Floating),
+            LayoutKind::Monocle
+        );
+        assert_eq!(
+            next_layout_kind(&layouts, LayoutKind::Monocle),
+            LayoutKind::ClockwiseGaps
         );
         assert_eq!(
             next_layout_kind(&layouts, LayoutKind::ClockwiseGaps),
