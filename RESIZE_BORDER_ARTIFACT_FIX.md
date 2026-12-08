@@ -74,6 +74,6 @@ default NorthWest bit gravity makes the server copy the old pixmap into the
 resized one, so every drag step leaves one border strip inside the interior.
 Terminals draw only changed cells and never overwrite them.
 
-Managed windows now get `BitForgotten` gravity (set when managed under an
+Managed windows now get `BitForget` gravity (set when managed under an
 active compositor, and again on every settle repaint), so nothing is carried
 over; the settle repaints' synthetic `Expose` makes the client redraw it all.

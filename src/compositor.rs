@@ -1938,13 +1938,13 @@ fn interior_size_from_pixmap(width: u16, height: u16, border_width: u16) -> (u16
 }
 
 /// Stop the server carrying a window's old pixels (border strips included)
-/// into its resized backing pixmap. With `BitForgotten` nothing is retained and
+/// into its resized backing pixmap. With `BitForget` nothing is retained and
 /// the client has to repaint the whole window, which the settle repaints ask
 /// for explicitly.
 pub fn forget_contents_on_resize(conn: &RustConnection, window: Window) {
     let _ = conn.change_window_attributes(
         window,
-        &ChangeWindowAttributesAux::new().bit_gravity(Gravity::BIT_FORGOTTEN),
+        &ChangeWindowAttributesAux::new().bit_gravity(Gravity::BIT_FORGET),
     );
 }
 
