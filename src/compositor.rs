@@ -156,6 +156,21 @@ fn suspended_between(prev: (Duration, Duration), now: (Duration, Duration)) -> D
     boot.saturating_sub(mono)
 }
 
+/// Page flips need the back buffer to have exactly the pitch of the scanout
+/// buffer. The Intel/modesetting driver allocates scanout rows in multiples of
+/// 256 bytes, so a screen whose row length is not such a multiple can usually
+/// not be flipped and every frame becomes a copy. Returns a journal hint then.
+fn flip_stride_hint(width: u16, depth: u8) -> Option<String> {
+    let bytes_per_pixel: u32 = if depth > 16 { 4 } else { 2 };
+    let row = u32::from(width) * bytes_per_pixel;
+    (row % 256 != 0).then(|| {
+        format!(
+            "screen rows are {row} bytes, not a multiple of 256: the driver may be unable to \
+             page-flip a buffer of this size and will copy frames instead (see INTEL_TEARING.md)"
+        )
+    })
+}
+
 /// How Present completed a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PresentPath {
@@ -780,6 +795,9 @@ impl Compositor {
         }
 
         self.choose_present_mode(conn);
+        if let Some(hint) = flip_stride_hint(self.width, self.depth) {
+            tracing::info!("{hint}");
+        }
         self.load_root_background(conn);
         self.create_buffers(conn)?;
 
@@ -2510,6 +2528,15 @@ mod tests {
         );
         // Never negative, even if a clock reads slightly backwards.
         assert_eq!(suspended_between((s(10), s(10)), (s(12), s(11))), s(0));
+    }
+
+    #[test]
+    fn stride_hint_flags_rows_that_are_not_256_byte_multiples() {
+        // 1920 * 4 = 7680 = 30 * 256: fine. 1366 * 4 = 5464: not aligned.
+        assert!(flip_stride_hint(1920, 24).is_none());
+        assert!(flip_stride_hint(2560, 24).is_none());
+        assert!(flip_stride_hint(1366, 24).is_some());
+        assert!(flip_stride_hint(2256, 24).is_some());
     }
 
     #[test]
