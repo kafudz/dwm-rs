@@ -2949,18 +2949,12 @@ impl Wm {
             .map(|mon| mon.full_geometry)
             .unwrap_or(self.screen_rect);
         let geometry = format!("{},{},{},{}", area.x, area.y, area.w, area.h);
-        let anchor_center = self
-            .launcher_span(monitor_idx)
-            .map(|(x, width)| {
-                area.x
-                    .saturating_add(x)
-                    .saturating_add((width / 2) as i32)
-            });
+        // The bar launcher opens the application menu at the top-centre of
+        // the focused monitor, rather than anchoring the popup to the MENU
+        // label. `menu_rect` uses the monitor geometry to centre it and keeps
+        // the existing top margin. Keyboard-invoked menus use the same layout.
         let mut command = Command::new(exe);
         command.args(["--menu", &mode, "--geometry", &geometry]);
-        if let Some(centre) = anchor_center {
-            command.arg("--anchor-center").arg(centre.to_string());
-        }
         match command
             .stdin(Stdio::null())
             .stdout(Stdio::null())

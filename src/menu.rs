@@ -84,8 +84,9 @@ const MAX_DESKTOP_ENTRY_BYTES: usize = 1024 * 1024;
 pub struct MenuInvocation {
     pub mode: MenuMode,
     pub geometry: Option<Rect>,
-    /// Absolute X coordinate of the clicked launcher centre. Keyboard-opened
-    /// menus leave this unset and retain their screen-centred placement.
+    /// Optional absolute X coordinate for callers that explicitly want an
+    /// anchored menu. The bar launcher leaves this unset so its popup is
+    /// horizontally centred at the top of the selected monitor.
     pub anchor_center: Option<i32>,
 }
 
@@ -1721,9 +1722,19 @@ Terminal=false
 
     #[test]
     fn menu_window_is_400_pixels_wide() {
-        let (x, _, width, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, None);
+        let (x, y, width, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, None);
         assert_eq!(width, 400);
         assert_eq!(x, 760);
+        // The launcher popup is top-centred, with the established 80 px
+        // breathing room below the top edge / bar region.
+        assert_eq!(y, 110);
+
+        // On a monitor with a non-zero root origin, centring remains relative
+        // to that monitor rather than the full desktop's left edge.
+        let (second_x, second_y, _, _) =
+            menu_rect(Rect::new(1920, 0, 1280, 1024), 3200, 1080, None);
+        assert_eq!(second_x, 2360);
+        assert_eq!(second_y, 80);
 
         let (anchored_x, _, _, _) =
             menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, Some(1000));
