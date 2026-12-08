@@ -2732,7 +2732,9 @@ mod tests {
         let screen = (1920, 1080);
         assert!(covers_screen((0, 0), (1920, 1080, 0), screen));
         // Borders count towards the covered area.
-        assert!(covers_screen((-2, -2), (1916, 1076, 2), screen));
+        assert!(covers_screen((0, 0), (1916, 1076, 2), screen));
+        // Shifted off the top-left corner, the far edge no longer reaches.
+        assert!(!covers_screen((-2, -2), (1916, 1076, 2), screen));
         // A tiled window leaving the bar strip uncovered is not fullscreen.
         assert!(!covers_screen((0, 20), (1920, 1060, 0), screen));
         assert!(!covers_screen((10, 0), (1910, 1080, 0), screen));
