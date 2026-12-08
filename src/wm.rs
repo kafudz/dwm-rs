@@ -2283,7 +2283,10 @@ impl Wm {
         {
             return None;
         }
-        let tray = if self.config.systray_centered || self.config.systray_before_network {
+        let tray = if self.config.systray_after_caps_lock_active()
+            || self.config.systray_centered
+            || self.config.systray_before_network
+        {
             0
         } else {
             self.systray_width_for(mon_idx)
@@ -2345,20 +2348,30 @@ impl Wm {
     /// of the controls before the status-label cluster. Mirrors `Bar::draw`.
     pub fn caps_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
         let status_x = self.status_x(mon_idx)?;
-        Some(self.bar.caps_span(self.network_span(mon_idx), status_x))
+        Some(self.bar.caps_span(
+            self.network_span(mon_idx),
+            status_x,
+            self.systray_width_for(mon_idx),
+            self.config,
+        ))
     }
 
-    /// Box `(x, width)` of the launcher icon on monitor `mon_idx`: right of
-    /// Caps Lock, immediately left of the status-label cluster. Mirrors `Bar::draw`.
+    /// Box `(x, width)` of the launcher on monitor `mon_idx`: right of the
+    /// Caps Lock/tray cluster and left of the status labels. Mirrors `Bar::draw`.
     pub fn launcher_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
         let status_x = self.status_x(mon_idx)?;
-        self.bar
-            .launcher_span_for_status(self.network_span(mon_idx), status_x)
+        self.bar.launcher_span_for_status(
+            self.network_span(mon_idx),
+            status_x,
+            self.systray_width_for(mon_idx),
+            self.config,
+        )
     }
 
-    /// Shared center-module geometry for rendering, tray placement, and mouse
-    /// hit-testing. The clock/tray group is anchored to the monitor midpoint
-    /// and shifts left only when right-side controls encroach; a wider workspace
+    /// Shared center-module geometry for rendering, legacy tray placement, and
+    /// mouse hit-testing. The clock (and only in legacy mode its tray) is
+    /// anchored to the monitor midpoint and shifts left when right-side controls
+    /// encroach; a wider workspace
     /// prefix never pushes it to the right.
     pub(crate) fn center_module_layout_for_monitor(
         &self,
@@ -2386,7 +2399,11 @@ impl Wm {
         // systray modes. This matches Bar::draw and the previous event
         // hit-test geometry exactly.
         let tray_width = self.systray_width_for(mon_idx);
-        if tray_width > 1 && !self.config.systray_centered && self.config.systray_before_network {
+        if tray_width > 1
+            && !self.config.systray_after_caps_lock_active()
+            && !self.config.systray_centered
+            && self.config.systray_before_network
+        {
             let tray_gap = self
                 .bar
                 .scaled_px(self.config.systray_network_gap)
@@ -2398,7 +2415,9 @@ impl Wm {
             right = right.min(tray_left.saturating_sub(tray_gap).max(0));
         }
         if self.config.dynamic_center_module && self.config.systray_centered {
-            let tray_width = if self.config.show_systray {
+            let tray_width = if self.config.show_systray
+                && !self.config.systray_after_caps_lock_active()
+            {
                 tray_width
             } else {
                 0
@@ -2444,9 +2463,12 @@ impl Wm {
         } else {
             0
         };
-        // The clock-following and legacy before-status tray layouts overlay
-        // the full-width bar. Only the legacy far-right mode shortens it.
-        let width = if self.config.systray_centered || self.config.systray_before_network {
+        // After-Caps, clock-following, and legacy before-status tray layouts
+        // overlay the full-width bar. Only the legacy far-right mode shortens it.
+        let width = if self.config.systray_after_caps_lock_active()
+            || self.config.systray_centered
+            || self.config.systray_before_network
+        {
             full
         } else {
             full.saturating_sub(tray)
@@ -3061,16 +3083,24 @@ impl Wm {
         let target = self.systray.as_ref().and_then(|tray| {
             tray.target_monitor_index(&self.monitors, self.focused_monitor, self.config)
         });
-        let (status_width, network_left, clock_text_right) = match target {
-            Some(idx) => (
-                self.status_width(idx),
-                // The tray follows the clock within the dynamically balanced
-                // center module and remains before right-side controls.
-                self.caps_span(idx).map(|(x, _)| x),
-                self.center_module_layout_for_monitor(idx)
-                    .and_then(|layout| layout.tray_clock_right),
-            ),
-            None => (self.status_width(self.focused_monitor), None, None),
+        let (status_width, network_left, caps_right, clock_text_right) = match target {
+            Some(idx) => {
+                let caps = self.caps_span(idx);
+                (
+                    self.status_width(idx),
+                    // Retain the old left-edge anchor for legacy clock-centered
+                    // placement; the default mode uses the right edge of Caps Lock.
+                    caps.map(|(x, _)| x),
+                    caps.map(|(x, width)| x.saturating_add(width.min(i32::MAX as u32) as i32)),
+                    if self.config.systray_after_caps_lock_active() {
+                        None
+                    } else {
+                        self.center_module_layout_for_monitor(idx)
+                            .and_then(|layout| layout.tray_clock_right)
+                    },
+                )
+            }
+            None => (self.status_width(self.focused_monitor), None, None, None),
         };
         if let Some(tray) = self.systray.as_mut() {
             tray.refresh(
@@ -3082,6 +3112,7 @@ impl Wm {
                 self.bar.font.cap_center_y(self.bar.height),
                 status_width,
                 network_left,
+                caps_right,
                 clock_text_right,
             )?;
         }

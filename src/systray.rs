@@ -71,11 +71,11 @@ fn tray_spacing(config: &Config) -> u32 {
     tray_scaled_px(config, config.systray_spacing)
 }
 
-/// Centered-clock mode measures the configured outer gap to the first visible
-/// tray icon, so it has no additional leading inset. Legacy placement retains
-/// the original left-hand tray padding.
+/// The after-Caps and legacy centered-clock modes measure their outer gap to
+/// the first visible icon, so neither adds another leading inset. Far-right
+/// legacy placement retains the original left-hand tray padding.
 fn tray_leading_spacing(config: &Config) -> u32 {
-    if config.systray_centered {
+    if config.systray_after_caps_lock_active() || config.systray_centered {
         0
     } else {
         tray_spacing(config)
@@ -85,19 +85,32 @@ fn tray_leading_spacing(config: &Config) -> u32 {
 fn tray_network_gap(config: &Config) -> u32 {
     tray_scaled_px(config, config.systray_network_gap)
 }
-/// Left edge of the tray window in screen coordinates. In the default layout
-/// the clock and tray are balanced as one center group, with the tray following
-/// the clock to the right and remaining clear of status controls. Legacy
-/// placement modes remain available when `systray_centered` is disabled.
+/// Left edge of the tray window in screen coordinates. The default layout
+/// inserts the tray between Caps Lock and the launcher. Legacy clock-centered
+/// and far-right placements remain available when that mode is disabled.
 fn tray_x(
     mon: Rect,
     total: u32,
     status_width: u32,
     network_left: Option<i32>,
+    caps_right: Option<i32>,
     clock_text_right: Option<i32>,
     config: &Config,
 ) -> Option<i32> {
     let total = total.min(mon.w);
+    if config.systray_after_caps_lock_active() {
+        let caps_right = caps_right?;
+        let gap = tray_network_gap(config).min(i32::MAX as u32) as i32;
+        // `caps_right` is relative to the bar, while the tray window is
+        // configured in root-window coordinates. Convert only after checking
+        // that the complete slot fits the target monitor.
+        let local_x = caps_right.saturating_add(gap);
+        let local_right = local_x.saturating_add(total.min(i32::MAX as u32) as i32);
+        if local_x < 0 || local_right > mon.w.min(i32::MAX as u32) as i32 {
+            return None;
+        }
+        return Some(mon.x.saturating_add(local_x));
+    }
     if config.systray_centered {
         let monitor_width = mon.w.min(i32::MAX as u32) as i32;
         let tray_width = total.min(i32::MAX as u32) as i32;
@@ -160,6 +173,7 @@ type AppliedLayout = (
     usize,
     Rect,
     u32,
+    Option<i32>,
     Option<i32>,
     Option<i32>,
     i32,
@@ -640,6 +654,7 @@ impl Systray {
         text_center_y: i32,
         status_width: u32,
         network_left: Option<i32>,
+        caps_right: Option<i32>,
         clock_text_right: Option<i32>,
     ) -> Result<()> {
         if self.failed {
@@ -677,7 +692,9 @@ impl Systray {
             return Ok(());
         }
 
-        let placement_status_width = if config.systray_centered {
+        let placement_status_width = if config.systray_centered
+            || config.systray_after_caps_lock_active()
+        {
             0
         } else {
             status_width
@@ -692,6 +709,7 @@ impl Systray {
             total,
             status_width,
             network_left,
+            caps_right,
             clock_text_right,
             config,
         );
@@ -700,6 +718,7 @@ impl Systray {
             mon,
             placement_status_width,
             placement_network_left,
+            caps_right,
             clock_text_right,
             text_center_y,
             self.icons
@@ -712,9 +731,9 @@ impl Systray {
         }
 
         let Some(x) = x else {
-            // On a narrow monitor there may be no room between the centered
-            // clock and the right-side status controls. Keep X resources
-            // docked but hide the tray instead of obscuring either control.
+            // On a narrow monitor there may be no room between the requested
+            // tray anchor and adjacent controls. Keep X resources docked but
+            // hide the tray instead of obscuring Caps Lock or the launcher.
             conn.unmap_window(self.window)?;
             conn.flush()?;
             self.dirty = false;
@@ -877,52 +896,76 @@ mod tests {
 
     #[test]
     fn tray_follows_the_centered_clock_and_stays_before_status_controls() {
-        let config = &crate::config::DEFAULT_CONFIG;
+        let mut config = crate::config::DEFAULT_CONFIG;
+        config.systray_after_caps_lock = false;
         let mon = Rect::new(0, 0, 1920, 32);
         assert_eq!(
-            tray_x(mon, 64, 40, Some(1200), Some(1020), config),
+            tray_x(mon, 64, 40, Some(1200), None, Some(1020), &config),
             Some(1030)
         );
 
         let offset_monitor = Rect::new(100, 0, 1001, 32);
         assert_eq!(
-            tray_x(offset_monitor, 64, 40, Some(800), Some(560), config),
+            tray_x(offset_monitor, 64, 40, Some(800), None, Some(560), &config),
             Some(670)
         );
     }
 
     #[test]
     fn tray_is_hidden_instead_of_overlapping_when_clock_interval_is_too_narrow() {
+        let mut config = crate::config::DEFAULT_CONFIG;
+        config.systray_after_caps_lock = false;
+        let mon = Rect::new(0, 0, 1920, 32);
+        assert_eq!(tray_x(mon, 150, 40, Some(1030), None, Some(1020), &config), None);
+        assert_eq!(tray_x(mon, 64, 40, Some(1200), None, None, &config), None);
+    }
+
+    #[test]
+    fn tray_is_placed_immediately_after_caps_lock_anchor() {
         let config = &crate::config::DEFAULT_CONFIG;
         let mon = Rect::new(0, 0, 1920, 32);
-        assert_eq!(tray_x(mon, 150, 40, Some(1030), Some(1020), config), None);
-        assert_eq!(tray_x(mon, 64, 40, Some(1200), None, config), None);
+        assert_eq!(
+            tray_x(mon, 64, 40, None, Some(1600), None, config),
+            Some(1610)
+        );
+        assert_eq!(
+            tray_x(mon, 420, 40, None, Some(1500), None, config),
+            None
+        );
+
+        let offset_monitor = Rect::new(100, 0, 1000, 32);
+        assert_eq!(
+            tray_x(offset_monitor, 64, 40, None, Some(800), None, config),
+            Some(910)
+        );
     }
 
     #[test]
     fn tray_keeps_legacy_before_status_placement_when_centering_is_disabled() {
         let mut config = crate::config::DEFAULT_CONFIG;
+        config.systray_after_caps_lock = false;
         config.systray_centered = false;
         let mon = Rect::new(0, 0, 1920, 32);
         assert_eq!(
-            tray_x(mon, 64, 40, Some(1200), None, &config),
+            tray_x(mon, 64, 40, Some(1200), None, None, &config),
             Some(1200 - 64 - config.systray_network_gap as i32)
         );
         assert_eq!(
-            tray_x(mon, 64, 40, None, None, &config),
+            tray_x(mon, 64, 40, None, None, None, &config),
             Some(1920 - 64 - 40 - config.status_gap as i32 - config.systray_network_gap as i32)
         );
-        assert_eq!(tray_x(mon, 64, 40, Some(10), None, &config), Some(0));
+        assert_eq!(tray_x(mon, 64, 40, Some(10), None, None, &config), Some(0));
     }
 
     #[test]
     fn tray_stays_at_the_far_right_when_before_network_is_disabled() {
         let mut config = crate::config::DEFAULT_CONFIG;
+        config.systray_after_caps_lock = false;
         config.systray_centered = false;
         config.systray_before_network = false;
         let mon = Rect::new(100, 0, 1000, 32);
         assert_eq!(
-            tray_x(mon, 50, 30, Some(450), None, &config),
+            tray_x(mon, 50, 30, Some(450), None, None, &config),
             Some(100 + 1000 - 50)
         );
     }

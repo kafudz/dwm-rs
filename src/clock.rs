@@ -32,7 +32,8 @@ pub const LAUNCHER_ICON: &str = "\u{f0349}";
 pub const LAUNCHER_LABEL: &str = "MENU";
 /// Minimum layout/hit-test width of the launcher button at 96 DPI.
 pub const LAUNCHER_ICON_SIZE: u32 = 14;
-/// Visible space between the Caps Lock icon and the launcher icon.
+/// Visible space between the tray and launcher in the default layout; when
+/// the tray is hidden, this is the direct gap between Caps Lock and MENU.
 pub const LAUNCHER_GAP: u32 = 20;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(1);

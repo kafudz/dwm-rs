@@ -191,12 +191,14 @@ where
         .map(|(index, _)| index)
 }
 
-/// Boxes `(caps, launcher)` for the two status controls immediately left of the
-/// network-label cluster. Both gaps are *visible* pixel gaps between control edges.
+/// Boxes `(caps, launcher)` for the right-side control cluster. When the tray
+/// is enabled, its slot is inserted between Caps Lock and the launcher:
+/// `Caps Lock -> system tray -> MENU -> status labels`. Gaps are visible pixel
+/// distances between the corresponding control edges.
 ///
 /// `network_x` is the left edge of the status-label cluster; its first label is
-/// drawn `left_pad` pixels into that box. Without a status cluster the launcher sits
-/// `network_gap` pixels left of `status_x`, the left edge of the status area.
+/// drawn `left_pad` pixels into that box. Without a status cluster the launcher
+/// sits `launcher_network_gap` pixels left of `status_x`.
 fn status_icon_prefix_spans_for(
     network_x: Option<i32>,
     status_x: i32,
@@ -205,6 +207,9 @@ fn status_icon_prefix_spans_for(
     launcher_network_gap: u32,
     caps_size: u32,
     launcher_size: u32,
+    tray_width: u32,
+    caps_tray_gap: u32,
+    tray_launcher_gap: u32,
 ) -> ((i32, u32), (i32, u32)) {
     let clamp = |v: u32| v.min(i32::MAX as u32) as i32;
     let launcher_right = match network_x {
@@ -213,7 +218,14 @@ fn status_icon_prefix_spans_for(
     }
     .saturating_sub(clamp(launcher_network_gap));
     let launcher_x = launcher_right.saturating_sub(clamp(launcher_size));
-    let caps_right = launcher_x.saturating_sub(clamp(caps_launcher_gap));
+    let caps_to_next_gap = if tray_width > 1 {
+        clamp(caps_tray_gap)
+            .saturating_add(clamp(tray_width))
+            .saturating_add(clamp(tray_launcher_gap))
+    } else {
+        clamp(caps_launcher_gap)
+    };
+    let caps_right = launcher_x.saturating_sub(caps_to_next_gap);
     let caps_x = caps_right.saturating_sub(clamp(caps_size));
     ((caps_x, caps_size), (launcher_x, launcher_size))
 }
@@ -577,13 +589,20 @@ impl Bar {
     }
 
     /// Boxes for Caps Lock and launcher controls before the status-label cluster.
-    /// The launcher is immediately right of Caps Lock. Drawing and click
-    /// hit-testing share these spans.
+    /// When enabled, the system tray is reserved between Caps Lock and MENU.
+    /// Drawing and click hit-testing share these exact spans.
     fn status_icon_prefix_spans(
         &self,
         network_span: Option<(i32, u32)>,
         status_x: i32,
+        systray_width: u32,
+        config: &Config,
     ) -> ((i32, u32), (i32, u32)) {
+        let tray_width = if config.systray_after_caps_lock_active() {
+            systray_width
+        } else {
+            0
+        };
         status_icon_prefix_spans_for(
             network_span.map(|(nx, _)| nx),
             status_x,
@@ -592,25 +611,39 @@ impl Bar {
             self.scaled_px(LAUNCHER_NETWORK_GAP),
             self.caps_icon_size(),
             self.launcher_label_width(),
+            tray_width,
+            self.scaled_px(config.systray_network_gap),
+            self.scaled_px(LAUNCHER_GAP),
         )
     }
 
-    /// Box `(x, width)` of the Caps Lock indicator, just left of the launcher.
-    pub fn caps_span(&self, network_span: Option<(i32, u32)>, status_x: i32) -> (i32, u32) {
-        self.status_icon_prefix_spans(network_span, status_x).0
+    /// Box `(x, width)` of the Caps Lock indicator, left of the optional tray.
+    pub fn caps_span(
+        &self,
+        network_span: Option<(i32, u32)>,
+        status_x: i32,
+        systray_width: u32,
+        config: &Config,
+    ) -> (i32, u32) {
+        self.status_icon_prefix_spans(network_span, status_x, systray_width, config).0
     }
 
-    /// Box `(x, width)` of the launcher button, right of Caps Lock and left of
-    /// the first status label. `None` when text rendering is disabled.
+    /// Box `(x, width)` of the launcher button, right of the optional tray and
+    /// left of the first status label. `None` when text rendering is disabled.
     pub fn launcher_span_for_status(
         &self,
         network_span: Option<(i32, u32)>,
         status_x: i32,
+        systray_width: u32,
+        config: &Config,
     ) -> Option<(i32, u32)> {
         if !cfg!(feature = "text") {
             return None;
         }
-        Some(self.status_icon_prefix_spans(network_span, status_x).1)
+        Some(
+            self.status_icon_prefix_spans(network_span, status_x, systray_width, config)
+                .1,
+        )
     }
 
     /// Width of the right-aligned status-label cluster. Measurements use the
@@ -854,9 +887,12 @@ impl Bar {
         let full_width = monitor.bar_width;
         let tray = systray_width.min(full_width);
         // Legacy far-right placement excludes the tray from the bar window;
-        // the clock-following and before-status layouts overlay a full-width
-        // bar window beneath the separately managed XEmbed tray.
-        let width = if config.systray_centered || config.systray_before_network {
+        // after-Caps, clock-following, and before-status layouts overlay a
+        // full-width bar window beneath the separately managed XEmbed tray.
+        let width = if config.systray_after_caps_lock_active()
+            || config.systray_centered
+            || config.systray_before_network
+        {
             full_width
         } else {
             full_width.saturating_sub(tray)
@@ -1040,7 +1076,8 @@ impl Bar {
         }
 
         // Compact status labels are right-aligned immediately left of the
-        // status area. The system tray has its own centered overlay window.
+        // status area. The XEmbed tray is a separate overlay window inserted
+        // between Caps Lock and MENU in the default layout.
         // Text widths and click spans share the same measured font metrics.
         let mut right_limit = status_x;
         let mut overline: Option<(i32, u32)> = None;
@@ -1061,7 +1098,8 @@ impl Bar {
         // the accent; unlocked stays dimmer but remains visible. The state
         // travels in the clock text.
         let caps_left = if cfg!(feature = "text") {
-            let (caps, launcher) = self.status_icon_prefix_spans(net, status_x);
+            let (caps, launcher) =
+                self.status_icon_prefix_spans(net, status_x, tray, config);
             let (caps_x, caps_sz) = caps;
             if caps_x >= x {
                 let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
@@ -1107,11 +1145,15 @@ impl Bar {
             None
         };
 
-        // Dynamic mode anchors the clock/tray group to the full bar midpoint
-        // and allows only a leftward correction when right-side controls need
-        // space. A wider workspace/layout prefix never pushes it right.
+        // Legacy dynamic mode anchors the clock/tray group to the full bar
+        // midpoint. In after-Caps mode the tray is part of the right-side
+        // controls, so the clock is balanced independently.
         // Preserve the old reserved-space behavior only for legacy modes.
-        if tray > 1 && !config.systray_centered && config.systray_before_network {
+        if tray > 1
+            && !config.systray_after_caps_lock_active()
+            && !config.systray_centered
+            && config.systray_before_network
+        {
             let gap = self
                 .scaled_px(config.systray_network_gap)
                 .min(i32::MAX as u32) as i32;
@@ -1122,14 +1164,17 @@ impl Bar {
             right_limit = right_limit.min(tray_left.saturating_sub(gap).max(0));
         }
 
-        // The dynamic center module anchors the complete clock + tray group
-        // to the monitor midpoint and shifts it left only when right-side
-        // controls encroach. If the tray cannot fit, the clock remains visible
-        // where possible. Drawing, tray positioning, and click handling share
-        // the same measured geometry.
+        // The dynamic center module anchors the clock (and in legacy mode its
+        // tray) to the monitor midpoint. In after-Caps mode, the separate tray
+        // is accounted for by the right-side control cluster. Drawing and click
+        // handling share the same measured geometry.
         let dynamic_center = config.dynamic_center_module && config.systray_centered;
         let dynamic_layout = if dynamic_center {
-            let active_tray = if config.show_systray { tray } else { 0 };
+            let active_tray = if config.show_systray && !config.systray_after_caps_lock_active() {
+                tray
+            } else {
+                0
+            };
             let tray_gap = if active_tray > 1 {
                 self.scaled_px(config.systray_network_gap)
             } else {
@@ -1437,8 +1482,8 @@ mod tests {
         assert!(right_controls_grow.clock_span.0 < centered.clock_span.0);
 
         // A wider workspace/layout prefix must not shift the center group right.
-        // If it blocks the full clock/tray group, hide the tray and keep the
-        // clock at its monitor-centered position where possible.
+        // If it blocks the full legacy clock/tray group, hide the tray and
+        // keep the clock at its monitor-centered position where possible.
         let wider_left = center_module_layout_for(140, 16, 700, 1600, 1600, 200, 10).unwrap();
         assert_eq!(wider_left.tray_clock_right, None);
         assert_eq!(wider_left.clock_span, (730, 140));
@@ -1514,7 +1559,8 @@ mod tests {
         assert_eq!(CAPS_ICON_SIZE, 14);
 
         // Status cluster box at 1700; its first label starts 2 px in. The
-        // Caps Lock-to-launcher gap is 20 px; launcher-to-status remains 15 px.
+        // Without an active tray the Caps Lock-to-launcher gap is 20 px;
+        // launcher-to-status remains 15 px.
         let (caps, launcher) = status_icon_prefix_spans_for(
             Some(1700),
             1900,
@@ -1523,6 +1569,9 @@ mod tests {
             LAUNCHER_NETWORK_GAP,
             10,
             10,
+            0,
+            0,
+            0,
         );
         assert_eq!(caps, (1647, 10));
         assert_eq!(launcher, (1677, 10));
@@ -1541,6 +1590,9 @@ mod tests {
             LAUNCHER_NETWORK_GAP,
             10,
             10,
+            0,
+            0,
+            0,
         );
         assert_eq!(caps, (1845, 10));
         assert_eq!(launcher, (1875, 10));
@@ -1559,6 +1611,9 @@ mod tests {
             LAUNCHER_NETWORK_GAP,
             CAPS_ICON_SIZE,
             LAUNCHER_ICON_SIZE,
+            0,
+            0,
+            0,
         );
         assert_eq!(caps, (1639, 14));
         assert_eq!(launcher, (1673, 14));
@@ -1572,11 +1627,40 @@ mod tests {
             u32::MAX,
             u32::MAX,
             u32::MAX,
+            0,
+            0,
+            0,
         );
         assert_eq!(caps.0, i32::MIN);
         assert_eq!(launcher.0, i32::MIN);
         // The clock's width still excludes both leading status controls.
         assert_eq!(clock_overline_width_scaled(40, 10, 5), 10 + 5 + 40);
+    }
+
+    #[test]
+    fn systray_is_reserved_between_caps_and_launcher() {
+        let (caps, launcher) = status_icon_prefix_spans_for(
+            Some(1700),
+            1900,
+            STATUS_LABEL_LEFT_PAD,
+            LAUNCHER_GAP,
+            LAUNCHER_NETWORK_GAP,
+            CAPS_ICON_SIZE,
+            LAUNCHER_ICON_SIZE,
+            48,
+            10,
+            LAUNCHER_GAP,
+        );
+        let tray_left = caps.0 + caps.1 as i32 + 10;
+        let tray_right = tray_left + 48;
+        assert_eq!(caps.0, 1581);
+        assert_eq!(tray_left, 1605);
+        assert_eq!(tray_right + LAUNCHER_GAP as i32, launcher.0);
+        assert_eq!(launcher.0, 1673);
+        assert_eq!(
+            launcher.0 + launcher.1 as i32 + LAUNCHER_NETWORK_GAP as i32,
+            1700 + STATUS_LABEL_LEFT_PAD as i32
+        );
     }
 
     #[test]

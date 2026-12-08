@@ -374,9 +374,13 @@ fn handle_button(
                     region = Click::LayoutSymbol;
                 }
             } else {
-                // The clock-following or legacy before-status tray overlays
-                // the full bar; only the legacy far-right tray shrinks it.
-                let tray = if wm.config.systray_centered || wm.config.systray_before_network {
+                // The after-Caps, clock-following, or legacy before-status
+                // tray overlays the full bar; only far-right legacy placement
+                // shrinks the bar window.
+                let tray = if wm.config.systray_after_caps_lock_active()
+                    || wm.config.systray_centered
+                    || wm.config.systray_before_network
+                {
                     0
                 } else {
                     wm.systray_width_for(idx)
