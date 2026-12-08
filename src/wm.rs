@@ -217,6 +217,11 @@ pub struct Wm {
     popup_child: Option<(PopupKind, Child)>,
     /// Bar icon that opened the active popup, and the monitor it sits on.
     active_popup: Option<(usize, PopupAnchor)>,
+    /// The mapped window of the active built-in popup, once it has appeared.
+    /// Its unmapping means the popup closed itself (Escape, a click outside,
+    /// a choice), which the bar should show at once rather than at the next
+    /// poll of the child process.
+    popup_window: Option<Window>,
     /// Events that arrived while a pointer grab was active. The nested grab
     /// loop consumes motion/release events and defers everything else so the
     /// main dispatch loop still sees it.
@@ -415,6 +420,7 @@ impl Wm {
             randr,
             popup_child: None,
             active_popup: None,
+            popup_window: None,
             deferred_events: VecDeque::new(),
             popup_grab: false,
             restoring: false,
@@ -791,6 +797,7 @@ impl Wm {
             let popup_monitor = self.active_popup.map(|(mon_idx, _)| mon_idx);
             self.popup_child = None;
             self.active_popup = None;
+            self.popup_window = None;
             if let Some(mon_idx) = popup_monitor {
                 self.draw_bar(mon_idx);
             }
@@ -820,6 +827,33 @@ impl Wm {
                 }
             }
         }
+        self.popup_window = None;
+        if let Some((mon_idx, _)) = self.active_popup.take() {
+            self.draw_bar(mon_idx);
+        }
+    }
+
+    /// An override-redirect window was mapped. If it is the window of the
+    /// built-in popup that was just opened, remember it.
+    pub(crate) fn on_popup_map(&mut self, window: Window) {
+        if self.popup_child.is_none() || self.popup_window.is_some() {
+            return;
+        }
+        let (_, class) = self.atoms.get_wm_class(&self.conn, window);
+        if is_builtin_popup_class(&class) {
+            self.popup_window = Some(window);
+        }
+    }
+
+    /// A window was unmapped or destroyed. When it was the built-in popup's
+    /// window, the popup has closed itself: clear the bar's "open" indicator
+    /// now. The child process is reaped by the next poll; until then it only
+    /// has to be left alone.
+    pub(crate) fn on_popup_unmap(&mut self, window: Window) {
+        if self.popup_window != Some(window) {
+            return;
+        }
+        self.popup_window = None;
         if let Some((mon_idx, _)) = self.active_popup.take() {
             self.draw_bar(mon_idx);
         }
@@ -2455,15 +2489,9 @@ impl Wm {
         self.bar.network_span(status_x, &self.network_text)
     }
 
-    /// Box `(x, width)` of the Caps Lock indicator on monitor `mon_idx`, leftmost
-    /// of the controls before the status-label cluster. Mirrors `Bar::draw`.
-    pub fn caps_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
-        let status_x = self.status_x(mon_idx)?;
-        Some(self.bar.caps_span(self.network_span(mon_idx), status_x))
-    }
-
-    /// Box `(x, width)` of the launcher icon on monitor `mon_idx`: right of
-    /// Caps Lock, immediately left of the status-label cluster. Mirrors `Bar::draw`.
+    /// Box `(x, width)` of the launcher icon on monitor `mon_idx`, immediately
+    /// left of the status-label cluster. Mirrors `Bar::draw`. The Caps Lock
+    /// indicator is not part of this group: it is drawn beside the clock.
     pub fn launcher_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
         let status_x = self.status_x(mon_idx)?;
         self.bar
@@ -2492,9 +2520,11 @@ impl Wm {
         if let Some((network_x, _)) = self.network_span(mon_idx) {
             right = right.min(network_x);
         }
-        let caps = self.caps_span(mon_idx);
-        if let Some((caps_x, _)) = caps {
-            right = right.min(caps_x);
+        // The launcher is the leftmost of the controls before the status
+        // labels; the centred clock and the tray stay clear of it.
+        let launcher = self.launcher_span(mon_idx);
+        if let Some((launcher_x, _)) = launcher {
+            right = right.min(launcher_x.max(0));
         }
         // Preserve the legacy before-status tray reservation in non-centered
         // systray modes. This matches Bar::draw and the previous event
@@ -2505,7 +2535,7 @@ impl Wm {
                 .bar
                 .scaled_px(self.config.systray_network_gap)
                 .min(i32::MAX as u32) as i32;
-            let anchor = caps.map(|(caps_x, _)| caps_x).unwrap_or(right);
+            let anchor = launcher.map(|(launcher_x, _)| launcher_x).unwrap_or(right);
             let tray_left = anchor
                 .saturating_sub(tray_width.min(i32::MAX as u32) as i32)
                 .saturating_sub(tray_gap);
@@ -3178,8 +3208,11 @@ impl Wm {
             Some(idx) => (
                 self.status_width(idx),
                 // The tray follows the clock within the dynamically balanced
-                // center module and remains before right-side controls.
-                self.caps_span(idx).map(|(x, _)| x),
+                // center module and remains before right-side controls: the
+                // launcher when shown, else the status labels.
+                self.launcher_span(idx)
+                    .or_else(|| self.network_span(idx))
+                    .map(|(x, _)| x),
                 self.center_module_layout_for_monitor(idx)
                     .and_then(|layout| layout.tray_clock_right),
             ),
@@ -3692,6 +3725,13 @@ fn next_layout_kind(layouts: &[LayoutKind], current: LayoutKind) -> LayoutKind {
     layouts[(pos + 1) % layouts.len()]
 }
 
+/// True for the window class of a built-in popup (`dwm-rs-network`,
+/// `dwm-rs-calendar`, `dwm-rs-menu`): override-redirect windows created by this
+/// program's own child processes.
+fn is_builtin_popup_class(class: &str) -> bool {
+    class.starts_with("dwm-rs-")
+}
+
 /// The layout `ToggleGaps` switches to: plain tiling when the gapped layout is
 /// active, the gapped layout from everywhere else. Unchanged when the gapped
 /// layout is not configured.
@@ -3722,9 +3762,9 @@ fn normalize_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
 #[cfg(test)]
 mod tests {
     use super::{
-        compositor_backoff, mouse_frame_interval, next_layout_kind, normalize_rects,
-        opaque_border, strip_deleted_suffix, timespec_from_duration, toggle_gap_layout,
-        CHILD_CLEANUP_INTERVAL, MIN_POLL_WAIT,
+        compositor_backoff, is_builtin_popup_class, mouse_frame_interval, next_layout_kind,
+        normalize_rects, opaque_border, strip_deleted_suffix, timespec_from_duration,
+        toggle_gap_layout, CHILD_CLEANUP_INTERVAL, MIN_POLL_WAIT,
     };
     use crate::layout::LayoutKind;
     use crate::util::Rect;
@@ -3887,5 +3927,15 @@ mod tests {
                 Rect::new(0, 200, 1920, 1080),
             ]
         );
+    }
+
+    #[test]
+    fn builtin_popup_windows_are_recognised_by_class() {
+        assert!(is_builtin_popup_class("dwm-rs-network"));
+        assert!(is_builtin_popup_class("dwm-rs-calendar"));
+        assert!(is_builtin_popup_class("dwm-rs-menu"));
+        assert!(!is_builtin_popup_class("firefox"));
+        assert!(!is_builtin_popup_class("dwm-rs"));
+        assert!(!is_builtin_popup_class(""));
     }
 }
