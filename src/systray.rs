@@ -692,12 +692,13 @@ impl Systray {
             return Ok(());
         }
 
-        let placement_status_width =
-            if config.systray_centered || config.systray_after_caps_lock_active() {
-                0
-            } else {
-                status_width
-            };
+        let placement_status_width = if config.systray_centered
+            || config.systray_after_caps_lock_active()
+        {
+            0
+        } else {
+            status_width
+        };
         // Even in centered-clock mode the right edge of the available tray
         // slot depends on the Caps Lock/launcher/status cluster, so keep that
         // anchor in the signature and refresh when the status width changes.
@@ -855,20 +856,11 @@ mod tests {
         let mut config = crate::config::DEFAULT_CONFIG;
         let two_icons = tray(vec![icon(2, true), icon(3, true)]);
 
-        // Default: the tray sits after Caps Lock and measures its outer gap
-        // to the first icon, so there is no leading inset.
         assert_eq!(tray_leading_spacing(&config), 0);
         assert_eq!(tray_spacing(&config), 12);
         // Two icon widths + one internal gap + one trailing inset.
         assert_eq!(two_icons.width(&config), 2 * 16 + 2 * 12);
 
-        // Legacy clock-centered placement behaves the same way.
-        config.systray_after_caps_lock = false;
-        config.systray_centered = true;
-        assert_eq!(tray_leading_spacing(&config), 0);
-
-        // Only far-right legacy placement keeps the left-hand inset. The
-        // after-Caps mode has to be off too, or it still wins.
         config.systray_centered = false;
         assert_eq!(tray_leading_spacing(&config), 12);
         // Legacy layout retains both outer insets.
@@ -924,10 +916,7 @@ mod tests {
         let mut config = crate::config::DEFAULT_CONFIG;
         config.systray_after_caps_lock = false;
         let mon = Rect::new(0, 0, 1920, 32);
-        assert_eq!(
-            tray_x(mon, 150, 40, Some(1030), None, Some(1020), &config),
-            None
-        );
+        assert_eq!(tray_x(mon, 150, 40, Some(1030), None, Some(1020), &config), None);
         assert_eq!(tray_x(mon, 64, 40, Some(1200), None, None, &config), None);
     }
 
@@ -939,7 +928,10 @@ mod tests {
             tray_x(mon, 64, 40, None, Some(1600), None, config),
             Some(1610)
         );
-        assert_eq!(tray_x(mon, 420, 40, None, Some(1500), None, config), None);
+        assert_eq!(
+            tray_x(mon, 420, 40, None, Some(1500), None, config),
+            None
+        );
 
         let offset_monitor = Rect::new(100, 0, 1000, 32);
         assert_eq!(

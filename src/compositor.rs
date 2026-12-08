@@ -1146,11 +1146,7 @@ impl Compositor {
             above_position + 1
         };
         let window = self.children.remove(position);
-        let target = if position < target {
-            target - 1
-        } else {
-            target
-        };
+        let target = if position < target { target - 1 } else { target };
         self.children
             .insert(target.min(self.children.len()), window);
     }

@@ -1080,9 +1080,9 @@ fn checked_command(program: &str, args: &[&str]) -> Result<()> {
     }
 }
 
-/// Wait for a fire-and-forget child on its own thread. A `Child` that is
-/// dropped without `wait` stays a zombie until this process exits, and popups
-/// stay open for a long time.
+/// Transfer a fire-and-forget child to the process-wide child reaper. A
+/// dropped `Child` alone is not waited, so every detached helper must pass
+/// through this function.
 pub(crate) fn reap_in_background(child: Child) {
     crate::children::reap(child);
 }

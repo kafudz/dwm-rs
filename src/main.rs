@@ -33,11 +33,9 @@ fn main() -> Result<()> {
         )
         .init();
 
-    // After an in-place restart (Alt+Shift+R) the programs launched before it
-    // are still our children, but nothing tracks them any more; reap them when
-    // they exit instead of leaving `<defunct>` zombies. Must run before this
-    // process launches anything itself.
-    children::adopt_inherited_children();
+    // Start the shared pidfd-based reaper and register direct children left
+    // behind by an in-place restart. Do this before launching anything else.
+    children::adopt_inherited_children()?;
 
     let mut wm = Wm::new(&DEFAULT_CONFIG)?;
     wm.run()

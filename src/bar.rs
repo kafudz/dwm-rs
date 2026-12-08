@@ -625,8 +625,7 @@ impl Bar {
         systray_width: u32,
         config: &Config,
     ) -> (i32, u32) {
-        self.status_icon_prefix_spans(network_span, status_x, systray_width, config)
-            .0
+        self.status_icon_prefix_spans(network_span, status_x, systray_width, config).0
     }
 
     /// Box `(x, width)` of the launcher button, right of the optional tray and
@@ -1099,7 +1098,8 @@ impl Bar {
         // the accent; unlocked stays dimmer but remains visible. The state
         // travels in the clock text.
         let caps_left = if cfg!(feature = "text") {
-            let (caps, launcher) = self.status_icon_prefix_spans(net, status_x, tray, config);
+            let (caps, launcher) =
+                self.status_icon_prefix_spans(net, status_x, tray, config);
             let (caps_x, caps_sz) = caps;
             if caps_x >= x {
                 let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);

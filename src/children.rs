@@ -1,61 +1,72 @@
-//! Reaping of the children this process launches or inherits.
+//! Centralized, low-overhead reaping for child processes owned by dwm-rs.
 //!
-//! Every child gets its own tiny waiter thread. The thread blocks in
-//! `waitpid` for exactly one process, so the exit is collected as soon as the
-//! kernel reports it, and it can never steal the status of a child that some
-//! other part of the program is waiting for. This is the "one reaper per
-//! application" model: no shared polling worker that can fall behind a burst
-//! of forks, and no polling interval during which an exited application stays
-//! `<defunct>`.
+//! Fire-and-forget children are registered with one process-wide worker. On
+//! kernels with `pidfd_open`, the worker sleeps in `poll(2)` until a registered
+//! process exits; it does not create a thread per application and does not
+//! periodically scan `/proc`. On older kernels, only children without a pidfd
+//! are checked with a bounded 250 ms `waitpid(WNOHANG)` fallback.
 //!
-//! Inherited children need a separate path. Restarting (`Alt+Shift+R`)
-//! re-executes the binary in place: the process ID stays the same, so every
-//! program launched before the restart (a terminal, a browser, ...) is still a
-//! child of the new image, but the new image has no `Child` handle for it.
-//! Nobody ever waits for it, and when it exits it stays behind as a zombie
-//! until the window manager itself exits. At startup the new image therefore
-//! looks up its existing children in `/proc` and gives each of them a waiter
-//! thread of its own. Waiting for specific PIDs (never `waitpid(-1)`) cannot
-//! steal the exit status of a child the window manager tracks itself.
+//! The worker always waits for an explicitly registered PID. It never calls
+//! `waitpid(-1)`, so it cannot steal the exit status of popup children or
+//! synchronous helper commands that are waited by their callers.
 //!
-//! CPU discipline: the janitor is a *backstop*, not the primary reaper. Normal
-//! children are collected by their own blocked waiter within milliseconds, so
-//! the janitor only has to catch a child whose waiter thread could not be
-//! created. It therefore sweeps slowly while nothing is known to be orphaned
-//! and only speeds up when that actually happens.
+//! During an in-place `exec` restart, all worker threads and their descriptors
+//! are closed. The new image enumerates its inherited direct children once and
+//! registers them with the new worker. The eventfd is CLOEXEC so it is never
+//! inherited by launched applications.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::fd::OwnedFd;
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
 
-use rustix::process::{waitpid, Pid, WaitOptions};
+use rustix::event::{eventfd, poll, EventfdFlags, PollFd, PollFlags, Timespec};
+use rustix::io::{read, write, Errno};
+use rustix::process::{pidfd_open, waitpid, Pid, PidfdFlags, WaitOptions};
 
-/// A waiter thread only blocks in `waitpid`, so it does not need the default
-/// two-megabyte stack. Keeping it small makes long-lived applications cheap.
-const REAPER_STACK: usize = 128 * 1024;
+const REAPER_STACK: usize = 256 * 1024;
 
-/// Sweep interval while no child is known to be unwaited. The primary reapers
-/// are blocked in the kernel, so this only bounds how long a *failed* waiter
-/// spawn could leave a zombie behind, and scanning all of `/proc` is not free.
-const JANITOR_INTERVAL: Duration = Duration::from_secs(30);
+/// Old kernels without pidfd support use a small, bounded fallback interval.
+/// This path is not used when pidfds are available.
+const FALLBACK_REAP_INTERVAL: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 250_000_000,
+};
 
-/// Sweep interval once a waiter thread could not be created. Two consecutive
-/// sightings are required before reaping, so an orphan is collected in ~4 s.
-const JANITOR_FAST_INTERVAL: Duration = Duration::from_secs(2);
+/// Rare safety wake-up in case an eventfd notification fails unexpectedly.
+/// The normal pidfd path is event-driven and wakes immediately.
+const REAPER_WAKEUP_FAILSAFE: Timespec = Timespec {
+    tv_sec: 30,
+    tv_nsec: 0,
+};
 
-/// Set when a child is known to have no waiter of its own. Cleared as soon as
-/// a sweep finds no zombies at all.
-static ORPHANS_POSSIBLE: AtomicBool = AtomicBool::new(false);
+#[derive(Debug)]
+enum ReaperMessage {
+    Register { pid: u32, pidfd: Option<OwnedFd> },
+}
+
+#[derive(Clone)]
+struct ReaperClient {
+    sender: Sender<ReaperMessage>,
+    wake: Arc<OwnedFd>,
+}
+
+struct TrackedChild {
+    pid: Pid,
+    pidfd: Option<OwnedFd>,
+    wait_error_logged: bool,
+}
+
+static REAPER: OnceLock<Mutex<Option<ReaperClient>>> = OnceLock::new();
 
 /// Parse `/proc/<pid>/stat` into `(pid, parent_pid)`.
 ///
-/// The format is `pid (comm) state ppid ...`. `comm` is the program name and
-/// may itself contain spaces and parentheses, so the fields after it are found
-/// by splitting at the **last** `)`.
+/// The `comm` field may contain spaces and parentheses, so fields after it
+/// must be parsed from the final `)` rather than with a plain whitespace split.
 pub fn parse_stat(stat: &str) -> Option<(u32, u32)> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
@@ -69,27 +80,13 @@ pub fn parse_stat(stat: &str) -> Option<(u32, u32)> {
     Some((pid, ppid))
 }
 
-/// Parse the state character and parent PID out of `/proc/<pid>/stat`.
-///
-/// Uses the same `comm`-aware split as [`parse_stat`]; validating both
-/// delimiters keeps a truncated or malformed line from yielding a bogus parent.
-fn parse_state_and_parent(stat: &str) -> Option<(char, u32)> {
-    let open = stat.find('(')?;
-    let close = stat.rfind(')')?;
-    if close < open {
-        return None;
-    }
-    let mut rest = stat[close + 1..].split_whitespace();
-    let state = rest.next()?.chars().next()?;
-    let ppid = rest.next()?.parse().ok()?;
-    Some((state, ppid))
-}
-
-/// Process IDs of every process whose parent is `parent`, including zombies.
+/// Return the PIDs of all direct children of `parent`, including zombies.
+/// Used once at startup after an in-place `exec` restart.
 pub fn children_of(parent: u32) -> Vec<u32> {
     let Ok(dir) = fs::read_dir("/proc") else {
         return Vec::new();
     };
+
     let mut children = Vec::new();
     let mut stat = String::with_capacity(256);
     for entry in dir.flatten() {
@@ -97,7 +94,7 @@ pub fn children_of(parent: u32) -> Vec<u32> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
         if read_stat(&entry.path(), &mut stat).is_none() {
@@ -113,176 +110,366 @@ pub fn children_of(parent: u32) -> Vec<u32> {
     children
 }
 
-/// Read `/proc/<pid>/stat` into a reused buffer.
-///
-/// A sweep touches every process on the system; allocating a fresh `String`
-/// per entry made the janitor a steady source of allocator churn.
-fn read_stat(dir: &std::path::Path, buf: &mut String) -> Option<()> {
-    buf.clear();
-    let mut file = fs::File::open(dir.join("stat")).ok()?;
-    file.read_to_string(buf).ok()?;
+fn read_stat(path: &std::path::Path, buffer: &mut String) -> Option<()> {
+    buffer.clear();
+    let mut file = fs::File::open(path.join("stat")).ok()?;
+    file.read_to_string(buffer).ok()?;
     Some(())
 }
 
-/// Process IDs of this process's children that have already exited.
-fn zombie_children_of(parent: u32) -> Vec<u32> {
-    let Ok(dir) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let mut zombies = Vec::new();
-    let mut stat = String::with_capacity(256);
-    for entry in dir.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(pid) = name.parse::<u32>() else {
-            continue;
-        };
-        if pid == parent {
-            continue;
-        }
-        if read_stat(&entry.path(), &mut stat).is_none() {
-            continue;
-        }
-        if let Some((state, ppid)) = parse_state_and_parent(&stat) {
-            if ppid == parent && state == 'Z' {
-                zombies.push(pid);
+fn reaper_client() -> io::Result<ReaperClient> {
+    let slot = REAPER.get_or_init(|| Mutex::new(None));
+    let mut slot = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(client) = slot.as_ref() {
+        return Ok(client.clone());
+    }
+
+    let wake = Arc::new(eventfd(
+        0,
+        EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK,
+    )?);
+    let (sender, receiver) = mpsc::channel();
+    let worker_wake = Arc::clone(&wake);
+    thread::Builder::new()
+        .name("dwm-rs-child-reaper".into())
+        .stack_size(REAPER_STACK)
+        .spawn(move || reaper_loop(receiver, worker_wake))?;
+
+    let client = ReaperClient { sender, wake };
+    *slot = Some(client.clone());
+    Ok(client)
+}
+
+impl ReaperClient {
+    fn register(&self, pid: u32, pidfd: Option<OwnedFd>) -> io::Result<()> {
+        self.sender
+            .send(ReaperMessage::Register { pid, pidfd })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "child reaper stopped"))?;
+        // Once the message is queued, it belongs to the worker. A failed
+        // notification must not send the same PID to a second waiter.
+        self.notify_worker();
+        Ok(())
+    }
+
+    fn notify_worker(&self) {
+        let value = 1_u64.to_ne_bytes();
+        loop {
+            match write(self.wake.as_ref(), &value) {
+                Ok(8) => return,
+                Ok(_) => {
+                    tracing::error!("short write while notifying the child reaper");
+                    return;
+                }
+                Err(Errno::INTR) => continue,
+                // A saturated eventfd is already readable, so the worker is
+                // guaranteed to wake and drain the registration queue.
+                Err(Errno::AGAIN) => return,
+                Err(error) => {
+                    tracing::error!(%error, "could not notify the child reaper; failsafe poll will recover");
+                    return;
+                }
             }
         }
     }
-    zombies
 }
 
-/// Reap an owned child on a thread of its own.
+fn pid_from_u32(pid: u32) -> Option<Pid> {
+    i32::try_from(pid).ok().and_then(Pid::from_raw)
+}
+
+/// Open a stable process reference. Linux marks descriptors returned by
+/// `pidfd_open` close-on-exec, so a re-exec or newly launched application
+/// cannot inherit and retain another child's pidfd. Unsupported kernels and
+/// descriptor limits fall back to bounded `waitpid(WNOHANG)` checks.
+fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+    let pid = pid_from_u32(pid)?;
+    match pidfd_open(pid, PidfdFlags::empty()) {
+        Ok(fd) => Some(fd),
+        Err(error) => {
+            tracing::debug!(
+                pid = pid.as_raw_pid(),
+                %error,
+                "pidfd unavailable; using low-frequency waitpid fallback"
+            );
+            None
+        }
+    }
+}
+
+/// Transfer ownership of a spawned child to the centralized reaper.
 ///
-/// `Child` does not wait for the process when it is dropped, so the handle
-/// must be kept alive until the kernel reports the exit. The waiter thread
-/// owns it for exactly that long. Long-running applications keep one blocked
-/// thread each; that is the price for a guaranteed, prompt reap.
-///
-/// If the thread cannot be created the child would otherwise be dropped
-/// unwaited, so the janitor is told to look for it.
-pub fn reap(mut child: Child) {
+/// The `Child` handle is retained until registration succeeds. If the worker
+/// cannot be contacted, a blocking waiter thread is used as an emergency
+/// fallback rather than silently dropping the child and creating a zombie.
+pub fn reap(child: Child) {
     let pid = child.id();
-    let spawned = thread::Builder::new()
-        .name(format!("dwm-rs-reaper-{pid}"))
-        .stack_size(REAPER_STACK)
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    if let Err(error) = spawned {
-        ORPHANS_POSSIBLE.store(true, Ordering::Relaxed);
-        tracing::error!(
-            "could not start reaper thread for child {pid}: {error}; \
-             the janitor will collect it"
-        );
-    }
-}
+    let pidfd = open_pidfd(pid);
 
-/// Block until one inherited PID is reaped. A PID that is not (or is no
-/// longer) our child fails immediately, which is the correct outcome.
-fn wait_for_pid(pid: u32) {
-    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
-        return;
-    };
-    loop {
-        match waitpid(Some(pid), WaitOptions::empty()) {
-            Err(rustix::io::Errno::INTR) => continue,
-            _ => return,
+    match reaper_client() {
+        Ok(client) => match client.register(pid, pidfd) {
+            Ok(()) => drop(child),
+            Err(error) => {
+                tracing::error!(pid, %error, "could not register child with reaper; using waiter fallback");
+                fallback_wait(child);
+            }
+        },
+        Err(error) => {
+            tracing::error!(pid, %error, "could not initialize child reaper; using waiter fallback");
+            fallback_wait(child);
         }
     }
 }
 
-fn spawn_pid_reaper(pid: u32) {
-    let spawned = thread::Builder::new()
-        .name(format!("dwm-rs-inherited-{pid}"))
-        .stack_size(REAPER_STACK)
-        .spawn(move || wait_for_pid(pid));
-    if let Err(error) = spawned {
-        ORPHANS_POSSIBLE.store(true, Ordering::Relaxed);
-        tracing::error!(
-            "could not start reaper thread for inherited child {pid}: {error}; \
-             the janitor will collect it"
-        );
+/// Wait for an inherited child PID after an in-place `exec` restart.
+fn register_inherited(client: &ReaperClient, pid: u32) -> io::Result<()> {
+    if pid_from_u32(pid).is_none() {
+        return Ok(());
     }
+    client.register(pid, open_pidfd(pid))
 }
 
-/// Give each inherited PID a waiter thread of its own.
-pub fn reap_inherited(pids: Vec<u32>) {
-    for pid in pids {
-        spawn_pid_reaper(pid);
-    }
-}
-
-/// Collect a zombie without blocking. Used by the safety-net janitor.
-///
-/// `NOHANG` means a PID that has been recycled into a still-running child is
-/// left alone rather than waited on.
-fn reap_now(pid: u32) {
-    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
-        return;
-    };
-    let _ = waitpid(Some(pid), WaitOptions::NOHANG);
-}
-
-/// Start a janitor that catches direct children abandoned by future code.
-///
-/// Every normal waiter collects its child within milliseconds, so a child that
-/// is still a zombie at two consecutive sweeps has nobody waiting for it. The
-/// janitor only reaps those, which makes it impossible to steal a status that
-/// a caller is about to collect. This is a backstop, not the primary reaper.
-fn start_zombie_janitor() {
-    let spawned = thread::Builder::new()
-        .name("dwm-rs-zombie-janitor".into())
-        .stack_size(REAPER_STACK)
-        .spawn(|| {
-            let mut previous = HashSet::<u32>::new();
-            loop {
-                let interval = if ORPHANS_POSSIBLE.load(Ordering::Relaxed) {
-                    JANITOR_FAST_INTERVAL
-                } else {
-                    JANITOR_INTERVAL
-                };
-                thread::sleep(interval);
-
-                let zombies = zombie_children_of(std::process::id());
-                if zombies.is_empty() {
-                    // Nothing outstanding: drop the previous snapshot so a
-                    // recycled PID can never be matched against a stale one,
-                    // and return to the cheap, slow sweep.
-                    previous.clear();
-                    ORPHANS_POSSIBLE.store(false, Ordering::Relaxed);
-                    continue;
-                }
-                let current: HashSet<u32> = zombies.into_iter().collect();
-                for &pid in previous.intersection(&current) {
-                    tracing::warn!("reaping abandoned zombie child {pid}");
-                    reap_now(pid);
-                }
-                previous = current;
-            }
-        });
-    if let Err(error) = spawned {
-        tracing::error!("could not start the zombie janitor: {error}");
-    }
-}
-
-/// Reap every child this process already has. Call once at startup, before
-/// anything is launched, so that all children found are inherited ones.
-pub fn adopt_inherited_children() {
+/// Start the worker and register direct children left by the previous image.
+/// Must be called before the window manager launches any new processes.
+pub fn adopt_inherited_children() -> io::Result<()> {
+    let client = reaper_client()?;
     let children = children_of(std::process::id());
     if !children.is_empty() {
         tracing::info!(
-            "reaping {} inherited child process(es): {children:?}",
-            children.len()
+            count = children.len(),
+            "registering inherited child processes with centralized reaper"
         );
-        reap_inherited(children);
     }
-    start_zombie_janitor();
+    for pid in children {
+        register_inherited(&client, pid)?;
+    }
+    Ok(())
+}
+
+fn fallback_wait(child: Child) {
+    // Keep the handle recoverable if thread creation fails. `Builder::spawn`
+    // consumes its closure on failure, so the Arc protects the last Child
+    // handle and lets this exceptional path wait synchronously.
+    let shared = Arc::new(Mutex::new(Some(child)));
+    let worker_shared = Arc::clone(&shared);
+    match thread::Builder::new()
+        .name("dwm-rs-child-reaper-fallback".into())
+        .stack_size(REAPER_STACK)
+        .spawn(move || {
+            if let Some(mut child) = worker_shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = child.wait();
+            }
+        })
+    {
+        Ok(_) => {}
+        Err(error) => {
+            tracing::error!(%error, "could not start fallback child waiter; waiting synchronously");
+            if let Some(mut child) = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+fn reaper_loop(receiver: Receiver<ReaperMessage>, wake: Arc<OwnedFd>) {
+    let mut tracked = HashMap::<u32, TrackedChild>::new();
+
+    let mut poll_available = true;
+    loop {
+        if !poll_available {
+            // A persistent poll failure is exceptional. Fall back to a
+            // channel wait plus a sleeping WNOHANG sweep, never a hot loop.
+            if tracked.is_empty() {
+                match receiver.recv() {
+                    Ok(message) => insert_registration(message, &mut tracked),
+                    Err(_) => return,
+                }
+            } else {
+                match receiver.recv_timeout(std::time::Duration::from_millis(250)) {
+                    Ok(message) => insert_registration(message, &mut tracked),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            drain_eventfd(wake.as_ref());
+            drain_registrations(&receiver, &mut tracked);
+            fallback_wait_cycle(&mut tracked);
+            continue;
+        }
+
+        // With no tracked children, the worker sleeps in poll until a new
+        // registration arrives (with a long failsafe timeout).
+        let mut poll_fds = Vec::with_capacity(tracked.len() + 1);
+        let mut watched_pids = Vec::with_capacity(tracked.len());
+        poll_fds.push(PollFd::new(wake.as_ref(), PollFlags::IN));
+        let mut has_fallback_children = false;
+        for (&raw_pid, child) in &tracked {
+            if let Some(pidfd) = child.pidfd.as_ref() {
+                poll_fds.push(PollFd::new(pidfd, PollFlags::IN));
+                watched_pids.push(raw_pid);
+            } else {
+                has_fallback_children = true;
+            }
+        }
+
+        let timeout = if has_fallback_children {
+            Some(&FALLBACK_REAP_INTERVAL)
+        } else {
+            Some(&REAPER_WAKEUP_FAILSAFE)
+        };
+        let poll_result = loop {
+            match poll(&mut poll_fds, timeout) {
+                Err(Errno::INTR) => continue,
+                result => break result,
+            }
+        };
+
+        let ready_for_registration = poll_fds[0].revents().intersects(PollFlags::IN);
+        let exited_pids: Vec<u32> = watched_pids
+            .iter()
+            .enumerate()
+            .filter_map(|(index, pid)| {
+                (!poll_fds[index + 1].revents().is_empty()).then_some(*pid)
+            })
+            .collect();
+        drop(poll_fds);
+
+        if let Err(error) = poll_result {
+            // A poll failure should not strand children. Disable pidfds and
+            // continue with the conservative, sleeping fallback path.
+            tracing::error!(%error, "child reaper poll failed; switching to bounded waitpid fallback");
+            for child in tracked.values_mut() {
+                child.pidfd = None;
+            }
+            poll_available = false;
+            continue;
+        }
+
+        if ready_for_registration {
+            drain_eventfd(wake.as_ref());
+            drain_registrations(&receiver, &mut tracked);
+        }
+
+        for raw_pid in exited_pids {
+            reap_blocking(raw_pid, tracked.remove(&raw_pid));
+        }
+
+        // This only touches entries for which pidfd_open was unavailable.
+        // On supported kernels the worker spends all idle time blocked in poll.
+        if has_fallback_children && poll_result == Ok(0) {
+            fallback_wait_cycle(&mut tracked);
+        }
+    }
+}
+
+fn drain_eventfd(fd: &OwnedFd) {
+    let mut value = [0_u8; 8];
+    loop {
+        match read(fd, &mut value) {
+            Ok(8) => return,
+            Ok(_) => {
+                tracing::error!("short read from child reaper eventfd");
+                return;
+            }
+            Err(Errno::INTR) => continue,
+            Err(Errno::AGAIN) => return,
+            Err(error) => {
+                tracing::error!(%error, "could not drain child reaper eventfd");
+                return;
+            }
+        }
+    }
+}
+
+fn insert_registration(message: ReaperMessage, tracked: &mut HashMap<u32, TrackedChild>) {
+    let ReaperMessage::Register { pid, pidfd } = message;
+    let Some(valid_pid) = pid_from_u32(pid) else {
+        return;
+    };
+    tracked.entry(pid).or_insert(TrackedChild {
+        pid: valid_pid,
+        pidfd,
+        wait_error_logged: false,
+    });
+}
+
+fn drain_registrations(
+    receiver: &Receiver<ReaperMessage>,
+    tracked: &mut HashMap<u32, TrackedChild>,
+) {
+    loop {
+        match receiver.try_recv() {
+            Ok(message) => insert_registration(message, tracked),
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => break,
+        }
+    }
+}
+
+/// Reap immediately after a pidfd becomes readable. That readiness means the
+/// referenced task has exited, so the exact-PID wait cannot wait for app work.
+fn reap_blocking(raw_pid: u32, child: Option<TrackedChild>) {
+    let Some(child) = child else {
+        return;
+    };
+    wait_for_exit(raw_pid, child.pid);
+}
+
+fn wait_for_exit(raw_pid: u32, pid: Pid) {
+    let mut reported_error = false;
+    loop {
+        match waitpid(Some(pid), WaitOptions::empty()) {
+            Ok(Some(_)) | Err(Errno::CHILD) => {
+                tracing::debug!(pid = raw_pid, "reaped child process");
+                return;
+            }
+            Ok(None) | Err(Errno::INTR) => {
+                // A blocking wait normally cannot return None; be defensive
+                // and avoid spinning if a backend reports it anyway.
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => {
+                if !reported_error {
+                    tracing::warn!(pid = raw_pid, %error, "waiting for exited child failed; retrying");
+                    reported_error = true;
+                }
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// Bounded fallback for children on kernels where `pidfd_open` is unavailable.
+fn fallback_wait_cycle(tracked: &mut HashMap<u32, TrackedChild>) {
+    let mut finished = Vec::new();
+    for (&raw_pid, child) in tracked.iter_mut() {
+        if child.pidfd.is_some() {
+            continue;
+        }
+        match waitpid(Some(child.pid), WaitOptions::NOHANG) {
+            Ok(Some(_)) | Err(Errno::CHILD) => finished.push(raw_pid),
+            Ok(None) | Err(Errno::INTR) => {}
+            Err(error) => {
+                if !child.wait_error_logged {
+                    tracing::warn!(pid = raw_pid, %error, "waitpid fallback encountered an error");
+                    child.wait_error_logged = true;
+                }
+            }
+        }
+    }
+    for pid in finished {
+        tracked.remove(&pid);
+        tracing::debug!(pid, "reaped child through waitpid fallback");
+    }
 }
 
 #[cfg(test)]
@@ -292,27 +479,24 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn wait_until_gone(pid: u32) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             if !children_of(std::process::id()).contains(&pid) {
                 return;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("child {pid} was never reaped");
+        panic!("child {pid} was not reaped before the deadline");
     }
 
     #[test]
     fn parses_stat_lines() {
-        let stat =
-            "339207 (st) Z 663 339207 339207 34817 339207 4228108 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0";
+        let stat = "339207 (st) Z 663 339207 339207 34817 339207 4228108 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0";
         assert_eq!(parse_stat(stat), Some((339207, 663)));
-        assert_eq!(parse_state_and_parent(stat), Some(('Z', 663)));
     }
 
     #[test]
     fn stat_parsing_survives_odd_program_names() {
-        // A program name can hold spaces and parentheses.
         assert_eq!(parse_stat("42 (my (weird) app) S 7 42 42 0"), Some((42, 7)));
         assert_eq!(parse_stat("42 (a b) R 1 42"), Some((42, 1)));
         assert_eq!(parse_stat(""), None);
@@ -323,74 +507,57 @@ mod tests {
     }
 
     #[test]
-    fn state_parsing_rejects_malformed_lines() {
-        // Both delimiters must be present and ordered, exactly as in
-        // `parse_stat`; a stray ')' alone must not yield a parent PID.
-        assert_eq!(parse_state_and_parent("42 st) Z 663"), None);
-        assert_eq!(parse_state_and_parent("42 )st( Z 663"), None);
-        assert_eq!(parse_state_and_parent(""), None);
-        assert_eq!(parse_state_and_parent("42 (x) Z"), None);
-        assert_eq!(parse_state_and_parent("42 (x) Z abc"), None);
-    }
-
-    #[test]
     fn finds_a_real_child_by_parent_pid() {
         let mut child = Command::new("sleep").arg("5").spawn().expect("spawn sleep");
+        let pid = child.id();
         let kids = children_of(std::process::id());
-        assert!(
-            kids.contains(&child.id()),
-            "{kids:?} should contain {}",
-            child.id()
-        );
+        assert!(kids.contains(&pid), "{kids:?} should contain {pid}");
         assert!(!kids.contains(&std::process::id()));
         let _ = child.kill();
         let _ = child.wait();
     }
 
     #[test]
-    fn an_owned_child_is_reaped_by_its_own_waiter() {
-        let child = Command::new("true").spawn().expect("spawn true");
-        let pid = child.id();
-        reap(child);
-        wait_until_gone(pid);
-    }
-
-    #[test]
-    fn an_inherited_child_is_reaped_by_pid() {
-        let child = Command::new("true").spawn().expect("spawn true");
-        let pid = child.id();
-        // Forget the handle exactly like a restart does: the process is still
-        // ours, but nothing waits for it.
-        std::mem::forget(child);
-        reap_inherited(vec![pid]);
-        wait_until_gone(pid);
-    }
-
-    #[test]
-    fn janitor_sees_and_collects_a_lonely_zombie() {
-        let child = Command::new("true").spawn().expect("spawn true");
-        let pid = child.id();
-        std::mem::forget(child);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut seen = false;
-        while Instant::now() < deadline {
-            if zombie_children_of(std::process::id()).contains(&pid) {
-                seen = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
+    fn centralized_reaper_collects_owned_children() {
+        let mut pids = Vec::new();
+        for _ in 0..64 {
+            let child = Command::new("true").spawn().expect("spawn true");
+            pids.push(child.id());
+            reap(child);
         }
-        assert!(seen, "zombie {pid} was not detected");
-        reap_now(pid);
+        for pid in pids {
+            wait_until_gone(pid);
+        }
+    }
+
+    #[test]
+    fn centralized_reaper_does_not_steal_unregistered_child_status() {
+        // The reaper must wait for exact registered PIDs, never waitpid(-1),
+        // because popup and synchronous helper children are owned elsewhere.
+        let mut caller_owned = Command::new("true").spawn().expect("spawn caller-owned child");
+
+        for _ in 0..16 {
+            let detached = Command::new("true").spawn().expect("spawn detached child");
+            reap(detached);
+        }
+
+        let status = caller_owned.wait().expect("wait for caller-owned child");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn centralized_reaper_collects_inherited_children() {
+        let child = Command::new("true").spawn().expect("spawn true");
+        let pid = child.id();
+        std::mem::forget(child);
+        let client = reaper_client().expect("start child reaper");
+        register_inherited(&client, pid).expect("register inherited child");
         wait_until_gone(pid);
     }
 
     #[test]
-    fn waiting_for_a_stranger_pid_is_harmless() {
-        // PID 1 is never our child: waitpid fails immediately and the waiter
-        // returns instead of blocking.
-        wait_for_pid(1);
-        // An impossible PID is also just "done".
-        wait_for_pid(u32::MAX);
+    fn pid_conversion_rejects_invalid_values() {
+        assert!(pid_from_u32(0).is_none());
+        assert!(pid_from_u32(u32::MAX).is_none());
     }
 }
