@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output as ProcessOutput, Stdio};
 use std::sync::Arc;
 use std::thread;
