@@ -55,3 +55,12 @@ Each one drops the named pixmap (it may be an intermediate size), re-names it
 from the server's current one, and repaints the whole outer rectangle. The
 event loop sleeps until the next due repaint via `poll(2)`; nothing runs when no
 window was resized.
+
+## Client redraw request (second follow-up)
+
+If a line survived the repaints, the stale pixels are inside the client's own
+window pixmap (for example the strip beside a terminal's cell grid that the
+client does not draw after a resize), so no compositor repaint can remove it.
+From the second settle step on, the compositor now also sends the window a
+synthetic `Expose` for its whole interior. Clients redraw on Expose, exactly as
+they would on a server that does not composite. The event changes no pixels.

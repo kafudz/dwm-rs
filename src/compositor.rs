@@ -56,10 +56,11 @@ use x11rb::protocol::render::{
 use x11rb::protocol::shape::{self, ConnectionExt as ShapeConnectionExt, SK, SO};
 use x11rb::protocol::sync::{self, ConnectionExt as SyncConnectionExt, Fence};
 use x11rb::protocol::xfixes::{ConnectionExt as XfixesConnectionExt, Region};
+use x11rb::protocol::xproto::EXPOSE_EVENT;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConnectionExt as XprotoConnectionExt,
-    CreateWindowAux, EventMask, ImageFormat, MapState, Pixmap, Rectangle, Visualid, Window,
-    WindowClass,
+    CreateWindowAux, EventMask, ExposeEvent, ImageFormat, MapState, Pixmap, Rectangle, Visualid,
+    Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -962,6 +963,25 @@ impl Compositor {
                 // Drop the named pixmap too: a surface taken mid-resize may be
                 // an intermediate size the server has since replaced.
                 release_surface(conn, entry);
+                // Repainting what the client left in its pixmap cannot fix a
+                // strip the client never drew (the padding beside a terminal's
+                // cell grid, say): the stale pixels live in the window itself.
+                // Ask the client to redraw everything with a synthetic Expose,
+                // the same request a non-composited server makes for newly
+                // exposed area. It changes no pixels by itself.
+                if step >= 1 {
+                    let event = ExposeEvent {
+                        response_type: EXPOSE_EVENT,
+                        sequence: 0,
+                        window,
+                        x: 0,
+                        y: 0,
+                        width: entry.w,
+                        height: entry.h,
+                        count: 0,
+                    };
+                    let _ = conn.send_event(false, window, EventMask::EXPOSURE, event);
+                }
             }
             self.damage_window(window);
             self.dirty = true;
