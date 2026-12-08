@@ -298,9 +298,9 @@ pub struct CalendarInvocation {
     /// (`--anchor-right N`). Right-aligns the popup under that item; the clock
     /// leaves it unset so the calendar stays centred.
     pub anchor_right: Option<i32>,
-    /// Absolute x of the centre of the bar icon a status popup belongs to
-    /// (`--anchor-center N`). The popup is centred under that point (kept on
-    /// screen), so it hangs exactly below the icon.
+    /// Absolute x of the centre of the bar control that opened the popup
+    /// (`--anchor-center N`). Used by status popups and the dynamically placed
+    /// clock calendar; the popup is centred under that point and kept on screen.
     pub anchor_center: Option<i32>,
 }
 
@@ -506,16 +506,23 @@ fn popup_origin(
     area: Rect,
     bottom: bool,
     anchor_right: Option<i32>,
+    anchor_center: Option<i32>,
     m: &Metrics,
     screen_w: u32,
     screen_h: u32,
 ) -> (i16, i16) {
-    let x = match anchor_right {
-        // Hang below the bar item, right edges aligned.
-        Some(right) => right.saturating_sub(m.width as i32),
-        None => area
+    // Prefer the centre of the clicked control. This matters when the clock is
+    // dynamically shifted away from the monitor midpoint to make room for the
+    // right-side status controls. Keep the older right-edge anchor as a
+    // compatibility fallback for callers that still use it.
+    let x = if let Some(centre) = anchor_center {
+        centre.saturating_sub((m.width / 2) as i32)
+    } else if let Some(right) = anchor_right {
+        right.saturating_sub(m.width as i32)
+    } else {
+        area
             .x
-            .saturating_add((area.w.saturating_sub(m.width) / 2) as i32),
+            .saturating_add((area.w.saturating_sub(m.width) / 2) as i32)
     };
     let y = if bottom {
         area.y
@@ -883,6 +890,7 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         area,
         invocation.bottom,
         invocation.anchor_right,
+        invocation.anchor_center,
         &m,
         screen_w,
         screen_h,
@@ -1099,16 +1107,27 @@ mod tests {
     fn popup_is_centred_and_kept_on_screen() {
         let m = test_metrics();
         let area = Rect::new(0, 30, 1920, 1050);
-        let (x, y) = popup_origin(area, false, None, &m, 1920, 1080);
+        let (x, y) = popup_origin(area, false, None, None, &m, 1920, 1080);
         assert_eq!((i32::from(x), i32::from(y)), ((1920 - 336) / 2, 34));
-        let (_, y) = popup_origin(area, true, None, &m, 1920, 1080);
+        let (_, y) = popup_origin(area, true, None, None, &m, 1920, 1080);
         assert_eq!(i32::from(y), 30 + 1050 - 360);
         let tiny = Rect::new(0, 0, 100, 100);
-        let (x, y) = popup_origin(tiny, false, None, &m, 100, 100);
+        let (x, y) = popup_origin(tiny, false, None, None, &m, 100, 100);
         assert_eq!((x, y), (0, 0));
         // An explicit anchor aligns the popup under the invoking bar item.
-        let (x, y) = popup_origin(area, false, Some(1900), &m, 1920, 1080);
+        let (x, y) = popup_origin(area, false, Some(1900), None, &m, 1920, 1080);
         assert_eq!((i32::from(x), i32::from(y)), (1900 - 336, 34));
+
+        // Dynamic clock placement may move left of the monitor midpoint. The
+        // calendar must follow the actual clock anchor, not recenter itself.
+        let (x, y) = popup_origin(area, false, None, Some(430), &m, 1920, 1080);
+        assert_eq!((i32::from(x), i32::from(y)), (430 - 168, 34));
+
+        // Keep the anchored popup fully inside the screen near either edge.
+        let (left_x, _) = popup_origin(area, false, None, Some(20), &m, 1920, 1080);
+        let (right_x, _) = popup_origin(area, false, None, Some(1910), &m, 1920, 1080);
+        assert_eq!(left_x, 0);
+        assert_eq!(right_x, 1584);
     }
 
     #[test]

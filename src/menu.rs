@@ -84,6 +84,9 @@ const MAX_DESKTOP_ENTRY_BYTES: usize = 1024 * 1024;
 pub struct MenuInvocation {
     pub mode: MenuMode,
     pub geometry: Option<Rect>,
+    /// Absolute X coordinate of the clicked launcher centre. Keyboard-opened
+    /// menus leave this unset and retain their screen-centred placement.
+    pub anchor_center: Option<i32>,
 }
 
 /// Parse `--menu apps|commands [--geometry x,y,w,h]` and the short `--commands` form.
@@ -113,6 +116,7 @@ fn parse_menu_args(args: &[String]) -> Result<MenuInvocation> {
     };
 
     let mut geometry = None;
+    let mut anchor_center = None;
     let mut i = 0;
     while i < rest.len() {
         let arg = &rest[i];
@@ -130,9 +134,27 @@ fn parse_menu_args(args: &[String]) -> Result<MenuInvocation> {
             i += 1;
             continue;
         }
+        if arg == "--anchor-center" {
+            let value = rest
+                .get(i + 1)
+                .map(String::as_str)
+                .ok_or_else(|| anyhow!("--anchor-center needs a pixel position"))?;
+            anchor_center = Some(value.parse()?);
+            i += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--anchor-center=") {
+            anchor_center = Some(value.parse()?);
+            i += 1;
+            continue;
+        }
         return Err(anyhow!("unknown menu argument: {arg}"));
     }
-    Ok(MenuInvocation { mode, geometry })
+    Ok(MenuInvocation {
+        mode,
+        geometry,
+        anchor_center,
+    })
 }
 
 pub(crate) fn parse_rect(value: &str) -> Result<Rect> {
@@ -788,12 +810,19 @@ pub(crate) fn keymap(conn: &RustConnection) -> Result<KeyMap> {
     ))
 }
 
-fn menu_rect(area: Rect, screen_width: u32, screen_height: u32) -> (i16, i16, u16, u16) {
+fn menu_rect(
+    area: Rect,
+    screen_width: u32,
+    screen_height: u32,
+    anchor_center: Option<i32>,
+) -> (i16, i16, u16, u16) {
     let margin_y = 80u32.min(area.h / 2);
     let limit = u32::from(u16::MAX);
     let width = MENU_WIDTH.min(area.w).min(screen_width).clamp(1, limit);
     let height = area.h.saturating_sub(margin_y * 2).clamp(1, 560.min(limit));
-    let x = area.x.saturating_add(((area.w - width) / 2) as i32);
+    let x = anchor_center
+        .map(|centre| centre.saturating_sub((width / 2) as i32))
+        .unwrap_or_else(|| area.x.saturating_add(((area.w - width) / 2) as i32));
     let y = area.y.saturating_add(margin_y as i32);
     let max_x = screen_width.saturating_sub(width) as i32;
     let max_y = screen_height.saturating_sub(height) as i32;
@@ -1460,6 +1489,7 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
         area,
         u32::from(screen.width_in_pixels),
         u32::from(screen.height_in_pixels),
+        invocation.anchor_center,
     );
     let width = u32::from(width_u16);
     let max_height = u32::from(height_u16);
@@ -1564,14 +1594,24 @@ mod tests {
             "apps".to_owned(),
             "--geometry".to_owned(),
             "10,20,400,500".to_owned(),
+            "--anchor-center".to_owned(),
+            "1234".to_owned(),
         ];
         let invocation = parse_cli(&args).unwrap().unwrap();
         assert_eq!(invocation.mode, MenuMode::Apps);
         assert_eq!(invocation.geometry, Some(Rect::new(10, 20, 400, 500)));
+        assert_eq!(invocation.anchor_center, Some(1234));
         assert_eq!(
             parse_cli(&["--commands".to_owned()]).unwrap().unwrap().mode,
             MenuMode::Commands
         );
+        assert!(parse_cli(&[
+            "--menu".to_owned(),
+            "apps".to_owned(),
+            "--anchor-center".to_owned(),
+        ])
+        .unwrap()
+        .is_err());
         assert!(parse_cli(&["--wm".to_owned()]).is_none());
     }
 
@@ -1681,9 +1721,20 @@ Terminal=false
 
     #[test]
     fn menu_window_is_400_pixels_wide() {
-        let (x, _, width, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080);
+        let (x, _, width, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, None);
         assert_eq!(width, 400);
         assert_eq!(x, 760);
+
+        let (anchored_x, _, _, _) =
+            menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, Some(1000));
+        assert_eq!(anchored_x, 800);
+
+        let (left_x, _, _, _) =
+            menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, Some(20));
+        let (right_x, _, _, _) =
+            menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, Some(1910));
+        assert_eq!(left_x, 0);
+        assert_eq!(right_x, 1520);
     }
 
     #[test]

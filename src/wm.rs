@@ -2758,10 +2758,31 @@ impl Wm {
         }
     }
 
-    /// Open the month-calendar popup as a short-lived child process, anchored
-    /// to the bar edge of the focused monitor (it is centred, like the clock).
+    /// Open the month-calendar popup beneath the actual clock position. The
+    /// clock may shift dynamically when right-side controls need more room, so
+    /// using the monitor midpoint here would desynchronise the popup from its
+    /// overline and clickable bar span.
     pub fn spawn_calendar(&mut self) {
-        self.spawn_popup(PopupKind::Calendar, "--calendar", None, PopupAnchor::Clock);
+        let monitor_idx = self.focused_monitor;
+        let anchor_center = self
+            .monitors
+            .get(monitor_idx)
+            .and_then(|monitor| {
+                self.center_module_layout_for_monitor(monitor_idx)
+                    .map(|layout| {
+                        monitor
+                            .full_geometry
+                            .x
+                            .saturating_add(layout.clock_span.0)
+                            .saturating_add((layout.clock_span.1 / 2) as i32)
+                    })
+            });
+        self.spawn_popup(
+            PopupKind::Calendar,
+            "--calendar",
+            anchor_center,
+            PopupAnchor::Clock,
+        );
     }
 
     /// Open a status popup hanging exactly below its own bar icon: the popup is
@@ -2928,9 +2949,19 @@ impl Wm {
             .map(|mon| mon.full_geometry)
             .unwrap_or(self.screen_rect);
         let geometry = format!("{},{},{},{}", area.x, area.y, area.w, area.h);
-        let argv = ["--menu", &mode, "--geometry", &geometry];
-        match Command::new(exe)
-            .args(argv)
+        let anchor_center = self
+            .launcher_span(monitor_idx)
+            .map(|(x, width)| {
+                area.x
+                    .saturating_add(x)
+                    .saturating_add((width / 2) as i32)
+            });
+        let mut command = Command::new(exe);
+        command.args(["--menu", &mode, "--geometry", &geometry]);
+        if let Some(centre) = anchor_center {
+            command.arg("--anchor-center").arg(centre.to_string());
+        }
+        match command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
