@@ -510,6 +510,12 @@ impl Wm {
             }
             Err(err) => {
                 tracing::warn!("built-in compositor unavailable: {err:#}");
+                // A transient failure (X server still starting, another
+                // compositor momentarily holding the selection, stale
+                // post-resume driver resources) must not latch direct
+                // rendering forever: `supervise_compositor` retries with
+                // back-off until the attempt budget is spent.
+                self.schedule_compositor_retry();
             }
         }
     }
@@ -555,12 +561,16 @@ impl Wm {
             tracing::info!("compositor rebuilt after a failure");
             self.draw_all_bars();
             let _ = self.conn.flush();
-        } else {
-            self.schedule_compositor_retry();
         }
+        // On failure `start_compositor` has already scheduled the next
+        // retry with back-off.
     }
 
     fn schedule_compositor_retry(&mut self) {
+        if !self.config.compositor {
+            self.compositor_retry = None;
+            return;
+        }
         self.compositor_attempts = self.compositor_attempts.saturating_add(1);
         if self.compositor_attempts > COMPOSITOR_MAX_ATTEMPTS {
             tracing::warn!("compositor failed repeatedly; staying on direct rendering");
@@ -592,12 +602,29 @@ impl Wm {
             return;
         }
 
+        // A compositor that ran stably before suspend gets a fresh retry
+        // budget: failures from before the suspend say nothing about the
+        // post-resume driver state.
+        let stable = self
+            .compositor_started
+            .is_some_and(|at| at.elapsed() >= COMPOSITOR_STABLE_AFTER);
+        if stable {
+            self.compositor_attempts = 0;
+            self.compositor_backoff = COMPOSITOR_RETRY_MIN;
+        }
+
         tracing::info!("system resume detected; rebuilding compositor resources");
         if let Err(error) = self.recover_after_resume() {
             tracing::warn!("display recovery after resume was incomplete: {error:#}");
             // Prefer correct direct rendering over a compositor that may still
-            // reference invalid driver resources. A later resume can retry.
+            // reference invalid driver resources, and let supervision rebuild
+            // it with back-off instead of waiting for the next resume.
+            // (`start_compositor` already scheduled a retry when the restart
+            // itself failed; schedule one here for failures at other steps.)
             self.stop_compositor();
+            if self.compositor_retry.is_none() {
+                self.schedule_compositor_retry();
+            }
             self.draw_all_bars();
             let _ = self.conn.flush();
         }
@@ -639,6 +666,13 @@ impl Wm {
         // a fresh overlay, selection owner, redirected pixmaps, fences and
         // output buffers from the post-resume X server/driver state.
         self.start_compositor();
+        if self.compositor.is_none() {
+            // `start_compositor` schedules the supervised retry; report the
+            // failure so the caller falls back to direct rendering meanwhile.
+            return Err(anyhow::anyhow!(
+                "compositor did not restart after resume (retry scheduled)"
+            ));
+        }
         self.draw_all_bars();
         self.present_compositor();
         self.conn.flush()?;
