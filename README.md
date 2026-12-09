@@ -20,6 +20,7 @@ layouts all live there. `Mod` is `Alt`; `Mod+Return` opens `st-rust` (also used 
 
 Layouts: `Mod+t` tiling, `Mod+f` floating, `Mod+m` monocle, `Mod+g` tiling with 12 px
 window gaps (press again to go back to plain tiling), `Mod+Space` cycles all four.
+`Mod+v` toggles hiding vacant tags in the bar; urgent tags blink once a second.
 
 `Mod+grave` toggles a scratchpad terminal: spawned floating on first use, then
 shown/hidden in place on the current tag (command and title in `src/config.rs`).

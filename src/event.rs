@@ -356,10 +356,16 @@ fn handle_button(
             }
         }
         let lrpad = wm.bar.workspace_lrpad();
+        let occupied = wm.occupied_tags(idx);
         let mut cursor = 0i32;
         let mut tag_mask = 0u32;
         let mut region = Click::WinTitle;
         for (i, label) in wm.config.tags.iter().enumerate() {
+            // Hidden vacant tags occupy no bar width; the renderer skips
+            // them the same way, so hitboxes stay pixel-exact.
+            if !wm.tag_is_drawn(idx, 1u32 << i, occupied) {
+                continue;
+            }
             // Upstream uses TEXTW(), which is the Xft text extent plus lrpad.
             let w = wm.bar.workspace_text_width(label) + lrpad;
             if x >= cursor && x < cursor + w as i32 {

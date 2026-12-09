@@ -4,7 +4,7 @@ use crate::keys::{
     Action, ButtonBinding, Click, KeyBinding, MenuMode, CONTROL, MODKEY, SHIFT,
     XF86_AUDIO_LOWER_VOLUME, XF86_AUDIO_MUTE, XF86_AUDIO_RAISE_VOLUME, XF86_MON_BRIGHTNESS_DOWN,
     XF86_MON_BRIGHTNESS_UP, XK_0, XK_1, XK_B, XK_COMMA, XK_F, XK_G, XK_GRAVE, XK_H, XK_J, XK_K,
-    XK_L, XK_M, XK_O, XK_P, XK_PERIOD, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T, XK_TAB, XK_Z,
+    XK_L, XK_M, XK_O, XK_P, XK_PERIOD, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T, XK_TAB, XK_V, XK_Z,
 };
 use crate::layout::LayoutKind;
 use crate::rules::Rule;
@@ -51,6 +51,9 @@ pub struct Config {
     /// frames at the vertical blank. Disable to fall back to direct rendering.
     pub compositor: bool,
     pub show_bar: bool,
+    /// Hide tags with no windows in the bar (the selected tag always shows).
+    /// Seeds the runtime toggle (`Action::ToggleVacantTags`).
+    pub hide_vacant_tags: bool,
     pub top_bar: bool,
     /// Display DPI used for bar geometry. Bar-relative text and spacing scale
     /// separately from `bar_height / BASE_BAR_HEIGHT`.
@@ -207,6 +210,11 @@ const BASE_KEYS: &[KeyBinding] = &[
         mods: MODKEY,
         key: XK_B,
         action: Action::ToggleBar,
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_V,
+        action: Action::ToggleVacantTags,
     },
     KeyBinding {
         mods: MODKEY,
@@ -381,6 +389,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     border_px: 1,
     compositor: true,
     show_bar: true,
+    hide_vacant_tags: false,
     top_bar: true,
     dpi: DEFAULT_DPI,
     bar_height: BASE_BAR_HEIGHT,
@@ -705,6 +714,16 @@ mod tests {
             binding.mods == MODKEY
                 && binding.key == XK_GRAVE
                 && binding.action == Action::ToggleScratchpad
+        }));
+    }
+
+    #[test]
+    fn vacant_tag_toggle_binding() {
+        const { assert!(!DEFAULT_CONFIG.hide_vacant_tags) }
+        assert!(DEFAULT_CONFIG.keys.iter().any(|binding| {
+            binding.mods == MODKEY
+                && binding.key == XK_V
+                && binding.action == Action::ToggleVacantTags
         }));
     }
 

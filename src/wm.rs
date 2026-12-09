@@ -224,6 +224,12 @@ pub struct Wm {
     pub clock_text: String,
     /// Mirrors the server's XKB Caps Lock state for the bar indicator.
     caps_lock: bool,
+    /// Runtime hide-vacant-tags state, seeded from `Config::hide_vacant_tags`
+    /// and flipped by `Action::ToggleVacantTags`.
+    hide_vacant_tags: bool,
+    /// 1 Hz blink phase for urgent tags in the bar; toggled by the clock
+    /// ticker (`update_clock`).
+    urgent_blink: bool,
     /// Network/volume/power labels drawn in the right-side controls, left of
     /// the external status area; published by the ticker thread, empty until
     /// the first poll.
@@ -413,6 +419,8 @@ impl Wm {
             popup_grab: false,
             restoring: false,
             caps_lock,
+            hide_vacant_tags: config.hide_vacant_tags,
+            urgent_blink: true,
             clock_text: crate::clock::clock_text(caps_lock),
             network_text: initial_network_text,
             system_modules: decode_modules(&initial_system_text).unwrap_or_default(),
@@ -2330,6 +2338,39 @@ impl Wm {
         self.sync_popup_grab();
     }
 
+    /// Tag masks holding at least one client / an urgent client on a monitor.
+    pub(crate) fn occupied_and_urgent_tags(&self, mon_idx: usize) -> (u32, u32) {
+        let mut occupied = 0u32;
+        let mut urgent = 0u32;
+        if let Some(mon) = self.monitors.get(mon_idx) {
+            for &k in &mon.clients {
+                if let Some(c) = self.clients.get(k) {
+                    occupied |= c.tags;
+                    if c.is_urgent {
+                        urgent |= c.tags;
+                    }
+                }
+            }
+        }
+        (occupied, urgent)
+    }
+
+    pub(crate) fn occupied_tags(&self, mon_idx: usize) -> u32 {
+        self.occupied_and_urgent_tags(mon_idx).0
+    }
+
+    /// Whether tag `mask` gets a box in the bar: always when vacant tags are
+    /// shown, otherwise only when occupied or selected. Drawing, click
+    /// hit-testing and the centre-group prefix width must all agree on this.
+    pub(crate) fn tag_is_drawn(&self, mon_idx: usize, mask: u32, occupied: u32) -> bool {
+        !self.hide_vacant_tags
+            || occupied & mask != 0
+            || self
+                .monitors
+                .get(mon_idx)
+                .is_some_and(|m| m.selected_tags & mask != 0)
+    }
+
     pub fn draw_bar(&mut self, mon_idx: usize) {
         let Some(mon) = self.monitors.get(mon_idx) else {
             return;
@@ -2337,16 +2378,7 @@ impl Wm {
         if !mon.showbar {
             return;
         }
-        let mut occupied = 0u32;
-        let mut urgent = 0u32;
-        for &k in &mon.clients {
-            if let Some(c) = self.clients.get(k) {
-                occupied |= c.tags;
-                if c.is_urgent {
-                    urgent |= c.tags;
-                }
-            }
-        }
+        let (occupied, urgent) = self.occupied_and_urgent_tags(mon_idx);
         let systray_width = self.systray_width_for(mon_idx);
         let status_width = self.status_width(mon_idx);
         let is_selected = mon_idx == self.focused_monitor;
@@ -2375,6 +2407,8 @@ impl Wm {
             config,
             occupied,
             urgent,
+            self.hide_vacant_tags,
+            self.urgent_blink,
             focused_tags,
             systray_width,
             status_width,
@@ -2403,6 +2437,11 @@ impl Wm {
         for i in 0..count {
             self.draw_bar(i);
         }
+    }
+
+    pub fn toggle_vacant_tags(&mut self) {
+        self.hide_vacant_tags = !self.hide_vacant_tags;
+        self.draw_all_bars();
     }
 
     pub fn toggle_bar(&mut self) {
@@ -2719,10 +2758,13 @@ impl Wm {
         // wider than the remaining free area. This keeps hitboxes pixel-exact
         // even on narrow monitors.
         let mut content_left = 0i32;
-        for label in self.config.tags.iter() {
-            content_left = content_left.saturating_add(
-                (self.bar.workspace_text_width(label) + self.bar.workspace_lrpad()) as i32,
-            );
+        let occupied = self.occupied_tags(mon_idx);
+        for (i, label) in self.config.tags.iter().enumerate() {
+            if self.tag_is_drawn(mon_idx, 1u32 << i, occupied) {
+                content_left = content_left.saturating_add(
+                    (self.bar.workspace_text_width(label) + self.bar.workspace_lrpad()) as i32,
+                );
+            }
         }
         let symbol = monitor.layout().symbol();
         content_left = content_left
@@ -2802,11 +2844,14 @@ impl Wm {
         mon_idx: usize,
     ) -> Option<CenterModuleLayout> {
         let monitor = self.monitors.get(mon_idx)?;
+        let occupied = self.occupied_tags(mon_idx);
         let mut left = 0i32;
-        for label in self.config.tags.iter() {
-            left = left.saturating_add(
-                (self.bar.workspace_text_width(label) + self.bar.workspace_lrpad()) as i32,
-            );
+        for (i, label) in self.config.tags.iter().enumerate() {
+            if self.tag_is_drawn(mon_idx, 1u32 << i, occupied) {
+                left = left.saturating_add(
+                    (self.bar.workspace_text_width(label) + self.bar.workspace_lrpad()) as i32,
+                );
+            }
         }
         let symbol = monitor.layout().symbol();
         left = left
@@ -2992,13 +3037,19 @@ impl Wm {
 
     /// Minute tick: re-read the local time and redraw only when it changed.
     pub fn update_clock(&mut self) {
+        // The ticker property arrives once a second; urgent tags blink on
+        // that cadence, so redraw while any client is urgent even when the
+        // clock text itself has not changed.
+        self.urgent_blink = !self.urgent_blink;
         let text = crate::clock::clock_text(self.caps_lock);
-        if text == self.clock_text {
-            return;
+        let changed = text != self.clock_text;
+        if changed {
+            self.clock_text = text;
+            self.refresh_systray().ok();
         }
-        self.clock_text = text;
-        self.refresh_systray().ok();
-        self.draw_all_bars();
+        if changed || self.clients.iter().any(|(_, c)| c.is_urgent) {
+            self.draw_all_bars();
+        }
     }
 
     /// XKB state notification: refresh the clock label only when Caps Lock flips.
@@ -3310,6 +3361,7 @@ impl Wm {
             Action::Battery => self.spawn_battery(),
             Action::Bluetooth => self.spawn_bluetooth(),
             Action::ToggleBar => self.toggle_bar(),
+            Action::ToggleVacantTags => self.toggle_vacant_tags(),
             Action::FocusStack(dir) => self.focus_stack(dir),
             Action::IncNmMaster(d) => self.inc_nmaster(d),
             Action::SetMFact(d) => self.set_mfact(d),

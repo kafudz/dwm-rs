@@ -127,6 +127,8 @@ pub enum Action {
     /// Open the Bluetooth section of the network popup.
     Bluetooth,
     ToggleBar,
+    /// Toggle hiding tags with no windows in the bar.
+    ToggleVacantTags,
     FocusStack(i32),
     IncNmMaster(i32),
     SetMFact(f32),

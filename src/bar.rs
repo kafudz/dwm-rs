@@ -962,6 +962,8 @@ impl Bar {
         config: &Config,
         occupied: u32,
         urgent: u32,
+        hide_vacant: bool,
+        urgent_visible: bool,
         focused_tags: u32,
         systray_width: u32,
         status_width: u32,
@@ -1030,12 +1032,17 @@ impl Bar {
             let w = self.workspace_text_width(label) + wlrpad;
             let mask = 1u32 << i;
             let selected = monitor.selected_tags & mask != 0;
+            if hide_vacant && occupied & mask == 0 && !selected {
+                continue;
+            }
             let (fg, bg) = if selected {
                 (c.sel_fg, c.sel_bg)
             } else {
                 (c.norm_fg, c.norm_bg)
             };
-            let invert = urgent & mask != 0;
+            // Urgent tags blink: the caller flips `urgent_visible` once a
+            // second, so an urgent tag alternates inverted/normal.
+            let invert = urgent_visible && urgent & mask != 0;
             text_box(&mut pixels, x, w, label, fg, bg, invert, wfont, wlrpad);
 
             if occupied & mask != 0 {
@@ -1502,21 +1509,10 @@ pub(crate) fn write_pixels(image: &mut Image<'_>, pixels: &[u32]) {
 }
 
 /// Truncate to at most `max_chars` characters (ASCII status text by contract).
-pub fn truncate_to_width(text: &str, max_chars: u32) -> String {
-    text.chars().take(max_chars as usize).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::clock::LAUNCHER_ICON;
-
-    #[test]
-    fn truncation() {
-        assert_eq!(truncate_to_width("hello", 3), "hel");
-        assert_eq!(truncate_to_width("hello", 99), "hello");
-        assert_eq!(truncate_to_width("über", 3), "übe");
-    }
 
     #[test]
     fn bar_class_matches_upstream() {
