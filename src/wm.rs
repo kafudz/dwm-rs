@@ -34,6 +34,18 @@ use crate::rules;
 use crate::systray::Systray;
 use crate::util::{effective_status_width, resolve_status_text, Rect, NUM_TAGS, TAGMASK};
 
+/// First and longest delay before a failed compositor is rebuilt, how long a
+/// rebuilt one must run to count as stable, and how many rebuilds in a row are
+/// tried before giving up.
+const COMPOSITOR_RETRY_MIN: Duration = Duration::from_millis(500);
+const COMPOSITOR_RETRY_MAX: Duration = Duration::from_secs(10);
+const COMPOSITOR_STABLE_AFTER: Duration = Duration::from_secs(60);
+const COMPOSITOR_MAX_ATTEMPTS: u8 = 8;
+
+fn next_compositor_backoff(current: Duration) -> Duration {
+    (current * 2).min(COMPOSITOR_RETRY_MAX)
+}
+
 /// Maximum idle time between child-state checks while a popup is alive.
 /// The X11 socket is polled by the kernel, so this timeout does not spin a CPU.
 const CHILD_CLEANUP_INTERVAL: Timespec = Timespec {
@@ -183,6 +195,12 @@ pub struct Wm {
     pub running: bool,
     /// Detects Linux suspend/resume without a polling thread.
     resume_detector: crate::power::ResumeDetector,
+    /// When a compositor that failed at run time is next rebuilt, and the
+    /// delay that follows if that attempt fails too.
+    compositor_retry: Option<Instant>,
+    compositor_backoff: Duration,
+    compositor_started: Option<Instant>,
+    compositor_attempts: u8,
     /// Whether RandR is usable for monitor discovery. Cached at startup so a
     /// transient protocol error cannot make monitors disappear on refresh.
     randr: bool,
@@ -385,6 +403,10 @@ impl Wm {
             running: true,
             randr,
             resume_detector: crate::power::ResumeDetector::new(),
+            compositor_retry: None,
+            compositor_backoff: COMPOSITOR_RETRY_MIN,
+            compositor_started: None,
+            compositor_attempts: 0,
             popup_child: None,
             active_popup: None,
             deferred_events: VecDeque::new(),
@@ -410,7 +432,9 @@ impl Wm {
         if wm.randr {
             let _ = wm.conn.randr_select_input(
                 root,
-                RandrNotifyMask::SCREEN_CHANGE | RandrNotifyMask::CRTC_CHANGE,
+                RandrNotifyMask::SCREEN_CHANGE
+                    | RandrNotifyMask::CRTC_CHANGE
+                    | RandrNotifyMask::OUTPUT_CHANGE,
             );
         }
         // Read what the previous process recorded before `update_geometry`
@@ -473,6 +497,7 @@ impl Wm {
 
                 crate::present::set_compositor_active(true);
                 self.compositor = Some(compositor);
+                self.compositor_started = Some(Instant::now());
                 tracing::info!("built-in compositor enabled");
             }
             Err(err) => {
@@ -488,7 +513,64 @@ impl Wm {
         crate::present::set_compositor_active(false);
     }
 
+    /// Rebuild a compositor that failed at run time (stalled Present, stale
+    /// surfaces, runaway buffer allocation, a render error), with exponential
+    /// back-off. Direct rendering keeps the screen usable in between.
+    fn supervise_compositor(&mut self) {
+        if self
+            .compositor
+            .as_ref()
+            .is_some_and(Compositor::needs_restart)
+        {
+            let stable = self
+                .compositor_started
+                .is_some_and(|at| at.elapsed() >= COMPOSITOR_STABLE_AFTER);
+            if stable {
+                self.compositor_backoff = COMPOSITOR_RETRY_MIN;
+                self.compositor_attempts = 0;
+            }
+            self.stop_compositor();
+            self.compositor_started = None;
+            self.schedule_compositor_retry();
+            self.draw_all_bars();
+            let _ = self.conn.flush();
+            return;
+        }
+        let due = self.compositor_retry.is_some_and(|at| Instant::now() >= at);
+        if !due || self.compositor.is_some() {
+            return;
+        }
+        self.compositor_retry = None;
+        self.start_compositor();
+        if self.compositor.is_some() {
+            self.compositor_started = Some(Instant::now());
+            tracing::info!("compositor rebuilt after a failure");
+            self.draw_all_bars();
+            let _ = self.conn.flush();
+        } else {
+            self.schedule_compositor_retry();
+        }
+    }
+
+    fn schedule_compositor_retry(&mut self) {
+        self.compositor_attempts = self.compositor_attempts.saturating_add(1);
+        if self.compositor_attempts > COMPOSITOR_MAX_ATTEMPTS {
+            tracing::warn!("compositor failed repeatedly; staying on direct rendering");
+            self.compositor_retry = None;
+            return;
+        }
+        self.compositor_retry = Some(Instant::now() + self.compositor_backoff);
+        self.compositor_backoff = next_compositor_backoff(self.compositor_backoff);
+    }
+
+    /// Time until a scheduled compositor rebuild is due.
+    fn compositor_retry_timeout(&self) -> Option<Duration> {
+        self.compositor_retry
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
     fn present_compositor(&mut self) {
+        self.supervise_compositor();
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.present_if_dirty(&self.conn);
         }
@@ -742,10 +824,15 @@ impl Wm {
             if let Some(event) = self.conn.poll_for_event()? {
                 return Ok(event);
             }
-            let settle = self
-                .compositor
-                .as_ref()
-                .and_then(Compositor::settle_timeout);
+            let settle = [
+                self.compositor
+                    .as_ref()
+                    .and_then(Compositor::settle_timeout),
+                self.compositor_retry_timeout(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             if self.popup_child.is_none() && settle.is_none() {
                 return Ok(self.conn.wait_for_event()?);
             }
@@ -3963,6 +4050,18 @@ fn normalize_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compositor_backoff_doubles_and_is_capped() {
+        let mut delay = super::COMPOSITOR_RETRY_MIN;
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            seen.push(delay);
+            delay = super::next_compositor_backoff(delay);
+        }
+        assert_eq!(seen[1], seen[0] * 2);
+        assert_eq!(delay, super::COMPOSITOR_RETRY_MAX);
+    }
+
     use super::{
         client_geometry_requires_forget, mouse_frame_interval, next_layout_kind, normalize_rects,
         opaque_border, strip_deleted_suffix, toggle_gap_layout,

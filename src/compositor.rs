@@ -94,6 +94,58 @@ const RESIZE_SETTLE_STEPS: [Duration; 3] = [
 /// so a genuinely dead window cannot stall presentation forever.
 const MAX_HOLE_RETRIES: u8 = 3;
 
+/// Present frames that may time out in a row before the compositor declares
+/// its output path dead and asks the WM to rebuild it.
+const MAX_STALLED_FRAMES: u8 = 3;
+/// Frames in a row that gave up on an unnameable window surface before the
+/// compositor assumes its Composite state is stale and asks for a rebuild.
+const MAX_HOLE_FRAMES: u8 = 4;
+/// Output buffers rebuilt inside one `BUFFER_REBUILD_WINDOW` that count as a
+/// runaway allocation loop.
+const MAX_BUFFER_REBUILDS: u8 = 6;
+const BUFFER_REBUILD_WINDOW: Duration = Duration::from_secs(10);
+
+/// Runtime health of the compositor's output path. Pure bookkeeping so the
+/// recovery thresholds can be tested without an X server.
+#[derive(Debug, Default)]
+struct Health {
+    stalled_frames: u8,
+    hole_frames: u8,
+    rebuilds: Vec<Instant>,
+}
+
+impl Health {
+    /// A Present frame never completed. True once the limit is reached.
+    fn note_stall(&mut self) -> bool {
+        self.stalled_frames = self.stalled_frames.saturating_add(1);
+        self.stalled_frames >= MAX_STALLED_FRAMES
+    }
+
+    /// A Present frame completed normally.
+    fn note_frame_completed(&mut self) {
+        self.stalled_frames = 0;
+    }
+
+    /// A frame was abandoned for good because a surface could not be named.
+    fn note_hole_frame(&mut self) -> bool {
+        self.hole_frames = self.hole_frames.saturating_add(1);
+        self.hole_frames >= MAX_HOLE_FRAMES
+    }
+
+    /// A frame was presented with every surface in place.
+    fn note_clean_frame(&mut self) {
+        self.hole_frames = 0;
+    }
+
+    /// The output buffers were (re)allocated. True when that keeps happening.
+    fn note_buffer_rebuild(&mut self, now: Instant) -> bool {
+        self.rebuilds
+            .retain(|&at| now.saturating_duration_since(at) < BUFFER_REBUILD_WINDOW);
+        self.rebuilds.push(now);
+        self.rebuilds.len() > usize::from(MAX_BUFFER_REBUILDS)
+    }
+}
+
 /// Axis-aligned rectangle in root coordinates, stored as two corners so that
 /// unions and clipping are plain min/max arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,6 +348,10 @@ pub struct Compositor {
     pending_since: Option<Instant>,
     /// Consecutive frames abandoned because a surface could not be named.
     hole_retries: u8,
+    /// Failure counters that decide when the WM must rebuild the compositor.
+    health: Health,
+    /// Set when the compositor gave up on itself and wants to be rebuilt.
+    failed: bool,
     /// Set after warning once that the server downgraded a requested flip.
     copy_fallback_warned: bool,
     /// Diagnostic override: ask Present for a copy instead of a flip.
@@ -431,6 +487,8 @@ impl Compositor {
             pending_serial: None,
             pending_since: None,
             hole_retries: 0,
+            health: Health::default(),
+            failed: false,
             copy_fallback_warned: false,
             force_copy,
             policy: PresentPolicy::from_env(),
@@ -618,6 +676,12 @@ impl Compositor {
     }
 
     fn create_buffers(&mut self, conn: &RustConnection) -> Result<()> {
+        if self.health.note_buffer_rebuild(Instant::now()) {
+            return Err(anyhow!(
+                "output buffers were reallocated more than {MAX_BUFFER_REBUILDS} times in {} s",
+                BUFFER_REBUILD_WINDOW.as_secs()
+            ));
+        }
         self.copy_buffer = None;
         for buffer in &mut self.buffers {
             if buffer.fence != x11rb::NONE {
@@ -1082,6 +1146,7 @@ impl Compositor {
                         }
                     }
                     if self.pending_serial == Some(e.serial) {
+                        self.health.note_frame_completed();
                         self.pending_serial = None;
                         self.pending_since = None;
                     }
@@ -1292,6 +1357,10 @@ impl Compositor {
                 self.pending_serial = None;
                 self.pending_since = None;
                 self.dirty = true;
+                if self.health.note_stall() {
+                    self.fail(conn, "Present stopped completing frames");
+                    return;
+                }
             }
         }
         self.run_settle(conn);
@@ -1299,10 +1368,23 @@ impl Compositor {
             return;
         }
         if let Err(err) = self.render(conn) {
-            tracing::warn!("compositor disabled after an error: {err:#}");
-            self.shutdown(conn);
-            present::set_compositor_active(false);
+            self.fail(conn, &format!("{err:#}"));
         }
+    }
+
+    /// True when the compositor shut itself down after a failure and the WM
+    /// should rebuild it (with back-off). Another compositor taking over the
+    /// selection is not a failure and never sets this.
+    pub fn needs_restart(&self) -> bool {
+        self.failed
+    }
+
+    /// Tear the compositor down after a fault and flag it for a rebuild.
+    fn fail(&mut self, conn: &RustConnection, reason: &str) {
+        tracing::warn!("compositor stopped, a rebuild is scheduled: {reason}");
+        self.failed = true;
+        self.shutdown(conn);
+        present::set_compositor_active(false);
     }
 
     fn render(&mut self, conn: &RustConnection) -> Result<()> {
@@ -1507,6 +1589,16 @@ impl Compositor {
             self.dirty = true;
             self.add_damage(region);
             return Ok(());
+        }
+
+        if missing_surface {
+            // Retries are exhausted: this frame goes out with a hole.
+            if self.health.note_hole_frame() {
+                self.fail(conn, "window surfaces keep failing to name");
+                return Ok(());
+            }
+        } else {
+            self.health.note_clean_frame();
         }
 
         // The client-render barrier above has completed. Now order our own
@@ -2026,6 +2118,46 @@ fn release_surface(conn: &RustConnection, entry: &mut WindowEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_declares_failure_after_repeated_stalls_only() {
+        let mut health = Health::default();
+        assert!(!health.note_stall());
+        assert!(!health.note_stall());
+        health.note_frame_completed();
+        assert!(!health.note_stall());
+        assert!(!health.note_stall());
+        assert!(health.note_stall());
+    }
+
+    #[test]
+    fn health_hole_frames_reset_after_a_clean_frame() {
+        let mut health = Health::default();
+        for _ in 0..MAX_HOLE_FRAMES - 1 {
+            assert!(!health.note_hole_frame());
+        }
+        health.note_clean_frame();
+        for _ in 0..MAX_HOLE_FRAMES - 1 {
+            assert!(!health.note_hole_frame());
+        }
+        assert!(health.note_hole_frame());
+    }
+
+    #[test]
+    fn health_flags_runaway_buffer_allocation_but_not_a_slow_trickle() {
+        let start = Instant::now();
+        let mut fast = Health::default();
+        let runaway = (0..=u32::from(MAX_BUFFER_REBUILDS))
+            .map(|i| fast.note_buffer_rebuild(start + Duration::from_millis(u64::from(i))))
+            .last();
+        assert_eq!(runaway, Some(true));
+
+        let mut slow = Health::default();
+        for i in 0..20u64 {
+            let at = start + BUFFER_REBUILD_WINDOW * (i as u32 + 1);
+            assert!(!slow.note_buffer_rebuild(at));
+        }
+    }
 
     #[test]
     fn resize_settle_schedule_is_short_and_bounded() {

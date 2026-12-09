@@ -320,7 +320,7 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
         }
         // x11rb exposes CRTC changes as fields of `ScreenChangeNotify`; there
         // is no separate `RandrCrtcChangeNotify` event variant.
-        Event::RandrScreenChangeNotify(_) => {
+        Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
             if let Err(err) = wm.update_geometry() {
                 tracing::warn!("failed to update monitor geometry: {err}");
             }
