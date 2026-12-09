@@ -70,6 +70,21 @@ use crate::present;
 /// X Present protocol bit for `PresentOptionCopy`.
 const PRESENT_OPTION_COPY: u32 = 1 << 1;
 
+/// Copy-mode frames between page-flip recovery probes. A transient
+/// downgrade (typically right after resume, while the driver reinitialises)
+/// must not latch damage-copy mode forever: large damage copies can miss
+/// the vertical blank and tear, while a successful flip is tear-free.
+const COPY_FLIP_PROBE_INTERVAL: u32 = 180;
+
+/// Whether this frame should probe for page-flip recovery in copy mode.
+fn flip_probe_due(copy_mode: bool, auto_policy: bool, force_copy: bool, copy_frames: u32) -> bool {
+    copy_mode
+        && auto_policy
+        && !force_copy
+        && copy_frames > 0
+        && copy_frames % COPY_FLIP_PROBE_INTERVAL == 0
+}
+
 /// Precise damage rectangles are kept up to this count. Beyond it the frame
 /// falls back to the bounding box, which is still correct but copies more
 /// pixels than strictly necessary.
@@ -361,6 +376,11 @@ pub struct Compositor {
     copy_mode: bool,
     /// Back buffer that holds the persistent image in copy mode.
     copy_buffer: Option<usize>,
+    /// Copy-mode frames presented since entering copy mode; drives the
+    /// periodic page-flip recovery probe.
+    copy_frames: u32,
+    /// Serial of an outstanding flip-probe frame, if any.
+    probe_serial: Option<u32>,
     /// Windows that were just resized: next repaint time and the index of the
     /// settle step that is due next.
     settling: HashMap<Window, (Instant, usize)>,
@@ -494,6 +514,8 @@ impl Compositor {
             policy: PresentPolicy::from_env(),
             copy_mode: false,
             copy_buffer: None,
+            copy_frames: 0,
+            probe_serial: None,
             settling: HashMap::new(),
             xfixes: false,
             fences: false,
@@ -829,10 +851,25 @@ impl Compositor {
         }
         self.copy_mode = true;
         self.copy_buffer = None;
+        self.copy_frames = 0;
+        self.probe_serial = None;
         // The copy buffer must hold a complete image before partial updates
         // make sense, so the first copy-mode frame repaints everything.
         self.damage_everything();
         tracing::info!("Present damage-limited copy mode enabled: {reason}");
+    }
+
+    /// Leave damage-copy mode after a probe frame completed as a flip.
+    fn exit_copy_mode(&mut self) {
+        if !self.copy_mode {
+            return;
+        }
+        self.copy_mode = false;
+        self.copy_buffer = None;
+        self.copy_frames = 0;
+        self.probe_serial = None;
+        self.damage_everything();
+        tracing::info!("Present page flip recovered; leaving damage-limited copy mode");
     }
 
     /// Record that `area` (root coordinates) changed.
@@ -1120,6 +1157,12 @@ impl Compositor {
                     self.msc_ready = true;
                 } else {
                     if e.kind == present_proto::CompleteKind::PIXMAP {
+                        if self.probe_serial == Some(e.serial) {
+                            self.probe_serial = None;
+                            if e.mode == present_proto::CompleteMode::FLIP {
+                                self.exit_copy_mode();
+                            }
+                        }
                         let downgraded = matches!(
                             e.mode,
                             present_proto::CompleteMode::COPY
@@ -1408,9 +1451,20 @@ impl Compositor {
             self.pending_size = None;
         }
 
+        // In copy mode, periodically probe whether page flips work again
+        // (e.g. after a transient post-resume downgrade latched copy mode).
+        // The probe renders a full frame and submits it as a flip; a FLIP
+        // completion leaves copy mode (see the CompleteNotify handler).
+        let flip_probe = flip_probe_due(
+            self.copy_mode,
+            self.policy == PresentPolicy::Auto,
+            self.force_copy,
+            self.copy_frames,
+        );
+
         // Copy mode keeps one persistent image and updates it incrementally, so
         // it must wait for that single buffer; flip mode alternates two.
-        let buffer_idx = if self.copy_mode {
+        let buffer_idx = if self.copy_mode && !flip_probe {
             match self.copy_buffer {
                 Some(index) => (!self.buffers[index].in_use).then_some(index),
                 None => {
@@ -1427,7 +1481,7 @@ impl Compositor {
         };
 
         let full = Area::new(0, 0, u32::from(self.width), u32::from(self.height));
-        let (region, rects) = if self.copy_mode {
+        let (region, rects) = if self.copy_mode && !flip_probe {
             match self.take_damage() {
                 FrameDamage::OffScreen => {
                     self.dirty = false;
@@ -1631,13 +1685,13 @@ impl Compositor {
         // blank, calculated by the server from its own current clock. Passing
         // an absolute MSC derived from the last completion is subtly wrong: by
         // the time the request is processed a vblank may already have elapsed.
-        let options = if self.force_copy || self.copy_mode {
+        let options = if self.force_copy || (self.copy_mode && !flip_probe) {
             PRESENT_OPTION_COPY
         } else {
             0
         };
         let covers_full = region.covers(self.width, self.height);
-        let update = if self.copy_mode {
+        let update = if self.copy_mode && !flip_probe {
             self.make_update_region(conn, &rects, covers_full)
         } else {
             x11rb::NONE
@@ -1671,6 +1725,11 @@ impl Compositor {
 
         self.pending_serial = Some(self.serial);
         self.pending_since = Some(Instant::now());
+        if flip_probe {
+            self.probe_serial = Some(self.serial);
+        } else if self.copy_mode {
+            self.copy_frames = self.copy_frames.saturating_add(1);
+        }
         self.hole_retries = 0;
         self.buffers[buffer_idx].serial = self.serial;
         self.buffers[buffer_idx].in_use = true;
@@ -1855,6 +1914,8 @@ impl Compositor {
             buffer.serial = 0;
         }
         self.copy_buffer = None;
+        self.copy_frames = 0;
+        self.probe_serial = None;
         self.pending_serial = None;
         self.pending_since = None;
         self.hole_retries = 0;
@@ -2227,6 +2288,40 @@ mod tests {
         assert_eq!(distinct_crtc_boxes(&mirrored), 1);
         assert_eq!(distinct_crtc_boxes(&extended), 2);
         assert_eq!(distinct_crtc_boxes(&[]), 0);
+    }
+
+    #[test]
+    fn flip_probe_fires_periodically_only_in_auto_copy_mode() {
+        assert!(!flip_probe_due(true, true, false, 0));
+        assert!(!flip_probe_due(true, true, false, 1));
+        assert!(!flip_probe_due(
+            true,
+            true,
+            false,
+            COPY_FLIP_PROBE_INTERVAL - 1
+        ));
+        assert!(flip_probe_due(true, true, false, COPY_FLIP_PROBE_INTERVAL));
+        assert!(flip_probe_due(
+            true,
+            true,
+            false,
+            COPY_FLIP_PROBE_INTERVAL * 2
+        ));
+        // Explicit flip/copy policies and forced copy never probe.
+        assert!(!flip_probe_due(
+            true,
+            false,
+            false,
+            COPY_FLIP_PROBE_INTERVAL
+        ));
+        assert!(!flip_probe_due(true, true, true, COPY_FLIP_PROBE_INTERVAL));
+        // Not in copy mode there is nothing to recover from.
+        assert!(!flip_probe_due(
+            false,
+            true,
+            false,
+            COPY_FLIP_PROBE_INTERVAL
+        ));
     }
 
     #[test]
