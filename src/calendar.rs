@@ -34,7 +34,9 @@ use crate::clock::date_output;
 use crate::config::DEFAULT_CONFIG;
 use crate::font::{FontSet, POPUP_ICON_SIZE};
 use crate::keys::KeyMap;
-use crate::menu::{exit_when_orphaned, keymap, mix, parse_rect, PopupSession, WorkspaceWatch};
+use crate::menu::{
+    exit_when_orphaned, keymap, mix, parse_rect, relay_click_to_wm, PopupSession, WorkspaceWatch,
+};
 use crate::network::output_with_timeout;
 use crate::present;
 use crate::util::{wait_for_x_input, Rect};
@@ -847,7 +849,10 @@ fn calendar_loop(
                     Hit::Outside
                 };
                 match (e.detail, hit) {
-                    (_, Hit::Outside) => break,
+                    (_, Hit::Outside) => {
+                        relay_click_to_wm(conn, window, &e);
+                        break;
+                    }
                     (1, Hit::Prev) | (4, _) => view.shift_months(-1),
                     (1, Hit::Next) | (5, _) => view.shift_months(1),
                     (1, Hit::Title) => view = home,

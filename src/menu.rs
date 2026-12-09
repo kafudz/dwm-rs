@@ -24,9 +24,10 @@ use rustix::process::{pidfd_open, Pid, PidfdFlags};
 use x11rb::connection::Connection;
 use x11rb::image::Image;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, CreateGCAux,
-    CreateWindowAux, EventMask, Gcontext, GrabMode, GrabStatus, InputFocus, PropMode, StackMode,
-    Window, WindowClass,
+    Atom, AtomEnum, ButtonPressEvent, ChangeWindowAttributesAux, ClientMessageData,
+    ClientMessageEvent, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask,
+    Gcontext, GrabMode, GrabStatus, InputFocus, PropMode, StackMode, Window, WindowClass,
+    CLIENT_MESSAGE_EVENT,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -1243,6 +1244,7 @@ fn menu_loop(
                     && i32::from(e.event_x) < width as i32
                     && i32::from(e.event_y) < current_height as i32;
                 if !inside {
+                    relay_click_to_wm(conn, window, &e);
                     break;
                 }
 
@@ -1274,6 +1276,70 @@ fn menu_loop(
         }
     }
     Ok(())
+}
+
+/// Hand a dismissing outside click to the WM before closing, so it can
+/// retarget the click in the same gesture: a click on a bar item closes
+/// this popup and opens that item's popup (overline included); other
+/// clicks are simply consumed by the closed popup, as before. (Replaying
+/// the press with `AllowEvents` does not work here: this grab was taken
+/// by request, not activated by the press, so there is nothing to replay.)
+pub(crate) fn relay_click_to_wm(conn: &RustConnection, window: Window, press: &ButtonPressEvent) {
+    // ClientMessages are delivered to the client that created the target
+    // window, so address the WM's supporting-wm-check window (published
+    // on the root) rather than the root itself.
+    let Some(root) = conn
+        .query_tree(window)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|tree| tree.parent)
+    else {
+        return;
+    };
+    let Some(check_atom) = conn
+        .intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.atom)
+    else {
+        return;
+    };
+    let Some(target) = conn
+        .get_property(false, root, check_atom, AtomEnum::WINDOW, 0, 1)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .and_then(|reply| reply.value32().and_then(|mut it| it.next()))
+    else {
+        return;
+    };
+    let Some(atom) = conn
+        .intern_atom(false, b"_DWM_RS_POPUP_CLICK")
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.atom)
+    else {
+        return;
+    };
+    let _ = conn.send_event(
+        false,
+        target,
+        EventMask::NO_EVENT,
+        ClientMessageEvent {
+            response_type: CLIENT_MESSAGE_EVENT,
+            format: 32,
+            sequence: 0,
+            window: target,
+            type_: atom,
+            data: ClientMessageData::from([
+                press.root_x as i32 as u32,
+                press.root_y as i32 as u32,
+                u32::from(press.detail),
+                u32::from(press.state),
+                press.time,
+            ]),
+        },
+    );
+    let _ = conn.flush();
 }
 
 pub(crate) fn grab_keyboard(conn: &RustConnection, window: Window) -> bool {

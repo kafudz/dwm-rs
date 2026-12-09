@@ -45,6 +45,9 @@ pub struct Atoms {
     pub manager: Atom,
     pub xembed: Atom,
     pub xembed_info: Atom,
+    /// Internal: a built-in popup relays its dismissing outside click
+    /// (root x/y, button, state, time) so the WM can retarget bar clicks.
+    pub popup_click: Atom,
     pub utf8_string: Atom,
     pub cardinal: Atom,
     pub window: Atom,
@@ -99,6 +102,7 @@ impl Atoms {
             manager: intern(conn, b"MANAGER")?,
             xembed: intern(conn, b"_XEMBED")?,
             xembed_info: intern(conn, b"_XEMBED_INFO")?,
+            popup_click: intern(conn, b"_DWM_RS_POPUP_CLICK")?,
             utf8_string: intern(conn, b"UTF8_STRING")?,
             cardinal: AtomEnum::CARDINAL.into(),
             window: AtomEnum::WINDOW.into(),

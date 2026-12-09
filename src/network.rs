@@ -39,7 +39,8 @@ use crate::config::DEFAULT_CONFIG;
 use crate::font::{FontSet, POPUP_ICON_SIZE};
 use crate::keys::{KeyMap, CLEANMASK, CONTROL, LOCK, MOD4, SHIFT};
 use crate::menu::{
-    exit_when_orphaned, keymap, keysym_to_char, mix, round_corners, PopupSession, WorkspaceWatch,
+    exit_when_orphaned, keymap, keysym_to_char, mix, relay_click_to_wm, round_corners,
+    PopupSession, WorkspaceWatch,
 };
 use crate::present;
 use crate::util::{wait_for_x_input, Rect};
@@ -2591,6 +2592,7 @@ fn popup_loop(
             Event::ButtonPress(e) => {
                 let (x, y) = (i32::from(e.event_x), i32::from(e.event_y));
                 if e.event != window || !m.contains(x, y) {
+                    relay_click_to_wm(conn, window, &e);
                     return Ok(None);
                 }
                 let row_index = m.row_at(y).filter(|&row| row < lines.len());
@@ -2996,6 +2998,7 @@ fn prompt_loop(
             Event::ButtonPress(e) => {
                 let (x, y) = (i32::from(e.event_x), i32::from(e.event_y));
                 if e.event != window || !layout.contains(x, y) {
+                    relay_click_to_wm(conn, window, &e);
                     return Ok(None);
                 }
                 match layout.hit(x, y) {

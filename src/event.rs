@@ -6,6 +6,7 @@ use x11rb::protocol::Event;
 use crate::keys::{Click, CLEANMASK, SHIFT};
 use crate::layout::LayoutKind;
 use crate::network::StatusIcon;
+use crate::util::Rect;
 use crate::wm::Wm;
 
 /// Observe an event in the compositor, then run WM policy.
@@ -250,6 +251,31 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
         }
         Event::ClientMessage(e) => {
             let data = e.data.as_data32();
+            if e.type_ == wm.atoms.popup_click {
+                // A built-in popup relays the outside click that is closing
+                // it (root x/y, button, state, time) and is exiting on its
+                // own. Route a click that landed on a bar through the
+                // normal handler: its spawn logic stops the old popup and
+                // toggles or replaces it, so the clicked item's popup (and
+                // overline) switches in the same click. Clicks elsewhere
+                // just close the popup via the usual child-exit poll.
+                let (x, y) = (data[0] as i32, data[1] as i32);
+                if let Some(idx) = wm.monitors.iter().position(|m| {
+                    Rect::new(m.full_geometry.x, m.bar_y, m.bar_width, wm.bar.height).contains(x, y)
+                }) {
+                    let bar_window = wm.monitors[idx].bar_window;
+                    let local_x = x - wm.monitors[idx].full_geometry.x;
+                    handle_button(
+                        wm,
+                        bar_window,
+                        data[2] as u8,
+                        data[3] as u16,
+                        local_x,
+                        data[4],
+                    );
+                }
+                return;
+            }
             if e.type_ == wm.atoms.net_system_tray_opcode {
                 let _ = wm.handle_tray_message(e.window, data);
                 return;
