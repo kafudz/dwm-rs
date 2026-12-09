@@ -27,6 +27,7 @@ pub const XK_6: u32 = 0x0036;
 pub const XK_7: u32 = 0x0037;
 pub const XK_8: u32 = 0x0038;
 pub const XK_9: u32 = 0x0039;
+pub const XK_GRAVE: u32 = 0x0060;
 pub const XK_B: u32 = 0x0062;
 pub const XK_C: u32 = 0x0063;
 pub const XK_D: u32 = 0x0064;
@@ -145,6 +146,8 @@ pub enum Action {
     /// layout it selects the gapped one.
     ToggleGaps,
     ToggleFloating,
+    /// Show or hide the scratchpad terminal, spawning it on first use.
+    ToggleScratchpad,
     FocusMon(i32),
     TagMon(i32),
     Refresh,

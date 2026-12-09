@@ -115,6 +115,10 @@ pub struct Client {
     pub is_floating: bool,
     pub is_fixed: bool,
     pub is_fullscreen: bool,
+    /// The one scratchpad window (see `config::SCRATCHPAD_TITLE`): toggled
+    /// between hidden (`tags == 0`) and the current tagset by
+    /// `Wm::toggle_scratchpad`.
+    pub is_scratchpad: bool,
     pub is_urgent: bool,
     pub is_mapped: bool,
     /// Hidden clients stay mapped but are parked off-screen. Tracking this
@@ -143,6 +147,7 @@ impl Client {
             is_floating: false,
             is_fixed: false,
             is_fullscreen: false,
+            is_scratchpad: false,
             is_urgent: false,
             is_mapped: false,
             offscreen: false,

@@ -1176,7 +1176,22 @@ impl Wm {
             client.title = self.atoms.get_text(&self.conn, window, self.atoms.wm_name);
         }
         let is_fixed = client.is_fixed;
+        let title_is_scratchpad = client.title == crate::config::SCRATCHPAD_TITLE;
         client.is_floating |= is_fixed;
+        // The first window titled `SCRATCHPAD_TITLE` becomes the scratchpad:
+        // always floating, visible on the current tagset when freshly
+        // spawned and hidden after a restart until toggled. There is only
+        // one; a second window with that title stays a normal client.
+        if title_is_scratchpad && !self.clients.iter().any(|(_, c)| c.is_scratchpad) {
+            let client = &mut self.clients[key];
+            client.is_scratchpad = true;
+            client.is_floating = true;
+            client.tags = if self.restoring {
+                0
+            } else {
+                self.monitors.get(mon_idx).map_or(1, |m| m.selected_tags)
+            };
+        }
 
         // The client is tracked from this point on. Later X requests report
         // errors instead of returning early, because a half-managed entry in
@@ -1868,6 +1883,45 @@ impl Wm {
                 "could not queue Forget bit gravity before client resize"
             );
         }
+    }
+
+    /// Show or hide the scratchpad terminal, spawning it on first use.
+    /// Visibility is plain tag membership: hidden means `tags == 0`, which
+    /// `show_hide` parks off-screen like a window on another tag, and shown
+    /// means the focused monitor's current tagset, focused. A scratchpad
+    /// living on another monitor moves here, like `tag_mon` moves a client.
+    pub fn toggle_scratchpad(&mut self) {
+        let mon_idx = self.focused_monitor;
+        let Some(key) = self
+            .clients
+            .iter()
+            .find_map(|(k, c)| c.is_scratchpad.then_some(k))
+        else {
+            self.spawn(self.config.scratchpad_cmd);
+            return;
+        };
+        let sc_mon = self.clients[key].monitor;
+        let visible = self.clients[key].is_visible_on(self.monitors[sc_mon].selected_tags);
+        if visible {
+            self.clients[key].tags = 0;
+            self.update_client_desktop(key);
+            self.arrange(sc_mon);
+            if sc_mon == mon_idx {
+                self.focus_visible();
+            }
+            return;
+        }
+        if sc_mon != mon_idx {
+            self.monitors[sc_mon].detach(key);
+            self.clients[key].monitor = mon_idx;
+            self.attach_client(key, mon_idx);
+            self.arrange(sc_mon);
+        }
+        self.clients[key].tags = self.monitors[mon_idx].selected_tags;
+        self.clients[key].is_floating = true;
+        self.update_client_desktop(key);
+        self.arrange(mon_idx);
+        self.focus(key);
     }
 
     pub fn toggle_floating(&mut self) {
@@ -3279,6 +3333,7 @@ impl Wm {
             Action::NextLayout => self.next_layout(),
             Action::ToggleGaps => self.toggle_gaps(),
             Action::ToggleFloating => self.toggle_floating(),
+            Action::ToggleScratchpad => self.toggle_scratchpad(),
             Action::FocusMon(d) => self.focus_mon(d),
             Action::TagMon(d) => self.tag_mon(d),
             Action::Refresh => self.refresh(),

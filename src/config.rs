@@ -3,8 +3,8 @@
 use crate::keys::{
     Action, ButtonBinding, Click, KeyBinding, MenuMode, CONTROL, MODKEY, SHIFT,
     XF86_AUDIO_LOWER_VOLUME, XF86_AUDIO_MUTE, XF86_AUDIO_RAISE_VOLUME, XF86_MON_BRIGHTNESS_DOWN,
-    XF86_MON_BRIGHTNESS_UP, XK_0, XK_1, XK_B, XK_COMMA, XK_F, XK_G, XK_H, XK_J, XK_K, XK_L, XK_M,
-    XK_O, XK_P, XK_PERIOD, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T, XK_TAB, XK_Z,
+    XF86_MON_BRIGHTNESS_UP, XK_0, XK_1, XK_B, XK_COMMA, XK_F, XK_G, XK_GRAVE, XK_H, XK_J, XK_K,
+    XK_L, XK_M, XK_O, XK_P, XK_PERIOD, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T, XK_TAB, XK_Z,
 };
 use crate::layout::LayoutKind;
 use crate::rules::Rule;
@@ -31,6 +31,8 @@ const VOL_MUTE: &[&str] = &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"
 const BRIGHTER: &[&str] = &["brightnessctl", "set", "10%+"];
 const DIMMER: &[&str] = &["brightnessctl", "set", "10%-"];
 pub const DEFAULT_TERMINAL: &str = "st-rust";
+/// Window title identifying the scratchpad terminal (see `Action::ToggleScratchpad`).
+pub const SCRATCHPAD_TITLE: &str = "scratchpad";
 const TERM: &[&str] = &[DEFAULT_TERMINAL];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +75,9 @@ pub struct Config {
     /// `WM_CLASS` instance or class names of popup windows that close on a
     /// click outside them, such as a menu window of your own. Empty by default.
     pub dismiss_classes: &'static [&'static str],
+    /// Command spawned by the scratchpad toggle when no scratchpad window
+    /// exists yet. It must produce a window titled `SCRATCHPAD_TITLE`.
+    pub scratchpad_cmd: &'static [&'static str],
     pub layouts: &'static [LayoutKind],
     /// Share of the width taken by the left column of the clockwise layout
     /// (0.50 gives equal columns).
@@ -192,6 +197,11 @@ const BASE_KEYS: &[KeyBinding] = &[
         mods: MODKEY,
         key: XK_RETURN,
         action: Action::Spawn(TERM),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_GRAVE,
+        action: Action::ToggleScratchpad,
     },
     KeyBinding {
         mods: MODKEY,
@@ -407,6 +417,7 @@ pub const DEFAULT_CONFIG: Config = Config {
         },
     ],
     dismiss_classes: &[],
+    scratchpad_cmd: &[DEFAULT_TERMINAL, "-t", SCRATCHPAD_TITLE],
     layouts: &[
         LayoutKind::Clockwise,
         LayoutKind::Floating,
@@ -683,6 +694,17 @@ mod tests {
             binding.mods == MODKEY
                 && binding.key == XK_O
                 && matches!(binding.action, Action::Menu(MenuMode::Commands))
+        }));
+    }
+
+    #[test]
+    fn scratchpad_toggle_binding_and_command() {
+        // The spawned command must produce the window the WM recognises.
+        assert!(DEFAULT_CONFIG.scratchpad_cmd.contains(&SCRATCHPAD_TITLE));
+        assert!(DEFAULT_CONFIG.keys.iter().any(|binding| {
+            binding.mods == MODKEY
+                && binding.key == XK_GRAVE
+                && binding.action == Action::ToggleScratchpad
         }));
     }
 
