@@ -2819,6 +2819,7 @@ impl Wm {
             status_x,
             self.systray_width_for(mon_idx),
             self.config,
+            self.caps_lock,
         ))
     }
 
@@ -2832,6 +2833,7 @@ impl Wm {
             status_x,
             self.systray_width_for(mon_idx),
             self.config,
+            self.caps_lock,
         )
     }
 
@@ -2872,6 +2874,7 @@ impl Wm {
                 self.status_x(mon_idx)?,
                 self.systray_width_for(mon_idx),
                 self.config,
+                self.caps_lock,
             ))
         };
         if center_caps {

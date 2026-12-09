@@ -394,10 +394,10 @@ pub const DEFAULT_CONFIG: Config = Config {
     dpi: DEFAULT_DPI,
     bar_height: BASE_BAR_HEIGHT,
     status_gap: 7,
-    font: "Iosevka Nerd Font:size=16",
-    workspace_font: "Iosevka Nerd Font:size=16",
+    font: "JetBrainsMono Nerd Font:size=16",
+    workspace_font: "JetBrainsMono Nerd Font:size=16",
     workspace_font_size: None,
-    layout_font: "Iosevka Nerd Font:size=16",
+    layout_font: "JetBrainsMono Nerd Font:size=16",
     colors: Colors {
         norm_fg: GRAY3,
         norm_bg: GRAY1,
@@ -564,10 +564,16 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.bar_height, BASE_BAR_HEIGHT);
         assert_eq!(DEFAULT_CONFIG.master_factor, 0.50);
         assert_eq!(DEFAULT_CONFIG.refresh_rate, 60);
-        assert_eq!(DEFAULT_CONFIG.font, "Iosevka Nerd Font:size=16");
-        assert_eq!(DEFAULT_CONFIG.workspace_font, "Iosevka Nerd Font:size=16");
+        assert_eq!(DEFAULT_CONFIG.font, "JetBrainsMono Nerd Font:size=16");
+        assert_eq!(
+            DEFAULT_CONFIG.workspace_font,
+            "JetBrainsMono Nerd Font:size=16"
+        );
         assert_eq!(DEFAULT_CONFIG.workspace_font_size, None);
-        assert_eq!(DEFAULT_CONFIG.layout_font, "Iosevka Nerd Font:size=16");
+        assert_eq!(
+            DEFAULT_CONFIG.layout_font,
+            "JetBrainsMono Nerd Font:size=16"
+        );
         assert_eq!(DEFAULT_CONFIG.systray_icon_size, 14);
         const {
             assert!(!DEFAULT_CONFIG.systray_after_caps_lock);

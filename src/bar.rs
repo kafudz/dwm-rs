@@ -27,8 +27,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::atom::Atoms;
 use crate::clock::{
-    clock_text_parts, CAPS_ICON, CAPS_ICON_SIZE, CAPS_UNLOCK_ICON, CLOCK_ICON, CLOCK_ICON_GAP,
-    CLOCK_ICON_SIZE, LAUNCHER_GAP, LAUNCHER_ICON_SIZE, LAUNCHER_LABEL, LAUNCHER_NETWORK_GAP,
+    clock_text_parts, CAPS_ICON, CAPS_ICON_SIZE, CLOCK_ICON, CLOCK_ICON_GAP, CLOCK_ICON_SIZE,
+    LAUNCHER_GAP, LAUNCHER_ICON_SIZE, LAUNCHER_LABEL, LAUNCHER_NETWORK_GAP,
 };
 use crate::config::Config;
 use crate::font::{dpi_scale, parse_pattern, FontSet};
@@ -663,9 +663,17 @@ impl Bar {
         status_x: i32,
         systray_width: u32,
         config: &Config,
+        caps_active: bool,
     ) -> ((i32, u32), (i32, u32)) {
         let tray_width = if config.systray_after_caps_lock_active() {
             systray_width
+        } else {
+            0
+        };
+        // Hidden while Caps Lock is inactive: zero width, so the span
+        // collapses to its right edge and the launcher keeps its place.
+        let caps_size = if caps_active {
+            self.caps_icon_size()
         } else {
             0
         };
@@ -675,7 +683,7 @@ impl Bar {
             self.status_label_left_pad(),
             self.scaled_px(LAUNCHER_GAP),
             self.scaled_px(LAUNCHER_NETWORK_GAP),
-            self.caps_icon_size(),
+            caps_size,
             self.launcher_label_width(),
             tray_width,
             self.scaled_px(config.systray_network_gap),
@@ -690,8 +698,9 @@ impl Bar {
         status_x: i32,
         systray_width: u32,
         config: &Config,
+        caps_active: bool,
     ) -> (i32, u32) {
-        self.status_icon_prefix_spans(network_span, status_x, systray_width, config)
+        self.status_icon_prefix_spans(network_span, status_x, systray_width, config, caps_active)
             .0
     }
 
@@ -703,13 +712,20 @@ impl Bar {
         status_x: i32,
         systray_width: u32,
         config: &Config,
+        caps_active: bool,
     ) -> Option<(i32, u32)> {
         if !cfg!(feature = "text") {
             return None;
         }
         Some(
-            self.status_icon_prefix_spans(network_span, status_x, systray_width, config)
-                .1,
+            self.status_icon_prefix_spans(
+                network_span,
+                status_x,
+                systray_width,
+                config,
+                caps_active,
+            )
+            .1,
         )
     }
 
@@ -872,6 +888,14 @@ impl Bar {
         caps_width: u32,
         caps_gap: u32,
     ) -> Option<CenterModuleLayout> {
+        // The Caps Lock cell only exists while Caps Lock is active; with
+        // width zero the group layout drops it (and its gap) entirely, so
+        // the clock centres in the space the indicator would have taken.
+        let caps_width = if clock_text_parts(text).is_some_and(|(_, caps)| caps) {
+            caps_width
+        } else {
+            0
+        };
         center_module_layout_for_group(
             self.clock_span_width(text)?,
             self.workspace_lrpad(),
@@ -1199,16 +1223,13 @@ impl Bar {
         // cell is supplied by the dynamic Caps/clock/tray centre group.
         let center_caps = config.caps_lock_centered_with_clock();
         let caps_left = if cfg!(feature = "text") {
-            let (caps, launcher) = self.status_icon_prefix_spans(net, status_x, tray, config);
+            let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
+            let (caps, launcher) =
+                self.status_icon_prefix_spans(net, status_x, tray, config, caps_lock);
             let (caps_x, caps_sz) = caps;
-            if !center_caps && caps_x >= x {
-                let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
-                let (glyph, glyph_color) = if caps_lock {
-                    (CAPS_ICON.chars().next(), c.sel_bg)
-                } else {
-                    (CAPS_UNLOCK_ICON.chars().next(), c.norm_fg)
-                };
-                if let Some(glyph) = glyph {
+            if !center_caps && caps_lock && caps_x >= x {
+                let glyph_color = c.sel_bg;
+                if let Some(glyph) = CAPS_ICON.chars().next() {
                     self.font.draw_icon_at_baseline(
                         &mut pixels,
                         width,
@@ -1306,13 +1327,10 @@ impl Bar {
         };
         if let Some((caps_x, caps_sz)) = dynamic_layout.and_then(|layout| layout.caps_span) {
             if caps_x >= x {
-                let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
-                let (glyph, glyph_color) = if caps_lock {
-                    (CAPS_ICON.chars().next(), c.sel_bg)
-                } else {
-                    (CAPS_UNLOCK_ICON.chars().next(), c.norm_fg)
-                };
-                if let Some(glyph) = glyph {
+                // The centre layout only reports a Caps span while Caps
+                // Lock is active, so this is always the locked indicator.
+                let glyph_color = c.sel_bg;
+                if let Some(glyph) = CAPS_ICON.chars().next() {
                     self.font.draw_icon_at_baseline(
                         &mut pixels,
                         width,
@@ -1389,7 +1407,9 @@ impl Bar {
         }
 
         let launcher_overline = if cfg!(feature = "text") {
-            let (_, launcher) = self.status_icon_prefix_spans(net, status_x, tray, config);
+            let caps_active = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
+            let (_, launcher) =
+                self.status_icon_prefix_spans(net, status_x, tray, config, caps_active);
             (launcher.0 >= x).then_some(launcher)
         } else {
             None
@@ -1726,7 +1746,6 @@ mod tests {
             CLOCK_ICON_SIZE + CLOCK_ICON_GAP + 40
         );
         assert_eq!(CAPS_ICON.chars().count(), 1);
-        assert_eq!(CAPS_UNLOCK_ICON.chars().count(), 1);
     }
 
     #[test]

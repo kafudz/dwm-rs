@@ -15,7 +15,6 @@ use crate::network::{output_with_timeout, status_text};
 
 pub const CLOCK_ICON: &str = "\u{f0150}";
 pub const CAPS_ICON: &str = "\u{f141e}";
-pub const CAPS_UNLOCK_ICON: &str = "\u{f09c}";
 
 /// Preferred square layout/hit-test cell for the centered clock icon at 96 DPI.
 pub const CLOCK_ICON_SIZE: u32 = 14;
