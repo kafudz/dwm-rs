@@ -298,17 +298,23 @@ struct WindowEntry {
     w: u16,
     h: u16,
     bw: u16,
+    /// Border drawn by the compositor around a window whose real X border is
+    /// removed while it is being resized (see `Wm::resize_mouse`): width and
+    /// 0xRRGGBB colour. Zero width means none.
+    ghost_border: u16,
+    ghost_color: u32,
 }
 
 impl WindowEntry {
     /// Outer rectangle (border included) in root coordinates.
     fn outer_area(&self) -> Area {
         let border = u32::from(self.bw) * 2;
+        let ghost = i32::from(self.ghost_border);
         Area::new(
-            i32::from(self.x),
-            i32::from(self.y),
-            u32::from(self.w) + border,
-            u32::from(self.h) + border,
+            i32::from(self.x) - ghost,
+            i32::from(self.y) - ghost,
+            u32::from(self.w) + border + 2 * u32::from(self.ghost_border),
+            u32::from(self.h) + border + 2 * u32::from(self.ghost_border),
         )
     }
 
@@ -986,6 +992,23 @@ impl Compositor {
         self.dirty = true;
     }
 
+    /// Draw (or stop drawing) a border of `width` and `color` around a window
+    /// whose own X border is temporarily removed.
+    pub fn set_ghost_border(&mut self, window: Window, width: u16, color: u32) {
+        if !self.active {
+            return;
+        }
+        let Some(entry) = self.windows.get_mut(&window) else {
+            return;
+        };
+        let old = entry.outer_area();
+        entry.ghost_border = width;
+        entry.ghost_color = color;
+        let new = entry.outer_area();
+        self.add_damage(old.union(new));
+        self.dirty = true;
+    }
+
     /// Schedule the follow-up repaints for a window whose size just changed.
     fn begin_settle(&mut self, window: Window) {
         let now = Instant::now();
@@ -1566,6 +1589,32 @@ impl Compositor {
                 width,
                 height,
             )?;
+            if entry.ghost_border > 0 {
+                let g = entry.ghost_border;
+                let (x, y) = (i32::from(entry.x), i32::from(entry.y));
+                let channel = |shift: u32| (((entry.ghost_color >> shift) & 0xff) as u16) * 257;
+                let color = Color {
+                    red: channel(16),
+                    green: channel(8),
+                    blue: channel(0),
+                    alpha: u16::MAX,
+                };
+                let side = |dx: i32, dy: i32, w: u16, h: u16| Rectangle {
+                    x: (x + dx).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                    y: (y + dy).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                    width: w,
+                    height: h,
+                };
+                let gi = i32::from(g);
+                let across = width.saturating_add(g.saturating_mul(2));
+                let ring = [
+                    side(-gi, -gi, across, g),
+                    side(-gi, i32::from(height), across, g),
+                    side(-gi, 0, g, height),
+                    side(i32::from(width), 0, g, height),
+                ];
+                conn.render_fill_rectangles(PictOp::SRC, buffer_picture, color, &ring)?;
+            }
         }
 
         // A freshly named pixmap can expose the server's new size before the
@@ -1968,6 +2017,8 @@ fn make_entry(
         w: geom.width,
         h: geom.height,
         bw: geom.border_width,
+        ghost_border: 0,
+        ghost_color: 0,
     })
 }
 

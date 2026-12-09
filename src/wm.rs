@@ -3767,6 +3767,12 @@ impl Wm {
                         .border_width(0),
                 )
                 .ok();
+            // Keep the border visible: the compositor draws it around the
+            // window while the real one is gone.
+            let color = self.config.colors.sel_border & 0x00ff_ffff;
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.set_ghost_border(win, border, color);
+            }
         }
         while !released {
             let Ok(first) = self.conn.wait_for_event() else {
@@ -3854,6 +3860,11 @@ impl Wm {
 
         // Apply the final size even if a frame was still in flight when the
         // button was released, and put the border back in the same request.
+        if border_dropped {
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.set_ghost_border(win, 0, 0);
+            }
+        }
         if let Some(client) = self.clients.get(key) {
             let desired = (client.geom.w, client.geom.h);
             if desired != applied || border_dropped {

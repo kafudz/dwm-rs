@@ -124,3 +124,10 @@ Now no border exists at the moment of the copy:
   now sets it explicitly).
 
 The border is therefore not drawn while dragging a resize; it returns on release.
+
+## Border kept visible while dragging
+
+While a resize drag has the real X border removed, the compositor draws the
+border itself (selected-border colour, same width) around the window, so it no
+longer disappears during the drag. It is removed again when the real border is
+restored on release.
