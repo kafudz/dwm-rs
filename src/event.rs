@@ -126,7 +126,6 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
                             // Re-arm Forget gravity after the client has had a
                             // chance to change its own bit-gravity since manage.
                             wm.prepare_client_resize(e.window);
-                            wm.strip_border_before_resize(e.window);
                         }
                         wm.conn
                             .configure_window(
