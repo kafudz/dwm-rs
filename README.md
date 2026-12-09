@@ -9,7 +9,9 @@ A small dwm port in safe Rust for X11 (`x11rb`, `fontdue`). Based on
 cargo build --release
 ```
 
-Run it from `~/.xinitrc` with `exec dwm-rs`.
+Run it from `~/.xinitrc` with `exec dwm-rs`. The display-manager session
+(`contrib/dwm-rs-session`, installed as `dwm-rs-session` by the PKGBUILD)
+runs `~/.xinitrc` when present and falls back to starting `dwm-rs` directly.
 
 ## Configure
 

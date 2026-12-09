@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=dwm-rs
+Comment=Safe, pure-Rust dynamic window manager
+Exec=dwm-rs-session
+Type=Application
+DesktopNames=dwm-rs

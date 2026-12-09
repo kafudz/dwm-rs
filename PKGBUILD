@@ -81,13 +81,8 @@ package() {
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   
-  # Install XSession desktop entry for Display Managers (SDDM, LightDM, GDM)
-  install -Dm644 /dev/stdin "$pkgdir/usr/share/xsessions/$_pkgname.desktop" <<EOF
-[Desktop Entry]
-Name=dwm-rs
-Comment=Safe, pure-Rust dynamic window manager
-Exec=$_pkgname
-Type=Application
-DesktopNames=dwm-rs
-EOF
+  # Display-manager session: the wrapper runs ~/.xinitrc when present
+  # (same setup as startx), otherwise dwm-rs directly.
+  install -Dm755 contrib/$_pkgname-session "$pkgdir/usr/bin/$_pkgname-session"
+  install -Dm644 contrib/$_pkgname.desktop "$pkgdir/usr/share/xsessions/$_pkgname.desktop"
 }
