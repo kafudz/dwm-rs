@@ -192,6 +192,8 @@ pub struct DesktopApp {
     pub argv: Vec<String>,
     pub search: String,
     pub terminal: bool,
+    /// Launch working directory (`WorkingDirectory=`), absolute once loaded.
+    pub workdir: Option<PathBuf>,
     /// Pre-lowercased characters for zero-allocation fuzzy searching.
     pub name_lower: Vec<char>,
     /// Pre-lowercased characters for zero-allocation fuzzy searching.
@@ -215,6 +217,7 @@ impl DesktopApp {
             argv,
             search,
             terminal,
+            workdir: None,
             name_lower,
             search_lower,
         }
@@ -233,10 +236,16 @@ impl DesktopApp {
             return;
         };
         argv.remove(0);
+        let mut command = Command::new(program);
+        command.args(argv);
+        if let Some(dir) = &self.workdir {
+            if dir.is_dir() {
+                command.current_dir(dir);
+            }
+        }
         // Keep the handle and wait for it: a dropped `Child` is never reaped
         // and stays `<defunct>` for as long as this process lives.
-        match Command::new(program)
-            .args(argv)
+        match command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -261,6 +270,7 @@ pub(crate) fn parse_desktop_entry(content: &str) -> Option<DesktopApp> {
     let mut try_exec = None;
     let mut hidden = false;
     let mut terminal = false;
+    let mut workdir: Option<String> = None;
     let mut only_show_in: Vec<String> = Vec::new();
     let mut not_show_in: Vec<String> = Vec::new();
 
@@ -291,6 +301,7 @@ pub(crate) fn parse_desktop_entry(content: &str) -> Option<DesktopApp> {
             "TryExec" => try_exec = Some(value.to_owned()),
             "Hidden" | "NoDisplay" => hidden |= is_true(value),
             "Terminal" => terminal = is_true(value),
+            "WorkingDirectory" => workdir = Some(value.to_owned()),
             "OnlyShowIn" => only_show_in = split_list(value),
             "NotShowIn" => not_show_in = split_list(value),
             _ => {}
@@ -349,7 +360,9 @@ pub(crate) fn parse_desktop_entry(content: &str) -> Option<DesktopApp> {
         .collect::<Vec<_>>()
         .join(" ");
 
-    Some(DesktopApp::new(name, raw_exec, search, terminal))
+    let mut app = DesktopApp::new(name, raw_exec, search, terminal);
+    app.workdir = workdir.filter(|v| !v.is_empty()).map(PathBuf::from);
+    Some(app)
 }
 
 fn is_true(value: &str) -> bool {
@@ -421,12 +434,14 @@ pub(crate) fn expand_exec(exec: &str) -> String {
     out.trim().to_owned()
 }
 
-/// Split an Exec value into argv without invoking a shell. Handles quotes and
-/// backslash escapes, which are the quoting forms used by `.desktop` files.
+/// Split an Exec value into argv without invoking a shell. Per the desktop
+/// entry specification only double quotes group arguments (single quotes
+/// are ordinary characters, so `Don't` stays intact); a backslash escapes
+/// the next character literally.
 pub(crate) fn split_exec(command: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
-    let mut quote = None;
+    let mut quoted = false;
     let mut escaped = false;
     let mut started = false;
 
@@ -442,18 +457,12 @@ pub(crate) fn split_exec(command: &str) -> Vec<String> {
             started = true;
             continue;
         }
-        if c == '"' || c == '\'' {
-            match quote {
-                Some(active) if active == c => quote = None,
-                None => {
-                    quote = Some(c);
-                    started = true;
-                }
-                _ => current.push(c),
-            }
+        if c == '"' {
+            quoted = !quoted;
+            started = true;
             continue;
         }
-        if c.is_whitespace() && quote.is_none() {
+        if c.is_whitespace() && !quoted {
             if started {
                 args.push(std::mem::take(&mut current));
                 started = false;
@@ -508,7 +517,7 @@ pub(crate) fn fuzzy_score(haystack: &[char], needle: &[char]) -> Option<u32> {
 
 fn executable_exists(name: &str) -> bool {
     if name.contains('/') {
-        Path::new(name).is_file()
+        is_executable(Path::new(name))
     } else {
         find_in_path(name).is_some()
     }
@@ -564,43 +573,71 @@ fn application_dirs() -> Vec<PathBuf> {
 
 /// Load desktop applications from every XDG data directory.
 pub fn load_desktop_apps() -> Vec<DesktopApp> {
-    let mut seen = HashSet::new();
+    load_apps_from_dirs(&application_dirs())
+}
+
+/// Load from explicit roots (user dir first, so it shadows by desktop ID).
+/// Directories are walked recursively; an entry's desktop ID is its
+/// relative path with `/` replaced by `-`, so `sub/foo.desktop` does not
+/// shadow a top-level `foo.desktop`. Display-name collisions are kept:
+/// distinct applications may share a name.
+fn load_apps_from_dirs(dirs: &[PathBuf]) -> Vec<DesktopApp> {
     let mut seen_ids = HashSet::new();
     let mut apps = Vec::new();
-
-    for dir in application_dirs() {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
-                continue;
-            }
-            if !seen_ids.insert(entry.file_name()) {
-                continue;
-            }
-            let Ok(file) = fs::File::open(&path) else {
-                continue;
-            };
-            let mut content = String::new();
-            if file
-                .take((MAX_DESKTOP_ENTRY_BYTES + 1) as u64)
-                .read_to_string(&mut content)
-                .is_err()
-                || content.len() > MAX_DESKTOP_ENTRY_BYTES
-            {
-                continue;
-            }
-            let Some(app) = parse_desktop_entry(&content) else {
-                continue;
-            };
-            if seen.insert(app.name.clone()) {
-                apps.push(app);
-            }
-        }
+    for dir in dirs {
+        collect_desktop_files(dir, dir, &mut seen_ids, &mut apps);
     }
     apps
+}
+
+fn collect_desktop_files(
+    base: &Path,
+    dir: &Path,
+    seen_ids: &mut HashSet<String>,
+    apps: &mut Vec<DesktopApp>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+            collect_desktop_files(base, &path, seen_ids, apps);
+            continue;
+        }
+        if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(base) else {
+            continue;
+        };
+        // Insert before parsing so a Hidden=true entry in a higher-priority
+        // directory shadows the same ID below it, per the specification.
+        if !seen_ids.insert(rel.to_string_lossy().replace('/', "-")) {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        let mut content = String::new();
+        if file
+            .take((MAX_DESKTOP_ENTRY_BYTES + 1) as u64)
+            .read_to_string(&mut content)
+            .is_err()
+            || content.len() > MAX_DESKTOP_ENTRY_BYTES
+        {
+            continue;
+        }
+        let Some(mut app) = parse_desktop_entry(&content) else {
+            continue;
+        };
+        if let Some(wd) = &app.workdir {
+            if !wd.is_absolute() {
+                app.workdir = path.parent().map(|parent| parent.join(wd));
+            }
+        }
+        apps.push(app);
+    }
 }
 
 /// Load PATH executables for the classic dmenu_run replacement mode.
@@ -1237,6 +1274,23 @@ fn menu_loop(
                     }
                 }
             }
+            Event::MotionNotify(e) => {
+                // Hover follows the pointer, mirroring the click row mapping
+                // below so the highlighted row is the one a click launches.
+                if e.event == window && i32::from(e.event_y) >= input_h as i32 {
+                    let offset = (i32::from(e.event_y) - input_h as i32) as u32;
+                    let in_columns = i32::from(e.event_x) >= OUTER_PAD as i32
+                        && i32::from(e.event_x) < width as i32 - OUTER_PAD as i32;
+                    let inside_row = in_columns && offset % row_h < row_h.saturating_sub(ROW_GAP);
+                    if inside_row {
+                        let row = state.scroll + (offset / row_h) as usize;
+                        if row < state.ranked.len() && row != state.selected {
+                            state.selected = row;
+                            state.clamp_scroll(visible_rows);
+                        }
+                    }
+                }
+            }
             Event::ButtonPress(e) => {
                 let inside = e.event == window
                     && e.event_x >= 0
@@ -1679,7 +1733,7 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
         let _session = PopupSession::acquire(
             &conn,
             window,
-            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
         )?;
         menu_loop(
             &conn,
@@ -1784,9 +1838,42 @@ Terminal=false
     #[test]
     fn splits_exec_without_a_shell() {
         assert_eq!(
-            split_exec("app --title=\"My App\" 'two words' plain\\ space"),
-            vec!["app", "--title=My App", "two words", "plain space"]
+            split_exec("app --title=\"My App\" \"two words\" plain\\ space don't"),
+            vec!["app", "--title=My App", "two words", "plain space", "don't"]
         );
+    }
+
+    #[test]
+    fn parses_working_directory() {
+        let app = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=Gamma\nExec=gamma\nWorkingDirectory=/tmp/work\n",
+        )
+        .expect("valid desktop entry");
+        assert_eq!(app.workdir, Some(PathBuf::from("/tmp/work")));
+    }
+
+    #[test]
+    fn loader_recurses_and_dedups_by_desktop_id() {
+        let base = std::env::temp_dir().join(format!("dwm-rs-menu-test-{}", std::process::id()));
+        let top = base.join("applications");
+        let sub = top.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let write = |path: &Path, name: &str| {
+            std::fs::write(
+                path,
+                format!("[Desktop Entry]\nType=Application\nName={name}\nExec=run-{name}\n"),
+            )
+            .unwrap();
+        };
+        write(&top.join("same.desktop"), "Top");
+        write(&sub.join("same.desktop"), "Sub");
+        write(&top.join("other.desktop"), "Top");
+
+        let apps = load_apps_from_dirs(&[top]);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(apps.iter().filter(|a| a.name == "Top").count(), 2);
+        assert_eq!(apps.iter().filter(|a| a.name == "Sub").count(), 1);
+        assert_eq!(apps.len(), 3);
     }
 
     #[test]
