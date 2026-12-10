@@ -26,5 +26,7 @@ window gaps (press again to go back to plain tiling), `Mod+Space` cycles all fou
 
 `Mod+grave` toggles a scratchpad terminal: spawned floating on first use, then
 shown/hidden in place on the current tag (command and title in `src/config.rs`).
+`Mod+arrows` focuses by direction, and `Mod+Tab` / `Mod+Shift+Tab` cycle
+workspaces.
 
 MIT licence.

@@ -1,10 +1,11 @@
 //! Compile-time configuration mirroring the upstream `config.def.h`.
 
 use crate::keys::{
-    Action, ButtonBinding, Click, KeyBinding, MenuMode, CONTROL, MODKEY, SHIFT,
+    Action, ButtonBinding, Click, Direction, KeyBinding, MenuMode, CONTROL, MODKEY, SHIFT,
     XF86_AUDIO_LOWER_VOLUME, XF86_AUDIO_MUTE, XF86_AUDIO_RAISE_VOLUME, XF86_MON_BRIGHTNESS_DOWN,
-    XF86_MON_BRIGHTNESS_UP, XK_0, XK_1, XK_B, XK_COMMA, XK_F, XK_G, XK_GRAVE, XK_H, XK_J, XK_K,
-    XK_L, XK_M, XK_O, XK_P, XK_PERIOD, XK_Q, XK_R, XK_RETURN, XK_SPACE, XK_T, XK_TAB, XK_V, XK_Z,
+    XF86_MON_BRIGHTNESS_UP, XK_0, XK_1, XK_B, XK_COMMA, XK_DOWN, XK_F, XK_G, XK_GRAVE, XK_H, XK_J,
+    XK_K, XK_L, XK_LEFT, XK_M, XK_O, XK_P, XK_PERIOD, XK_Q, XK_R, XK_RETURN, XK_RIGHT, XK_SPACE,
+    XK_T, XK_TAB, XK_UP, XK_V, XK_Z,
 };
 use crate::layout::LayoutKind;
 use crate::rules::Rule;
@@ -228,6 +229,26 @@ const BASE_KEYS: &[KeyBinding] = &[
     },
     KeyBinding {
         mods: MODKEY,
+        key: XK_LEFT,
+        action: Action::FocusDirection(Direction::Left),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_RIGHT,
+        action: Action::FocusDirection(Direction::Right),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_UP,
+        action: Action::FocusDirection(Direction::Up),
+    },
+    KeyBinding {
+        mods: MODKEY,
+        key: XK_DOWN,
+        action: Action::FocusDirection(Direction::Down),
+    },
+    KeyBinding {
+        mods: MODKEY,
         key: XK_H,
         action: Action::SetMFact(-0.05),
     },
@@ -244,7 +265,12 @@ const BASE_KEYS: &[KeyBinding] = &[
     KeyBinding {
         mods: MODKEY,
         key: XK_TAB,
-        action: Action::ViewTag(0),
+        action: Action::CycleWorkspace(1),
+    },
+    KeyBinding {
+        mods: MODKEY | SHIFT,
+        key: XK_TAB,
+        action: Action::CycleWorkspace(-1),
     },
     KeyBinding {
         mods: MODKEY,
@@ -730,6 +756,35 @@ mod tests {
             binding.mods == MODKEY
                 && binding.key == XK_V
                 && binding.action == Action::ToggleVacantTags
+        }));
+    }
+
+    #[test]
+    fn arrow_focus_and_workspace_cycle_bindings() {
+        for (key, dir) in [
+            (XK_LEFT, Direction::Left),
+            (XK_RIGHT, Direction::Right),
+            (XK_UP, Direction::Up),
+            (XK_DOWN, Direction::Down),
+        ] {
+            assert!(
+                DEFAULT_CONFIG.keys.iter().any(|binding| {
+                    binding.mods == MODKEY
+                        && binding.key == key
+                        && binding.action == Action::FocusDirection(dir)
+                }),
+                "missing Alt+arrow binding for {dir:?}"
+            );
+        }
+        assert!(DEFAULT_CONFIG.keys.iter().any(|binding| {
+            binding.mods == MODKEY
+                && binding.key == XK_TAB
+                && binding.action == Action::CycleWorkspace(1)
+        }));
+        assert!(DEFAULT_CONFIG.keys.iter().any(|binding| {
+            binding.mods == MODKEY | SHIFT
+                && binding.key == XK_TAB
+                && binding.action == Action::CycleWorkspace(-1)
         }));
     }
 

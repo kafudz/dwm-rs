@@ -25,7 +25,7 @@ use crate::client::{Client, SizeHints};
 use crate::compositor::Compositor;
 use crate::config::Config;
 use crate::event;
-use crate::keys::{Action, KeyMap, MenuMode, CLEANMASK, LOCK, MOD2};
+use crate::keys::{Action, Direction, KeyMap, MenuMode, CLEANMASK, LOCK, MOD2};
 use crate::layout::{self, LayoutKind};
 use crate::modules::{decode_modules, ModuleValue};
 use crate::monitor::Monitor;
@@ -238,6 +238,32 @@ pub struct Wm {
     system_text: String,
     /// Structured module values used by the native bar renderer and hit tester.
     system_modules: Vec<ModuleValue>,
+}
+
+/// Centre of a client's outer rectangle, doubled to stay in integers.
+fn doubled_centre(client: &Client) -> (i64, i64) {
+    let w = i64::from(client.geom.w) + 2 * i64::from(client.border_width);
+    let h = i64::from(client.geom.h) + 2 * i64::from(client.border_width);
+    (
+        2 * i64::from(client.geom.x) + w,
+        2 * i64::from(client.geom.y) + h,
+    )
+}
+
+/// Score a candidate centre relative to the current one: `Some` only when
+/// the candidate lies strictly in `dir`'s half-plane. Lower is nearer
+/// (primary-axis distance plus perpendicular offset).
+fn directional_score(cur: (i64, i64), cand: (i64, i64), dir: Direction) -> Option<i64> {
+    let dx = cand.0 - cur.0;
+    let dy = cand.1 - cur.1;
+    let (primary, perpendicular) = match dir {
+        Direction::Right if dx > 0 => (dx, dy),
+        Direction::Left if dx < 0 => (-dx, dy),
+        Direction::Down if dy > 0 => (dy, dx),
+        Direction::Up if dy < 0 => (-dy, dx),
+        _ => return None,
+    };
+    Some(primary + perpendicular.abs())
 }
 
 impl Wm {
@@ -1608,6 +1634,66 @@ impl Wm {
 
     /// Upstream `focusstack()`: walk `m->clients` (tiling order), not the
     /// focus stack, and skip hidden clients.
+    /// Focus the nearest visible window in a cardinal direction from the
+    /// currently focused one, by window centre (`Alt`+arrows). No-op at
+    /// the edge or without a focused window.
+    pub fn focus_direction(&mut self, dir: Direction) {
+        let Some(cur_key) = self.focused_client() else {
+            return;
+        };
+        let Some(cur) = self.clients.get(cur_key) else {
+            return;
+        };
+        let mon_idx = cur.monitor;
+        let Some(mon) = self.monitors.get(mon_idx) else {
+            return;
+        };
+        let selected = mon.selected_tags;
+        let cur_centre = doubled_centre(cur);
+        let mut best: Option<(i64, usize)> = None;
+        for &key in &mon.clients {
+            if key == cur_key {
+                continue;
+            }
+            let Some(cand) = self.clients.get(key) else {
+                continue;
+            };
+            if !cand.is_visible_on(selected) {
+                continue;
+            }
+            let Some(score) = directional_score(cur_centre, doubled_centre(cand), dir) else {
+                continue;
+            };
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                best = Some((score, key));
+            }
+        }
+        if let Some((_, key)) = best {
+            self.focus(key);
+        }
+    }
+
+    /// View the next/previous workspace cyclically (`Alt+Tab` /
+    /// `Alt+Shift+Tab`). Empty workspaces are included, so every press
+    /// advances by exactly one tag.
+    pub fn cycle_workspace(&mut self, dir: i32) {
+        let idx = self.focused_monitor;
+        let Some(mon) = self.monitors.get(idx) else {
+            return;
+        };
+        let count = NUM_TAGS as i32;
+        if count <= 1 || dir == 0 {
+            return;
+        }
+        if mon.selected_tags == 0 {
+            self.view(1);
+            return;
+        }
+        let cur = mon.selected_tags.trailing_zeros() as i32;
+        let next = (cur + dir.signum()).rem_euclid(count);
+        self.view(1u32 << next as u32);
+    }
+
     pub fn focus_stack(&mut self, dir: i32) {
         let idx = self.focused_monitor;
         let Some(mon) = self.monitors.get(idx) else {
@@ -3400,6 +3486,8 @@ impl Wm {
             Action::ToggleBar => self.toggle_bar(),
             Action::ToggleVacantTags => self.toggle_vacant_tags(),
             Action::FocusStack(dir) => self.focus_stack(dir),
+            Action::FocusDirection(dir) => self.focus_direction(dir),
+            Action::CycleWorkspace(dir) => self.cycle_workspace(dir),
             Action::IncNmMaster(d) => self.inc_nmaster(d),
             Action::SetMFact(d) => self.set_mfact(d),
             Action::Zoom => self.zoom(),
@@ -4255,6 +4343,51 @@ mod tests {
             mouse_frame_interval(u32::MAX),
             Duration::from_nanos(1_000_000_000 / 240)
         );
+    }
+
+    #[test]
+    fn directional_score_prefers_nearest_in_direction() {
+        use super::Direction;
+        let cur = (0, 0);
+        assert_eq!(
+            super::directional_score(cur, (10, 0), Direction::Right),
+            Some(10)
+        );
+        assert_eq!(
+            super::directional_score(cur, (-10, 0), Direction::Right),
+            None
+        );
+        assert_eq!(
+            super::directional_score(cur, (0, 5), Direction::Right),
+            None
+        );
+        assert_eq!(
+            super::directional_score(cur, (10, 4), Direction::Right),
+            Some(14)
+        );
+        assert_eq!(
+            super::directional_score(cur, (-3, -7), Direction::Left),
+            Some(10)
+        );
+        assert_eq!(
+            super::directional_score(cur, (4, 10), Direction::Down),
+            Some(14)
+        );
+        assert_eq!(
+            super::directional_score(cur, (-2, -9), Direction::Up),
+            Some(11)
+        );
+        assert_eq!(
+            super::directional_score(cur, (0, -1), Direction::Down),
+            None
+        );
+    }
+
+    #[test]
+    fn doubled_centre_includes_border() {
+        let client = super::Client::test(1, super::Rect::new(10, 20, 100, 50));
+        // Outer size 102x52 with the default 1px border.
+        assert_eq!(super::doubled_centre(&client), (2 * 10 + 102, 2 * 20 + 52));
     }
 
     #[test]

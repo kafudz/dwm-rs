@@ -49,6 +49,10 @@ pub const XK_Z: u32 = 0x007a;
 pub const XK_TAB: u32 = 0xff09;
 pub const XK_RETURN: u32 = 0xff0d;
 pub const XK_PRINT: u32 = 0xff61;
+pub const XK_LEFT: u32 = 0xff51;
+pub const XK_UP: u32 = 0xff52;
+pub const XK_RIGHT: u32 = 0xff53;
+pub const XK_DOWN: u32 = 0xff54;
 
 pub const XF86_MON_BRIGHTNESS_DOWN: u32 = 0x1008_ff03;
 pub const XF86_MON_BRIGHTNESS_UP: u32 = 0x1008_ff02;
@@ -110,6 +114,15 @@ const fn str_eq(left: &str, right: &str) -> bool {
 
 /// What a key or button press does. Kept data-only so it is `Copy` and cheap
 /// to store in the static configuration tables.
+/// Cardinal direction for [`Action::FocusDirection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
     /// Execute an external program (`argv[0]` is the program).
@@ -130,6 +143,10 @@ pub enum Action {
     /// Toggle hiding tags with no windows in the bar.
     ToggleVacantTags,
     FocusStack(i32),
+    /// Focus the nearest visible window in a cardinal direction.
+    FocusDirection(Direction),
+    /// View the next (`+1`) or previous (`-1`) workspace, cyclically.
+    CycleWorkspace(i32),
     IncNmMaster(i32),
     SetMFact(f32),
     Zoom,
