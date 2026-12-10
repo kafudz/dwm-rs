@@ -1759,12 +1759,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terminal_desktop_entries_use_st_rust() {
+    fn terminal_desktop_entries_use_st_rs() {
         let command = vec!["top".to_owned(), "-b".to_owned()];
         assert_eq!(
             terminal_argv(&command),
             vec![
-                "st-rust".to_owned(),
+                "st-rs".to_owned(),
                 "-e".to_owned(),
                 "top".to_owned(),
                 "-b".to_owned()

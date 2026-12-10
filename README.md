@@ -16,7 +16,7 @@ runs `~/.xinitrc` when present and falls back to starting `dwm-rs` directly.
 ## Configure
 
 Edit `src/config.rs` and rebuild. Keybindings, colours, fonts, rules and
-layouts all live there. `Mod` is `Alt`; `Mod+Return` opens `st-rust` (also used for
+layouts all live there. `Mod` is `Alt`; `Mod+Return` opens `st-rs` (also used for
 `.desktop` entries with `Terminal=true`), `Mod+p` opens the menu, and
 `Mod+Shift+q` quits.
 
