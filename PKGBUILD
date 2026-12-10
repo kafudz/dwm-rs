@@ -5,7 +5,7 @@ pkgver=0.2.0.r0.g0000000
 pkgrel=1
 pkgdesc="Safe, pure-Rust dynamic window manager with a built-in status bar"
 arch=('x86_64' 'aarch64')
-url="https://codeberg.org/kafudz/dwm"
+url="https://codeberg.org/kafudz/dwm-rs"
 license=('MIT')
 
 # Pure Rust X11 protocol implementation (x11rb) means no libX11 runtime dependency.
@@ -29,7 +29,7 @@ conflicts=("$_pkgname")
 options=('!strip' '!lto' '!debug')
 
 # Override to build from a local clone (committed state only), e.g.:
-#   _repo=file:///home/koi/Codeberg/dwm makepkg -sri
+#   _repo=file:///home/koi/Codeberg/dwm-rs makepkg -sri
 _repo=${_repo:-$url.git}
 source=("$pkgname::git+$_repo#branch=main")
 sha256sums=('SKIP')

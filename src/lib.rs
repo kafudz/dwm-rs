@@ -1,4 +1,4 @@
-//! A safe, pure-Rust port of the `kafudz/dwm` window manager.
+//! A safe, pure-Rust port of the `kafudz/dwm-rs` window manager.
 //!
 //! The X11 protocol layer is provided by `x11rb`; this crate contains no
 //! `unsafe` code at all. Window-manager policy (tags, layouts, focus) is kept

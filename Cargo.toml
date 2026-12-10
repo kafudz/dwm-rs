@@ -4,9 +4,9 @@ version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
-description = "A safe, pure-Rust port of the kafudz/dwm patch set"
+description = "A safe, pure-Rust port of the kafudz/dwm-rs patch set"
 readme = "README.md"
-repository = "https://codeberg.org/kafudz/dwm"
+repository = "https://codeberg.org/kafudz/dwm-rs"
 
 [dependencies]
 anyhow = "1"
