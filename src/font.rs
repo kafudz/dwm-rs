@@ -120,6 +120,134 @@ fn load_face(db: &Database, id: fontdb::ID, px: f32) -> Option<Font> {
     .flatten()
 }
 
+/// Font directories scanned by the fast path, mirroring fontdb's Linux set.
+fn font_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(std::path::PathBuf::from(home).join("fonts"));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::PathBuf::from(home);
+        dirs.push(home.join(".local/share/fonts"));
+        dirs.push(home.join(".fonts"));
+    }
+    if let Some(value) = std::env::var_os("XDG_DATA_DIRS") {
+        for dir in std::env::split_paths(&value) {
+            dirs.push(dir.join("fonts"));
+        }
+    } else {
+        dirs.push(std::path::PathBuf::from("/usr/local/share/fonts"));
+        dirs.push(std::path::PathBuf::from("/usr/share/fonts"));
+    }
+    dirs
+}
+
+fn font_search_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Rank a font file for the fast path: regular/book faces first, plain
+/// names next, styled variants (bold/italic/…) last. Only the best few
+/// matches per family are parsed, so variant families installed alongside
+/// (dozens of weights/styles) stay cheap.
+fn font_variant_rank(key: &str) -> u32 {
+    const STYLED: [&str; 10] = [
+        "bold",
+        "italic",
+        "oblique",
+        "medium",
+        "light",
+        "thin",
+        "black",
+        "heavy",
+        "semibold",
+        "extrabold",
+    ];
+    if key.contains("regular") || key.contains("book") {
+        0
+    } else if STYLED.iter().any(|stem| key.contains(stem)) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Load only the best-matching font files for the candidate families
+/// (plus a few CJK/emoji files, which lazy glyph fallbacks may need).
+/// Directory listing is far cheaper than parsing every installed font.
+fn load_font_fast_path(db: &mut Database, candidates: &[String]) {
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut stack = font_dirs();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                stack.push(path);
+                continue;
+            }
+            let is_font = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ["ttf", "otf", "ttc"].contains(&ext.to_ascii_lowercase().as_str())
+                });
+            if is_font {
+                files.push(path);
+            }
+        }
+    }
+
+    let key_of = |path: &std::path::Path| -> String {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map(font_search_key)
+            .unwrap_or_default()
+    };
+    let mut chosen: Vec<std::path::PathBuf> = Vec::new();
+    let take_best = |matches: &mut Vec<&std::path::PathBuf>,
+                     limit: usize,
+                     chosen: &mut Vec<std::path::PathBuf>| {
+        matches.sort_by(|a, b| {
+            font_variant_rank(&key_of(a))
+                .cmp(&font_variant_rank(&key_of(b)))
+                .then_with(|| a.cmp(b))
+        });
+        for path in matches.drain(..limit.min(matches.len())) {
+            if !chosen.contains(path) {
+                chosen.push(path.clone());
+            }
+        }
+    };
+    for candidate in candidates {
+        let needle = font_search_key(candidate);
+        if needle.is_empty() {
+            continue;
+        }
+        let mut matches: Vec<&std::path::PathBuf> = files
+            .iter()
+            .filter(|p| key_of(p).contains(needle.as_str()))
+            .collect();
+        take_best(&mut matches, 2, &mut chosen);
+    }
+    let mut coverage: Vec<&std::path::PathBuf> = files
+        .iter()
+        .filter(|p| {
+            let key = key_of(p);
+            key.contains("cjk") || key.contains("emoji")
+        })
+        .collect();
+    take_best(&mut coverage, 6, &mut chosen);
+
+    for path in &chosen {
+        let _ = db.load_font_file(path);
+    }
+}
+
 impl FontSet {
     /// Load `pattern` from the system font database. Falls back to a generic
     /// sans-serif face so the WM never dies just because a font is missing.
@@ -164,8 +292,6 @@ impl FontSet {
         } else {
             12.0
         };
-        let mut db = Database::new();
-        db.load_system_fonts();
         let mut candidates = vec![family.clone()];
         if !family.is_empty() && !family.contains("Mono") {
             candidates.push(format!("{family} Mono"));
@@ -179,17 +305,32 @@ impl FontSet {
             "sans-serif".to_string(),
             "DejaVu Sans".to_string(),
         ]);
-        let mut ids = Vec::new();
-        for candidate in &candidates {
-            let query = Query {
-                families: &[Family::Name(candidate)],
-                ..Default::default()
-            };
-            if let Some(id) = db.query(&query) {
-                if !ids.contains(&id) {
-                    ids.push(id);
+        let query_ids = |db: &Database| -> Vec<fontdb::ID> {
+            let mut ids = Vec::new();
+            for candidate in &candidates {
+                let query = Query {
+                    families: &[Family::Name(candidate)],
+                    ..Default::default()
+                };
+                if let Some(id) = db.query(&query) {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
                 }
             }
+            ids
+        };
+        // Fast path: parsing every installed font's metadata (thousands of
+        // files) costs hundreds of milliseconds per popup open. Loading
+        // only the files whose names match a candidate family (plus
+        // CJK/emoji coverage for lazy glyph fallbacks) takes tens of
+        // milliseconds; a heuristic miss falls back to the full scan.
+        let mut db = Database::new();
+        load_font_fast_path(&mut db, &candidates);
+        let mut ids = query_ids(&db);
+        if ids.is_empty() {
+            db.load_system_fonts();
+            ids = query_ids(&db);
         }
         if ids.is_empty() {
             let query = Query {
