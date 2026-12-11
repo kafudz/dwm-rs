@@ -46,10 +46,19 @@ steps:
       - pacman -Syu --noconfirm --needed rust fontconfig ttf-dejavu
       - cargo test --locked --all-targets
 
-  build:
+  smoke:
     image: *arch_image
     environment: *cargo_env
     depends_on: [test]
+    commands:
+      - pacman -Syu --noconfirm --needed rust xorg-server-xvfb xdotool x11-utils xterm
+      - cargo build --locked --release
+      - ./contrib/smoke-test.sh ./target/release/dwm-rs
+
+  build:
+    image: *arch_image
+    environment: *cargo_env
+    depends_on: [smoke]
     commands:
       - pacman -Syu --noconfirm --needed rust
       - cargo build --locked --release
