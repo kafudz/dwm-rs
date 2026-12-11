@@ -246,7 +246,7 @@ enum PresentPolicy {
 
 impl PresentPolicy {
     fn from_env() -> Self {
-        match std::env::var("DWM_PRESENT_MODE")
+        match std::env::var("DWM_RS_PRESENT_MODE")
             .map(|value| value.trim().to_ascii_lowercase())
             .as_deref()
         {
@@ -487,7 +487,7 @@ impl Compositor {
             return Err(anyhow!("another compositor is already running"));
         }
 
-        let force_copy = env_flag("DWM_PRESENT_FORCE_COPY");
+        let force_copy = env_flag("DWM_RS_PRESENT_FORCE_COPY");
 
         let mut comp = Self {
             root,
@@ -685,7 +685,7 @@ impl Compositor {
         conn.present_notify_msc(self.overlay, 0, 0, 0, 0)?.check()?;
 
         if self.force_copy {
-            tracing::info!("Present copy mode forced by DWM_PRESENT_FORCE_COPY");
+            tracing::info!("Present copy mode forced by DWM_RS_PRESENT_FORCE_COPY");
         }
 
         // From here on the screen is blank until the first frame is presented,
@@ -834,7 +834,7 @@ impl Compositor {
     fn choose_present_mode(&mut self, conn: &RustConnection) {
         match self.policy {
             PresentPolicy::Flip => {}
-            PresentPolicy::DamageCopy => self.enter_copy_mode("DWM_PRESENT_MODE requested it"),
+            PresentPolicy::DamageCopy => self.enter_copy_mode("DWM_RS_PRESENT_MODE requested it"),
             PresentPolicy::Auto => {
                 if active_crtc_boxes(conn, self.root)
                     .is_some_and(|boxes| distinct_crtc_boxes(&boxes) > 1)

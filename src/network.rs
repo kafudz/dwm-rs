@@ -3888,9 +3888,9 @@ mod process_tests {
         command
             .args([
                 "-c",
-                "sleep 30 & echo $! > \"$DWM_TEST_CHILD_PID_FILE\"; exit 0",
+                "sleep 30 & echo $! > \"$DWM_RS_TEST_CHILD_PID_FILE\"; exit 0",
             ])
-            .env("DWM_TEST_CHILD_PID_FILE", &pid_file);
+            .env("DWM_RS_TEST_CHILD_PID_FILE", &pid_file);
 
         let error = output_with_timeout(&mut command, Duration::from_secs(2))
             .expect_err("an inherited pipe should be closed after its grace period");

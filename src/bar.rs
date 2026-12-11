@@ -39,9 +39,8 @@ use crate::monitor::Monitor;
 use crate::network::{status_label_foreground, status_label_kind, StatusIcon};
 use crate::present;
 
-/// `WM_CLASS` advertised by every bar window, identical to upstream's so
-/// scripts and rules that match the bar keep working.
-pub const BAR_WM_CLASS: &[u8] = b"dwm\0dwm\0";
+/// `WM_CLASS` advertised by every bar window.
+pub const BAR_WM_CLASS: &[u8] = b"dwm-rs\0dwm-rs\0";
 /// Upstream `STATUSGAP` from `dwm.c`.
 pub const STATUS_GAP: u32 = 7;
 /// Horizontal gap between independently rendered status modules.
@@ -1535,8 +1534,8 @@ mod tests {
     use crate::clock::LAUNCHER_ICON;
 
     #[test]
-    fn bar_class_matches_upstream() {
-        assert_eq!(BAR_WM_CLASS, b"dwm\0dwm\0");
+    fn bar_class_matches_dwm_rs_name() {
+        assert_eq!(BAR_WM_CLASS, b"dwm-rs\0dwm-rs\0");
     }
 
     #[test]
