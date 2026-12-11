@@ -145,7 +145,9 @@ impl Wm {
             }
         }
         for window in candidates {
-            let _ = self.manage(window);
+            if let Err(error) = self.manage(window) {
+                tracing::debug!(window, %error, "scan could not manage window");
+            }
         }
         Ok(())
     }

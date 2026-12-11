@@ -32,7 +32,9 @@ pub fn dispatch(wm: &mut Wm, event: Event) {
 pub fn dispatch_policy(wm: &mut Wm, event: Event) {
     match event {
         Event::MapRequest(e) => {
-            let _ = wm.manage(e.window);
+            if let Err(error) = wm.manage(e.window) {
+                tracing::debug!(window = e.window, %error, "could not manage mapped window");
+            }
         }
         Event::ResizeRequest(e) => {
             let config = wm.config;
