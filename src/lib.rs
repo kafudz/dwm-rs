@@ -4,9 +4,9 @@
 //! `unsafe` code at all. Window-manager policy (tags, layouts, focus) is kept
 //! separate from protocol plumbing so it can be unit tested without a display.
 //!
-//! All optional patch areas are enabled by default and exposed as Cargo
-//! features: `systray` (`xembed`), `text`, `multi-monitor`, `mouse`, `rules`
-//! and `refresh-rate` (`refresh_rate`).
+//! The systray, text rendering, multi-monitor, mouse, rules and
+//! refresh-rate pacing areas are compiled in unconditionally; behaviour
+//! is tuned at compile time in `config`, not via Cargo features.
 
 #![deny(unsafe_code)]
 #![allow(clippy::too_many_arguments)]

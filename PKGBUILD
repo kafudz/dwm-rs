@@ -1,4 +1,4 @@
-# Maintainer: kafudz <apudmahfud@proton.me>
+# Maintainer: koi
 _pkgname=dwm-rs
 pkgname=$_pkgname-git
 pkgver=2.1.1.r366.gcd50e6f
