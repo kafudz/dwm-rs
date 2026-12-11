@@ -871,7 +871,6 @@ mod tests {
         assert_eq!(two_icons.width(&config), 2 * 16 + 3 * 12);
     }
 
-    #[cfg(feature = "text")]
     #[test]
     fn after_caps_lock_tray_has_no_leading_spacing_without_centering() {
         let mut config = crate::config::DEFAULT_CONFIG;
@@ -958,7 +957,6 @@ mod tests {
         assert_eq!(tray_x(mon, 64, 40, Some(1200), None, None, &config), None);
     }
 
-    #[cfg(feature = "text")]
     #[test]
     fn tray_is_placed_immediately_after_caps_lock_anchor() {
         let mut config = crate::config::DEFAULT_CONFIG;

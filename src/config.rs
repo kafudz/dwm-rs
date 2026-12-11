@@ -131,10 +131,10 @@ pub struct Config {
 }
 
 impl Config {
-    /// Whether the after-Caps layout is available in this build. The placement
-    /// relies on the Caps Lock/launcher controls supplied by the `text` feature.
+    /// Whether the after-Caps layout is available. The placement relies on
+    /// the Caps Lock/launcher controls in the bar.
     pub fn systray_after_caps_lock_active(&self) -> bool {
-        self.systray_after_caps_lock && cfg!(feature = "text")
+        self.systray_after_caps_lock
     }
 
     /// Whether Caps Lock is part of the same dynamically centred group as the
@@ -143,7 +143,6 @@ impl Config {
         self.dynamic_center_module
             && self.systray_centered
             && !self.systray_after_caps_lock_active()
-            && cfg!(feature = "text")
     }
 
     /// UI scale derived from the configured bar height. Font sizes, icon cells,
@@ -606,7 +605,6 @@ mod tests {
             assert!(DEFAULT_CONFIG.systray_centered);
             assert!(DEFAULT_CONFIG.dynamic_center_module);
         }
-        #[cfg(feature = "text")]
         assert!(DEFAULT_CONFIG.caps_lock_centered_with_clock());
         assert_eq!(DEFAULT_CONFIG.systray_spacing, 12);
         assert_eq!(DEFAULT_CONFIG.systray_network_gap, 10);
@@ -615,7 +613,6 @@ mod tests {
         assert!(!DEFAULT_CONFIG.buttons.is_empty());
     }
 
-    #[cfg(feature = "text")]
     #[test]
     fn caps_lock_joins_the_clock_only_in_dynamic_centred_mode() {
         let mut config = DEFAULT_CONFIG;

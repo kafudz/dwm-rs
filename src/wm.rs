@@ -401,12 +401,11 @@ impl Wm {
 
         // Probe once at startup. RandR is optional: a missing or broken
         // extension must never keep the WM from starting.
-        let randr = cfg!(feature = "multi-monitor")
-            && conn
-                .query_extension(b"RANDR")
-                .ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .is_some_and(|reply| reply.present);
+        let randr = conn
+            .query_extension(b"RANDR")
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.present);
 
         let bar_win = conn.generate_id()?;
         let mut monitor = Monitor::new(0, screen_rect, bar_win);
@@ -477,11 +476,7 @@ impl Wm {
             .atoms
             .get_u32(&wm.conn, wm.root, wm.atoms.dwm_selected_tags);
         wm.update_geometry()?;
-        wm.systray = if cfg!(feature = "systray") {
-            Systray::start(&wm.conn, &wm.atoms, wm.root, config)?
-        } else {
-            None
-        };
+        wm.systray = Systray::start(&wm.conn, &wm.atoms, wm.root, config)?;
         wm.restore_selected_tags(&saved_tags);
         wm.restoring = true;
         wm.scan()?;
@@ -1156,11 +1151,7 @@ impl Wm {
         );
 
         let (instance, class) = self.atoms.get_wm_class(&self.conn, window);
-        let result = if cfg!(feature = "rules") {
-            rules::apply(self.config.rules, &self.atoms, &self.conn, window)
-        } else {
-            rules::RuleResult::default()
-        };
+        let result = rules::apply(self.config.rules, &self.atoms, &self.conn, window);
 
         // Transient windows inherit the tag and monitor of their parent.
         let trans = self
@@ -2792,9 +2783,6 @@ impl Wm {
     /// `getsystraywidth(m)` returns zero on every monitor the tray does not
     /// currently belong to.
     pub(crate) fn systray_width_for(&self, mon_idx: usize) -> u32 {
-        if !cfg!(feature = "systray") {
-            return 0;
-        }
         let Some(tray) = self.systray.as_ref() else {
             return 0;
         };
@@ -3491,16 +3479,8 @@ impl Wm {
             Action::IncNmMaster(d) => self.inc_nmaster(d),
             Action::SetMFact(d) => self.set_mfact(d),
             Action::Zoom => self.zoom(),
-            Action::MoveMouse => {
-                if cfg!(feature = "mouse") {
-                    self.move_mouse();
-                }
-            }
-            Action::ResizeMouse => {
-                if cfg!(feature = "mouse") {
-                    self.resize_mouse();
-                }
-            }
+            Action::MoveMouse => self.move_mouse(),
+            Action::ResizeMouse => self.resize_mouse(),
             Action::ViewTag(mask) => self.view(mask),
             Action::ToggleViewTag(mask) => self.toggle_view(mask),
             Action::Tag(mask) => self.tag(mask),
@@ -3720,9 +3700,6 @@ impl Wm {
     // -------------------------------------------------------------- systray
 
     pub fn refresh_systray(&mut self) -> Result<()> {
-        if !cfg!(feature = "systray") {
-            return Ok(());
-        }
         // On a fast `exec` restart the previous X connection can take a short
         // moment to release _NET_SYSTEM_TRAY_S0. Do not leave the tray
         // permanently disabled after one failed startup attempt: the status
@@ -3872,11 +3849,7 @@ impl Wm {
             return;
         }
 
-        let frame_interval = if cfg!(feature = "refresh-rate") {
-            Some(mouse_frame_interval(self.config.refresh_rate))
-        } else {
-            None
-        };
+        let frame_interval = Some(mouse_frame_interval(self.config.refresh_rate));
         let mut last_frame = Instant::now();
 
         // Smooth dragging: coalesce queued motion events and let Present's
@@ -4018,11 +3991,7 @@ impl Wm {
             return;
         }
 
-        let frame_interval = if cfg!(feature = "refresh-rate") {
-            Some(mouse_frame_interval(self.config.refresh_rate))
-        } else {
-            None
-        };
+        let frame_interval = Some(mouse_frame_interval(self.config.refresh_rate));
         let mut last_frame = Instant::now();
 
         // Smooth resizing: coalesce queued motion events and let Present's

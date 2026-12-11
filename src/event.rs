@@ -171,7 +171,7 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
             wm.conn.configure_window(e.window, &aux).ok();
         }
         Event::EnterNotify(e) => {
-            if !wm.config.focus_follows_mouse || !cfg!(feature = "mouse") {
+            if !wm.config.focus_follows_mouse {
                 return;
             }
             if let Some(key) = wm.client_key(e.event) {

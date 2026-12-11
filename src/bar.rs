@@ -530,9 +530,6 @@ impl Bar {
     }
 
     pub fn text_width(&self, text: &str) -> u32 {
-        if !cfg!(feature = "text") {
-            return 0;
-        }
         self.font.text_width(text)
     }
 
@@ -580,9 +577,6 @@ impl Bar {
 
     /// Width of workspace/tag text, honouring the workspace font size.
     pub fn workspace_text_width(&self, text: &str) -> u32 {
-        if !cfg!(feature = "text") {
-            return 0;
-        }
         self.workspace_font().text_width(text)
     }
 
@@ -593,9 +587,6 @@ impl Bar {
 
     /// Width of layout icon text, honouring the layout font.
     pub fn layout_text_width(&self, text: &str) -> u32 {
-        if !cfg!(feature = "text") {
-            return 0;
-        }
         self.layout_font().text_width(text)
     }
 
@@ -713,9 +704,6 @@ impl Bar {
         config: &Config,
         caps_active: bool,
     ) -> Option<(i32, u32)> {
-        if !cfg!(feature = "text") {
-            return None;
-        }
         Some(
             self.status_icon_prefix_spans(
                 network_span,
@@ -731,9 +719,6 @@ impl Bar {
     /// Width of the right-aligned status-label cluster. Measurements use the
     /// main bar font so the visible text and clickable cells stay in lockstep.
     pub fn status_labels_width(&self, text: &str) -> u32 {
-        if !cfg!(feature = "text") {
-            return 0;
-        }
         let content = status_labels_width_for(
             text,
             self.status_label_pad_x(),
@@ -823,7 +808,7 @@ impl Bar {
     /// `full_width` pixels. `None` when there is no clock text. The box is the
     /// rendered clock content plus `lrpad`, like every other bar label.
     fn clock_span_width(&self, text: &str) -> Option<u32> {
-        if text.is_empty() || !cfg!(feature = "text") {
+        if text.is_empty() {
             return None;
         }
         let content_width = match clock_text_parts(text) {
@@ -1045,9 +1030,7 @@ impl Bar {
                         pad: u32| {
             let (box_bg, box_fg) = if invert { (fg, bg) } else { (bg, fg) };
             FontSet::fill_rect(pixels, width, height, x, 0, w, height, box_bg);
-            if cfg!(feature = "text") {
-                font.draw_text(pixels, width, height, x, 0, w, pad / 2, text, box_fg);
-            }
+            font.draw_text(pixels, width, height, x, 0, w, pad / 2, text, box_fg);
         };
 
         let mut x = 0i32;
@@ -1221,7 +1204,7 @@ impl Bar {
         // drawn here only in legacy layouts; in the default layout its measured
         // cell is supplied by the dynamic Caps/clock/tray centre group.
         let center_caps = config.caps_lock_centered_with_clock();
-        let caps_left = if cfg!(feature = "text") {
+        let caps_left = {
             let caps_lock = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
             let (caps, launcher) =
                 self.status_icon_prefix_spans(net, status_x, tray, config, caps_lock);
@@ -1259,8 +1242,6 @@ impl Bar {
             let right_control_x = if center_caps { launcher_x } else { caps_x };
             right_limit = right_limit.min(right_control_x.max(0));
             (!center_caps).then_some(caps_x)
-        } else {
-            None
         };
 
         // Legacy dynamic mode anchors the clock/tray group to the full bar
@@ -1405,13 +1386,11 @@ impl Bar {
             }
         }
 
-        let launcher_overline = if cfg!(feature = "text") {
+        let launcher_overline = {
             let caps_active = clock_text_parts(clock_text).is_some_and(|(_, caps)| caps);
             let (_, launcher) =
                 self.status_icon_prefix_spans(net, status_x, tray, config, caps_active);
             (launcher.0 >= x).then_some(launcher)
-        } else {
-            None
         };
         let overline = popup_overline_span(
             active_popup,

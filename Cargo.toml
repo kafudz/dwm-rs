@@ -20,33 +20,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Only the X11 protocol extensions used by this crate are enabled.
 # `present` drives tear-free, vsynced frame swaps.
 # `composite`/`damage`/`render`/`shape` implement the built-in compositor.
-x11rb = { version = "0.13", features = ["image", "randr", "composite", "damage", "xfixes", "dri3", "image", "present", "randr", "render", "shape", "sync", "xkb"] }
-
-[features]
-default = [
-    "systray",
-    "text",
-    "multi-monitor",
-    "mouse",
-    "rules",
-    "refresh-rate",
-]
-# System tray ownership and XEmbed icon docking.
-systray = []
-# Alias used by the upstream patch name.
-xembed = ["systray"]
-# Bar text rendering (Xft-equivalent TrueType/Nerd Font rendering).
-text = []
-# RandR monitor discovery and per-monitor state.
-multi-monitor = []
-# Mouse move/resize and focus-follows-mouse.
-mouse = []
-# WM_CLASS / title window rules.
-rules = []
-# Throttle interactive move/resize to Config::refresh_rate so high-polling
-# pointer devices do not flood the X server with geometry updates.
-refresh-rate = []
-refresh_rate = ["refresh-rate"]
+x11rb = { version = "0.13", features = ["image", "randr", "composite", "damage", "xfixes", "dri3", "present", "render", "shape", "sync", "xkb"] }
 
 [profile.release]
 lto = true

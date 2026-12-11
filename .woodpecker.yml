@@ -46,25 +46,10 @@ steps:
       - pacman -Syu --noconfirm --needed rust fontconfig ttf-dejavu
       - cargo test --locked --all-targets
 
-  # The Cargo features only toggle `cfg!` branches, so every subset must still
-  # compile on its own.
-  feature-matrix:
-    image: *arch_image
-    environment: *cargo_env
-    depends_on: [test]
-    commands:
-      - pacman -Syu --noconfirm --needed rust
-      - |
-        for feature in systray xembed text multi-monitor mouse rules refresh-rate refresh_rate; do
-          echo "=== --no-default-features --features $feature"
-          cargo check --locked --no-default-features --features "$feature" --all-targets || exit 1
-        done
-      - cargo check --locked --no-default-features --all-targets
-
   build:
     image: *arch_image
     environment: *cargo_env
-    depends_on: [feature-matrix]
+    depends_on: [test]
     commands:
       - pacman -Syu --noconfirm --needed rust
       - cargo build --locked --release
