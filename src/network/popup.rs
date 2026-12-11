@@ -1562,6 +1562,60 @@ fn draw_prompt(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Wi-Fi password entered in the prompt. Kept as bytes and wiped on drop
+/// (and on Ctrl+U clear) so the secret does not linger in freed heap; it
+/// reaches nmcli over stdin, never argv.
+pub(crate) struct SecretText(Vec<u8>);
+
+impl SecretText {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.0.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    }
+
+    fn pop_char(&mut self) {
+        while matches!(self.0.last(), Some(b) if b & 0b1100_0000 == 0b1000_0000) {
+            self.0.pop();
+        }
+        self.0.pop();
+    }
+
+    fn clear(&mut self) {
+        self.zeroize();
+        self.0.clear();
+    }
+
+    fn zeroize(&mut self) {
+        self.0.fill(0);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn char_count(&self) -> usize {
+        self.as_str().chars().count()
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("")
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretText {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 fn prompt_loop(
     conn: &RustConnection,
     gc: Gcontext,
@@ -1571,10 +1625,19 @@ fn prompt_loop(
     layout: &PromptLayout,
     ssid: &str,
     root_depth: u8,
-) -> Result<Option<String>> {
-    let mut text = String::new();
+) -> Result<Option<SecretText>> {
+    let mut text = SecretText::new();
     loop {
-        draw_prompt(conn, gc, window, font, layout, ssid, &text, root_depth)?;
+        draw_prompt(
+            conn,
+            gc,
+            window,
+            font,
+            layout,
+            ssid,
+            text.as_str(),
+            root_depth,
+        )?;
         conn.flush()?;
         match conn.wait_for_event()? {
             Event::KeyPress(e) => {
@@ -1606,13 +1669,13 @@ fn prompt_loop(
                         }
                     }
                     XK_BACKSPACE => {
-                        text.pop();
+                        text.pop_char();
                     }
                     _ => {
                         if clean & MOD4 == 0 {
                             if let Some(c) = keysym_to_char(sym) {
-                                if !c.is_control() && text.chars().count() < MAX_PASSWORD_LEN {
-                                    text.push(c);
+                                if !c.is_control() && text.char_count() < MAX_PASSWORD_LEN {
+                                    text.push_char(c);
                                 }
                             }
                         }
@@ -1652,7 +1715,7 @@ fn prompt_wifi_password(
     area: Rect,
     invocation: &CalendarInvocation,
     ssid: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<SecretText>> {
     let (screen_w, screen_h) = (
         u32::from(screen.width_in_pixels),
         u32::from(screen.height_in_pixels),
@@ -2329,7 +2392,8 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
                             &ssid,
                         ) {
                             Ok(Some(password)) => {
-                                if let Err(err) = connect_with_password(&ssid, &password) {
+                                if let Err(err) = connect_with_password(&ssid, password.as_bytes())
+                                {
                                     report_action_error("Connect to Wi-Fi", err);
                                 }
                             }
@@ -2372,4 +2436,27 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         | None => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SecretText;
+
+    #[test]
+    fn secret_text_edits_by_char_and_clears() {
+        let mut secret = SecretText::new();
+        assert!(secret.is_empty());
+        secret.push_char('a');
+        secret.push_char('é');
+        assert_eq!(secret.as_str(), "aé");
+        assert_eq!(secret.char_count(), 2);
+        secret.pop_char();
+        assert_eq!(secret.as_str(), "a");
+        secret.push_char('🔑');
+        secret.pop_char();
+        assert_eq!(secret.as_str(), "a");
+        secret.clear();
+        assert!(secret.is_empty());
+        assert_eq!(secret.as_bytes(), b"");
+    }
 }

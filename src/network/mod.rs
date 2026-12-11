@@ -1185,7 +1185,7 @@ fn saved_profile_exists(ssid: &str) -> bool {
     })
 }
 
-fn connect_with_password(ssid: &str, password: &str) -> Result<()> {
+fn connect_with_password(ssid: &str, password: &[u8]) -> Result<()> {
     let existed = saved_profile_exists(ssid);
     let mut child = Command::new(DEFAULT_CONFIG.nmcli_cmd)
         .args(["--ask", "device", "wifi", "connect", ssid])
@@ -1202,7 +1202,8 @@ fn connect_with_password(ssid: &str, password: &str) -> Result<()> {
             }
         })?;
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = writeln!(stdin, "{password}");
+        let _ = stdin.write_all(password);
+        let _ = stdin.write_all(b"\n");
     }
     let deadline = Instant::now() + PASSWORD_CONNECT_TIMEOUT;
     let status = loop {
