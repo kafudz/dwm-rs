@@ -1,7 +1,7 @@
-# Maintainer: koi
+# Maintainer: kafudz <apudmahfud@proton.me>
 _pkgname=dwm-rs
 pkgname=$_pkgname-git
-pkgver=0.2.0.r0.g0000000
+pkgver=2.1.1.r366.gcd50e6f
 pkgrel=1
 pkgdesc="Safe, pure-Rust dynamic window manager with a built-in status bar"
 arch=('x86_64' 'aarch64')
@@ -31,13 +31,15 @@ options=('!strip' '!lto' '!debug')
 # Override to build from a local clone (committed state only), e.g.:
 #   _repo=file:///home/koi/Codeberg/dwm-rs makepkg -sri
 _repo=${_repo:-$url.git}
+# VCS package: tracks main and regenerates pkgver from git history in
+# pkgver() below, so checksums are SKIP (a moving branch has no fixed hash).
 source=("$pkgname::git+$_repo#branch=main")
 sha256sums=('SKIP')
 
 pkgver() {
   cd "$pkgname"
   # Gracefully handle repositories with or without git tags
-  local _tag=$(git describe --tags --abbrev=0 2>/dev/null || echo "0.2.0")
+  local _tag=$(git describe --tags --abbrev=0 2>/dev/null || echo "2.1.1")
   local _commits=$(git rev-list --count HEAD)
   local _hash=$(git rev-parse --short HEAD)
   printf "%s.r%s.g%s" "${_tag#v}" "$_commits" "$_hash"
