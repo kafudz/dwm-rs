@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 
+use crate::config::DEFAULT_CONFIG;
 use crate::network::{output_with_timeout, report_action_error, ACTION_COMMAND_TIMEOUT};
 
 /// nf-md-bluetooth, nf-md-bluetooth_connect, nf-md-bluetooth_off.
@@ -220,10 +221,13 @@ fn sort_devices(devices: &mut [BtDevice]) {
 // ------------------------------------------------------------------ reads
 
 fn bluetoothctl(args: &[&str]) -> Option<String> {
-    output_with_timeout(Command::new("bluetoothctl").args(args), READ_TIMEOUT)
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
+    output_with_timeout(
+        Command::new(DEFAULT_CONFIG.bluetooth_cmd).args(args),
+        READ_TIMEOUT,
+    )
+    .ok()
+    .filter(|out| out.status.success())
+    .and_then(|out| String::from_utf8(out.stdout).ok())
 }
 
 /// Cheap status probe for the always-on bar. `devices Connected` avoids the
@@ -334,7 +338,7 @@ pub fn read_state() -> Option<BtState> {
 
 fn check_output(args: &[&str], ok_marker: &str, what: &str) -> Result<()> {
     let out = output_with_timeout(
-        Command::new("bluetoothctl").args(args),
+        Command::new(DEFAULT_CONFIG.bluetooth_cmd).args(args),
         ACTION_COMMAND_TIMEOUT + Duration::from_secs(12),
     )
     .map_err(|err| anyhow!("bluetoothctl did not complete: {err}"))?;
@@ -376,7 +380,7 @@ pub fn set_power(on: bool) -> Result<()> {
 /// Discover nearby devices for a bounded time. The returned child is the scan;
 /// killing it stops discovery.
 pub fn start_scan() -> std::io::Result<Child> {
-    Command::new("bluetoothctl")
+    Command::new(DEFAULT_CONFIG.bluetooth_cmd)
         .args(["--timeout", SCAN_SECONDS, "scan", "on"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -558,7 +562,7 @@ fn drive_pairing(stdin: &mut ChildStdin, rx: &Receiver<String>, addr: &str) -> R
 /// Pair, trust and connect a device that is currently in BlueZ's cache.
 pub fn pair_and_connect(addr: &str) -> Result<()> {
     require_addr(addr)?;
-    let mut child = Command::new("bluetoothctl")
+    let mut child = Command::new(DEFAULT_CONFIG.bluetooth_cmd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

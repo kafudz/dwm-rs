@@ -105,7 +105,6 @@ const MAX_APS: usize = 8;
 const WHEEL_STEP: i32 = 5;
 /// How often the system popup re-reads sysfs so battery percentage stays live.
 const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const EDITOR: &str = "nm-connection-editor";
 /// Hardware/service queries must not keep a just-opened popup waiting forever.
 const READ_COMMAND_TIMEOUT: Duration = Duration::from_millis(1800);
 /// A status helper should never be able to exhaust the WM's memory by writing
@@ -489,10 +488,13 @@ pub fn summarize(devices: &[Device]) -> &'static str {
 }
 
 fn nmcli(args: &[&str]) -> Option<String> {
-    output_with_timeout(Command::new("nmcli").args(args), READ_COMMAND_TIMEOUT)
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
+    output_with_timeout(
+        Command::new(DEFAULT_CONFIG.nmcli_cmd).args(args),
+        READ_COMMAND_TIMEOUT,
+    )
+    .ok()
+    .filter(|out| out.status.success())
+    .and_then(|out| String::from_utf8(out.stdout).ok())
 }
 
 fn parse_wifi_radio_state(text: &str) -> Option<bool> {
@@ -572,7 +574,9 @@ pub fn volume_icon(v: Volume) -> &'static str {
 
 fn pactl(args: &[&str]) -> Option<String> {
     output_with_timeout(
-        Command::new("pactl").args(args).env("LC_ALL", "C"),
+        Command::new(DEFAULT_CONFIG.pactl_cmd)
+            .args(args)
+            .env("LC_ALL", "C"),
         READ_COMMAND_TIMEOUT,
     )
     .ok()
@@ -604,7 +608,7 @@ pub fn read_microphone() -> Option<Volume> {
 fn set_volume(percent: u32) -> bool {
     let arg = format!("{}%", percent.min(100));
     status_with_timeout(
-        Command::new("pactl").args(["set-sink-volume", "@DEFAULT_SINK@", &arg]),
+        Command::new(DEFAULT_CONFIG.pactl_cmd).args(["set-sink-volume", "@DEFAULT_SINK@", &arg]),
         ACTION_COMMAND_TIMEOUT,
     )
     .is_ok_and(|status| status.success())
@@ -613,7 +617,11 @@ fn set_volume(percent: u32) -> bool {
 fn set_microphone(percent: u32) -> bool {
     let arg = format!("{}%", percent.min(100));
     status_with_timeout(
-        Command::new("pactl").args(["set-source-volume", "@DEFAULT_SOURCE@", &arg]),
+        Command::new(DEFAULT_CONFIG.pactl_cmd).args([
+            "set-source-volume",
+            "@DEFAULT_SOURCE@",
+            &arg,
+        ]),
         ACTION_COMMAND_TIMEOUT,
     )
     .is_ok_and(|status| status.success())
@@ -621,7 +629,7 @@ fn set_microphone(percent: u32) -> bool {
 
 fn toggle_mute() -> bool {
     status_with_timeout(
-        Command::new("pactl").args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"]),
+        Command::new(DEFAULT_CONFIG.pactl_cmd).args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"]),
         ACTION_COMMAND_TIMEOUT,
     )
     .is_ok_and(|status| status.success())
@@ -629,7 +637,11 @@ fn toggle_mute() -> bool {
 
 fn toggle_microphone_mute() -> bool {
     status_with_timeout(
-        Command::new("pactl").args(["set-source-mute", "@DEFAULT_SOURCE@", "toggle"]),
+        Command::new(DEFAULT_CONFIG.pactl_cmd).args([
+            "set-source-mute",
+            "@DEFAULT_SOURCE@",
+            "toggle",
+        ]),
         ACTION_COMMAND_TIMEOUT,
     )
     .is_ok_and(|status| status.success())
@@ -899,7 +911,7 @@ pub fn parse_brightness(out: &str) -> Option<u32> {
 
 pub fn read_brightness() -> Option<u32> {
     output_with_timeout(
-        Command::new("brightnessctl").arg("-m"),
+        Command::new(DEFAULT_CONFIG.brightness_cmd).arg("-m"),
         READ_COMMAND_TIMEOUT,
     )
     .ok()
@@ -911,7 +923,7 @@ pub fn read_brightness() -> Option<u32> {
 fn set_brightness(percent: u32) -> bool {
     let arg = format!("{percent}%");
     status_with_timeout(
-        Command::new("brightnessctl").args(["set", &arg]),
+        Command::new(DEFAULT_CONFIG.brightness_cmd).args(["set", &arg]),
         ACTION_COMMAND_TIMEOUT,
     )
     .is_ok_and(|status| status.success())
@@ -1019,19 +1031,19 @@ impl Power {
 
 fn run_power(action: Power) -> Result<()> {
     if action == Power::Lock {
-        return Command::new("i3lock")
+        return Command::new(DEFAULT_CONFIG.lock_cmd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map(reap_in_background)
-            .map_err(|err| anyhow!("could not start i3lock: {err}"));
+            .map_err(|err| anyhow!("could not start {}: {err}", DEFAULT_CONFIG.lock_cmd));
     }
 
     let mut cmd = match action {
         Power::Lock => return Err(anyhow!("lock is started before this point")),
         Power::Logout => {
-            let mut cmd = Command::new("loginctl");
+            let mut cmd = Command::new(DEFAULT_CONFIG.loginctl_cmd);
             match std::env::var("XDG_SESSION_ID") {
                 Ok(id) if !id.is_empty() => cmd.args(["terminate-session", &id]),
                 _ => {
@@ -1047,12 +1059,12 @@ fn run_power(action: Power) -> Result<()> {
             cmd
         }
         Power::Reboot => {
-            let mut cmd = Command::new("systemctl");
+            let mut cmd = Command::new(DEFAULT_CONFIG.systemctl_cmd);
             cmd.arg("reboot");
             cmd
         }
         Power::Shutdown => {
-            let mut cmd = Command::new("systemctl");
+            let mut cmd = Command::new(DEFAULT_CONFIG.systemctl_cmd);
             cmd.arg("poweroff");
             cmd
         }
@@ -1121,7 +1133,7 @@ pub(crate) fn reap_in_background(child: Child) {
 }
 
 fn start_wifi_rescan() {
-    if let Ok(child) = Command::new("nmcli")
+    if let Ok(child) = Command::new(DEFAULT_CONFIG.nmcli_cmd)
         .args(["device", "wifi", "rescan"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1134,22 +1146,25 @@ fn start_wifi_rescan() {
 
 fn run_wifi_toggle(enabled: bool) -> Result<()> {
     checked_command(
-        "nmcli",
+        DEFAULT_CONFIG.nmcli_cmd,
         &["radio", "wifi", if enabled { "on" } else { "off" }],
     )
 }
 
 fn run_wifi_disconnect(device: Option<&str>, ssid: &str) -> Result<()> {
     if let Some(device) = device {
-        checked_command("nmcli", &["device", "disconnect", device])
+        checked_command(DEFAULT_CONFIG.nmcli_cmd, &["device", "disconnect", device])
     } else {
-        checked_command("nmcli", &["connection", "down", "id", ssid])
+        checked_command(
+            DEFAULT_CONFIG.nmcli_cmd,
+            &["connection", "down", "id", ssid],
+        )
     }
 }
 
 fn try_wifi_connect(ssid: &str) -> Result<bool> {
     match status_with_timeout(
-        Command::new("nmcli").args(["device", "wifi", "connect", ssid]),
+        Command::new(DEFAULT_CONFIG.nmcli_cmd).args(["device", "wifi", "connect", ssid]),
         ACTION_COMMAND_TIMEOUT,
     ) {
         Ok(status) => Ok(status.success()),
@@ -1172,7 +1187,7 @@ fn saved_profile_exists(ssid: &str) -> bool {
 
 fn connect_with_password(ssid: &str, password: &str) -> Result<()> {
     let existed = saved_profile_exists(ssid);
-    let mut child = Command::new("nmcli")
+    let mut child = Command::new(DEFAULT_CONFIG.nmcli_cmd)
         .args(["--ask", "device", "wifi", "connect", ssid])
         .process_group(0)
         .stdin(Stdio::piped())
@@ -1208,14 +1223,17 @@ fn connect_with_password(ssid: &str, password: &str) -> Result<()> {
         return Ok(());
     }
     if !existed {
-        let _ = checked_command("nmcli", &["connection", "delete", "id", ssid]);
+        let _ = checked_command(
+            DEFAULT_CONFIG.nmcli_cmd,
+            &["connection", "delete", "id", ssid],
+        );
     }
     Err(anyhow!("could not connect to {ssid}; check the password"))
 }
 
 pub(crate) fn report_action_error(action: &str, error: anyhow::Error) {
     let message = error.to_string();
-    match Command::new("notify-send")
+    match Command::new(DEFAULT_CONFIG.notify_cmd)
         .args(["-a", "dwm-rs", action, message.as_str()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

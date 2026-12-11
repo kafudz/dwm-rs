@@ -86,6 +86,18 @@ pub struct Config {
     /// it contacts a third party from the window manager. The
     /// `DWM_RS_WEATHER` environment variable overrides this at runtime.
     pub weather_enabled: bool,
+    /// External tools the built-in popups and power actions shell out to.
+    /// Point these at wrappers or alternative implementations as needed.
+    pub curl_cmd: &'static str,
+    pub nmcli_cmd: &'static str,
+    pub pactl_cmd: &'static str,
+    pub brightness_cmd: &'static str,
+    pub bluetooth_cmd: &'static str,
+    pub lock_cmd: &'static str,
+    pub loginctl_cmd: &'static str,
+    pub systemctl_cmd: &'static str,
+    pub notify_cmd: &'static str,
+    pub connection_editor: &'static str,
     pub layouts: &'static [LayoutKind],
     /// Share of the width taken by the left column of the clockwise layout
     /// (0.50 gives equal columns).
@@ -457,6 +469,16 @@ pub const DEFAULT_CONFIG: Config = Config {
     dismiss_classes: &[],
     scratchpad_cmd: &[DEFAULT_TERMINAL, "-t", SCRATCHPAD_TITLE],
     weather_enabled: false,
+    curl_cmd: "curl",
+    nmcli_cmd: "nmcli",
+    pactl_cmd: "pactl",
+    brightness_cmd: "brightnessctl",
+    bluetooth_cmd: "bluetoothctl",
+    lock_cmd: "i3lock",
+    loginctl_cmd: "loginctl",
+    systemctl_cmd: "systemctl",
+    notify_cmd: "notify-send",
+    connection_editor: "nm-connection-editor",
     layouts: &[
         LayoutKind::Clockwise,
         LayoutKind::Floating,

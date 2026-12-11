@@ -232,7 +232,7 @@ fn fetch_weather() -> Option<String> {
     // stdout ceiling. `--max-filesize` additionally asks curl to reject large
     // responses before downloading them when the server provides a size.
     let out = output_with_timeout(
-        Command::new("curl").args([
+        Command::new(DEFAULT_CONFIG.curl_cmd).args([
             "-fsS",
             "--max-time",
             WEATHER_TIMEOUT,

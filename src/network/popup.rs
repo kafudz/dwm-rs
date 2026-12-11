@@ -234,15 +234,15 @@ fn run_set_output(id: &str) -> Result<()> {
         let (sink, port) = rest
             .split_once('\t')
             .ok_or_else(|| anyhow!("malformed output id"))?;
-        return checked_command("pactl", &["set-sink-port", sink, port]);
+        return checked_command(DEFAULT_CONFIG.pactl_cmd, &["set-sink-port", sink, port]);
     }
     let sink = id
         .strip_prefix("sink:")
         .ok_or_else(|| anyhow!("malformed output id"))?;
-    checked_command("pactl", &["set-default-sink", sink])?;
+    checked_command(DEFAULT_CONFIG.pactl_cmd, &["set-default-sink", sink])?;
     if let Some(list) = pactl(&["list", "short", "sink-inputs"]) {
         for input in list.lines().filter_map(|l| l.split_whitespace().next()) {
-            let _ = checked_command("pactl", &["move-sink-input", input, sink]);
+            let _ = checked_command(DEFAULT_CONFIG.pactl_cmd, &["move-sink-input", input, sink]);
         }
     }
     Ok(())
@@ -2292,7 +2292,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
 
     match result? {
         Some(PopupAction::EditConnections) => {
-            match Command::new(EDITOR)
+            match Command::new(DEFAULT_CONFIG.connection_editor)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -2301,7 +2301,10 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
                 Ok(child) => reap_in_background(child),
                 Err(err) => report_action_error(
                     "Edit connections",
-                    anyhow!("could not start {EDITOR}: {err}"),
+                    anyhow!(
+                        "could not start {}: {err}",
+                        DEFAULT_CONFIG.connection_editor
+                    ),
                 ),
             }
         }
