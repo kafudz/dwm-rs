@@ -27,7 +27,7 @@ window gaps (press again to go back to plain tiling), `Mod+Space` cycles all fou
 `Mod+grave` toggles a scratchpad terminal: spawned floating on first use, then
 shown/hidden in place on the current tag (command and title in `src/config.rs`).
 `Mod+arrows` focuses by direction, and `Mod+Tab` / `Mod+Shift+Tab` cycle
-workspaces. The calendar popup's wttr.in weather lookup is off by default;
-enable it with `weather_enabled` in `src/config.rs` or `DWM_RS_WEATHER=1`.
+workspaces. The calendar popup shows the current time above the month grid
+and makes no network requests.
 
 MIT licence.

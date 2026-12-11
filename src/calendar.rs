@@ -12,12 +12,6 @@
 //! returns to today.
 
 use crate::util::{clamp_i16, clamp_u16};
-use std::fs;
-use std::io::Read;
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
@@ -31,19 +25,18 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use crate::bar::write_pixels;
-use crate::clock::date_output;
+use crate::clock::{clock_text, date_output, CLOCK_ICON};
 use crate::config::DEFAULT_CONFIG;
 use crate::font::{FontSet, POPUP_ICON_SIZE};
 use crate::keys::KeyMap;
 use crate::menu::{
     exit_when_orphaned, keymap, mix, parse_rect, relay_click_to_wm, PopupSession, WorkspaceWatch,
 };
-use crate::network::output_with_timeout;
 use crate::present;
 use crate::util::{wait_for_x_input, Rect};
 
-/// How often an in-flight weather fetch is checked while the calendar idles.
-const WEATHER_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the idle calendar wakes to refresh its clock line.
+const CLOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 const CAL_WM_CLASS: &[u8] = b"dwm-rs-calendar\0dwm-rs-calendar\0";
 const CAL_TITLE: &[u8] = b"dwm-rs calendar";
@@ -67,20 +60,10 @@ const FONT_PX: f32 = 15.0;
 /// A month never needs more than six week rows.
 const WEEK_ROWS: u32 = 6;
 
-/// Gap between the weather block and the calendar header.
-const WEATHER_GAP: u32 = 10;
-/// Width of the weather icon column.
-const WEATHER_ICON_COL: u32 = 28;
-/// Keep the condition text clear of the right-aligned temperature.
-const WEATHER_TEXT_GAP: u32 = 12;
-/// wttr.in one-line format: condition | temperature | location.
-const WEATHER_URL: &str = "https://wttr.in/?format=%C%7C%t%7C%l";
-/// Reuse a cached observation for this long before calling wttr.in again.
-const WEATHER_TTL: Duration = Duration::from_secs(15 * 60);
-/// Network timeout for the weather request, in seconds.
-const WEATHER_TIMEOUT: &str = "3";
-/// wttr.in returns one short line; reject unexpectedly large responses/cache files.
-const MAX_WEATHER_BYTES: usize = 4 * 1024;
+/// Gap between the clock block and the calendar header.
+const CLOCK_GAP: u32 = 10;
+/// Width of the clock icon column.
+const CLOCK_ICON_COL: u32 = 28;
 
 const MONTHS: [&str; 12] = [
     "January",
@@ -98,215 +81,15 @@ const MONTHS: [&str; 12] = [
 ];
 /// Weeks start on Monday.
 const WEEKDAYS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
-
-/// One-line weather observation shown above the calendar.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct Weather {
-    condition: String,
-    temp: String,
-    location: String,
-}
-
-impl Weather {
-    fn unavailable() -> Self {
-        Self {
-            condition: "Weather unavailable".to_owned(),
-            ..Self::default()
-        }
-    }
-
-    /// Nerd Font glyph matching the condition text.
-    fn icon(&self) -> &'static str {
-        let c = self.condition.to_ascii_lowercase();
-        if c.contains("thunder") || c.contains("storm") {
-            "\u{f0595}"
-        } else if c.contains("snow") || c.contains("sleet") || c.contains("ice") {
-            "\u{f05a0}"
-        } else if c.contains("rain") || c.contains("drizzle") || c.contains("shower") {
-            "\u{f059f}"
-        } else if c.contains("fog") || c.contains("mist") || c.contains("haze") {
-            "\u{f0591}"
-        } else if c.contains("wind") {
-            "\u{f05a8}"
-        } else if c.contains("partly") {
-            "\u{f0599}"
-        } else if c.contains("cloud") || c.contains("overcast") {
-            "\u{f0590}"
-        } else if c.contains("clear") || c.contains("sun") {
-            "\u{f05a3}"
-        } else {
-            "\u{f0599}"
-        }
-    }
-
-    /// Dim second line: the place name, or a neutral label when the service
-    /// only returned coordinates.
-    fn subtitle(&self) -> &str {
-        if !self.location.is_empty() {
-            &self.location
-        } else if self.condition == "Weather unavailable" {
-            ""
-        } else {
-            "Local conditions"
-        }
-    }
-}
-
-/// Trim control characters, collapse whitespace, and cap the length so a
-/// surprise from the weather service cannot blow up the popup.
-fn clean_weather_field(text: &str, max: usize) -> String {
-    let cleaned = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    cleaned.chars().take(max).collect()
-}
-
-/// Parse wttr.in's `condition|temperature|location` line.
-fn parse_weather(text: &str) -> Option<Weather> {
-    let line = text.lines().find(|l| !l.trim().is_empty())?.trim();
-    let mut parts = line.split('|').map(str::trim);
-    let condition = clean_weather_field(parts.next().unwrap_or(""), 28);
-    if condition.is_empty() {
-        return None;
-    }
-    let temp = clean_weather_field(parts.next().unwrap_or(""), 10);
-    let location = clean_weather_field(parts.next().unwrap_or(""), 24);
-    // wttr.in sometimes answers with raw coordinates instead of a place name.
-    let location = if is_coordinate_location(&location) {
-        String::new()
-    } else {
-        location
-    };
-    Some(Weather {
-        condition,
-        temp,
-        location,
-    })
-}
-
-/// True when `location` is just a latitude/longitude pair, which reads badly in
-/// the popup.
-fn is_coordinate_location(location: &str) -> bool {
-    !location.is_empty()
-        && location.chars().any(|c| c.is_ascii_digit())
-        && location
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, ' ' | ',' | '.' | '-' | '+'))
-}
-
-fn weather_cache_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-    Some(base.join("dwm-rs").join("weather"))
-}
-
-fn read_weather_cache(path: &std::path::Path) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
-    let mut text = String::new();
-    file.take((MAX_WEATHER_BYTES + 1) as u64)
-        .read_to_string(&mut text)
-        .ok()?;
-    (text.len() <= MAX_WEATHER_BYTES).then_some(text)
-}
-
-fn fresh_cached_weather() -> Option<Weather> {
-    let path = weather_cache_path()?;
-    let age = fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok()?;
-    if age > WEATHER_TTL {
-        return None;
-    }
-    parse_weather(&read_weather_cache(&path)?)
-}
-
-fn stale_cached_weather() -> Option<Weather> {
-    let path = weather_cache_path()?;
-    parse_weather(&read_weather_cache(&path)?)
-}
-
-fn fetch_weather() -> Option<String> {
-    // The shared process helper enforces a wall-clock timeout and a finite
-    // stdout ceiling. `--max-filesize` additionally asks curl to reject large
-    // responses before downloading them when the server provides a size.
-    let out = output_with_timeout(
-        Command::new(DEFAULT_CONFIG.curl_cmd).args([
-            "-fsS",
-            "--max-time",
-            WEATHER_TIMEOUT,
-            "--max-filesize",
-            "4096",
-            WEATHER_URL,
-        ]),
-        Duration::from_secs(4),
-    )
-    .ok()?;
-    if !out.status.success() || out.stdout.len() > MAX_WEATHER_BYTES {
-        return None;
-    }
-    let text = String::from_utf8(out.stdout).ok()?;
-    parse_weather(&text)?;
-    Some(text)
-}
-
-fn store_weather(text: &str) {
-    let Some(path) = weather_cache_path() else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    // Write a sibling file and rename it into place, so a reader (or a crash
-    // mid-write) never sees a truncated cache entry.
-    let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, text).is_ok() && fs::rename(&tmp, &path).is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-}
-
-/// Weather lookups contact wttr.in, so they are off unless enabled in
-/// config (`weather_enabled`) or via the `DWM_RS_WEATHER` environment
-/// switch. When disabled there is no cache read and no network activity.
-fn weather_enabled() -> bool {
-    match std::env::var("DWM_RS_WEATHER") {
-        Ok(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        Err(_) => DEFAULT_CONFIG.weather_enabled,
-    }
-}
-
-/// Return cached weather immediately and refresh stale/missing data in the
-/// background. The calendar window must not wait on DNS or wttr.in before it
-/// becomes visible; the result is sent back to the event loop when ready.
-fn initial_weather() -> (Weather, Receiver<Weather>) {
-    let (tx, rx) = mpsc::channel();
-    if !weather_enabled() {
-        drop(tx);
-        return (Weather::unavailable(), rx);
-    }
-    if let Some(weather) = fresh_cached_weather() {
-        drop(tx);
-        return (weather, rx);
-    }
-
-    let fallback = stale_cached_weather().unwrap_or_else(Weather::unavailable);
-    let _ = thread::Builder::new()
-        .name("dwm-rs-weather".into())
-        .spawn(move || {
-            if let Some(text) = fetch_weather() {
-                if let Some(weather) = parse_weather(&text) {
-                    store_weather(&text);
-                    let _ = tx.send(weather);
-                }
-            }
-        });
-    (fallback, rx)
-}
+const WEEKDAYS_FULL: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
 
 /// Parsed command line for the calendar child process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -433,6 +216,14 @@ pub fn parse_ymd(text: &str) -> Option<(i32, u32, u32)> {
 
 /// Today's local date. `date(1)` knows the time zone; if it is unavailable the
 /// UTC date is used so the popup still opens.
+/// Full date line under the clock, e.g. "Tuesday, December 12, 2026".
+fn date_line(today: (i32, u32, u32)) -> String {
+    let (year, month, day) = today;
+    let weekday = WEEKDAYS_FULL[weekday_monday0(year, month, day) as usize];
+    let month_name = MONTHS[(month.clamp(1, 12) - 1) as usize];
+    format!("{weekday}, {month_name} {day}, {year}")
+}
+
 fn today() -> (i32, u32, u32) {
     parse_ymd(&date_output("+%Y-%m-%d")).unwrap_or_else(|| {
         let secs = SystemTime::now()
@@ -468,8 +259,8 @@ struct Metrics {
     height: u32,
     cell_h: u32,
     header_h: u32,
-    weather_h: u32,
-    /// Top of the calendar header, below the weather block.
+    clock_h: u32,
+    /// Top of the calendar header, below the clock block.
     header_top: u32,
 }
 
@@ -477,14 +268,14 @@ impl Metrics {
     fn new(font: &FontSet) -> Self {
         let cell_h = font.height + 14;
         let header_h = font.height + 18;
-        let weather_h = font.height * 2 + 12;
-        let header_top = PAD + weather_h + WEATHER_GAP;
+        let clock_h = font.height * 2 + 12;
+        let header_top = PAD + clock_h + CLOCK_GAP;
         Self {
             width: PAD * 2 + CELL_W * 7,
             height: header_top + header_h + cell_h * (WEEK_ROWS + 1) + PAD,
             cell_h,
             header_h,
-            weather_h,
+            clock_h,
             header_top,
         }
     }
@@ -494,8 +285,8 @@ enum Hit {
     Prev,
     Next,
     Title,
-    /// The weather block: no action.
-    Weather,
+    /// The clock block: no action.
+    Clock,
     Outside,
 }
 
@@ -508,7 +299,7 @@ fn hit_test(m: &Metrics, x: i32, y: i32) -> Hit {
     }
     let header_top = m.header_top as i32;
     if y < header_top {
-        return Hit::Weather;
+        return Hit::Clock;
     }
     if y >= header_top + m.header_h as i32 {
         return Hit::Title;
@@ -587,7 +378,7 @@ fn draw(
     m: &Metrics,
     view: View,
     today: (i32, u32, u32),
-    weather: &Weather,
+    clock_line: &str,
     root_depth: u8,
 ) -> Result<()> {
     let colors = DEFAULT_CONFIG.colors;
@@ -605,13 +396,12 @@ fn draw(
     FontSet::fill_rect(pixels, w, h, 0, 0, 1, h, border);
     FontSet::fill_rect(pixels, w, h, w as i32 - 1, 0, 1, h, border);
 
-    // Weather block: condition icon, condition, right-aligned temperature, and
-    // the location underneath.
-    let weather_top = PAD as i32;
-    let weather_text_x = (PAD + WEATHER_ICON_COL) as i32;
-    let line1_y = weather_top + 2;
+    // Clock block: current time, with the full date underneath.
+    let clock_top = PAD as i32;
+    let clock_text_x = (PAD + CLOCK_ICON_COL) as i32;
+    let line1_y = clock_top + 2;
     let line2_y = line1_y + font.height as i32;
-    let icon_y = weather_top + (m.weather_h.saturating_sub(POPUP_ICON_SIZE) / 2) as i32;
+    let icon_y = clock_top + (m.clock_h.saturating_sub(POPUP_ICON_SIZE) / 2) as i32;
     font.draw_icon_fitted(
         pixels,
         w,
@@ -620,55 +410,34 @@ fn draw(
         icon_y,
         POPUP_ICON_SIZE,
         POPUP_ICON_SIZE,
-        weather.icon().chars().next().unwrap_or(' '),
+        CLOCK_ICON.chars().next().unwrap_or(' '),
         accent,
     );
-    let temp_w = if weather.temp.is_empty() {
-        0
-    } else {
-        font.text_width(&weather.temp) + WEATHER_TEXT_GAP
-    };
-    let condition_w = (w as i32 - PAD as i32 - weather_text_x - temp_w as i32).max(0) as u32;
+    let clock_w = ((w - PAD) as i32 - clock_text_x).max(0) as u32;
     font.draw_text_at(
         pixels,
         w,
         h,
-        weather_text_x,
+        clock_text_x,
         line1_y,
-        condition_w,
+        clock_w,
         0,
-        &weather.condition,
+        clock_line,
         colors.sel_fg,
     );
-    if !weather.temp.is_empty() {
-        let tw = font.text_width(&weather.temp);
-        font.draw_text_at(
-            pixels,
-            w,
-            h,
-            (w - PAD) as i32 - tw as i32,
-            line1_y,
-            tw + 2,
-            0,
-            &weather.temp,
-            colors.norm_fg,
-        );
-    }
-    if !weather.subtitle().is_empty() {
-        font.draw_text_at(
-            pixels,
-            w,
-            h,
-            weather_text_x,
-            line2_y,
-            ((w - PAD) as i32 - weather_text_x).max(0) as u32,
-            0,
-            weather.subtitle(),
-            dim,
-        );
-    }
-    let weather_sep = (PAD + m.weather_h + WEATHER_GAP / 2) as i32;
-    FontSet::fill_rect(pixels, w, h, PAD as i32, weather_sep, w - 2 * PAD, 1, rule);
+    font.draw_text_at(
+        pixels,
+        w,
+        h,
+        clock_text_x,
+        line2_y,
+        clock_w,
+        0,
+        &date_line(today),
+        dim,
+    );
+    let clock_sep = (PAD + m.clock_h + CLOCK_GAP / 2) as i32;
+    FontSet::fill_rect(pixels, w, h, PAD as i32, clock_sep, w - 2 * PAD, 1, rule);
 
     // Header: previous, "Month Year", next.
     let top = m.header_top as i32;
@@ -787,8 +556,6 @@ fn calendar_loop(
     font: &FontSet,
     map: &KeyMap,
     m: &Metrics,
-    mut weather: Weather,
-    weather_rx: Receiver<Weather>,
     root_depth: u8,
     mut watch: Option<WorkspaceWatch>,
 ) -> Result<()> {
@@ -802,6 +569,7 @@ fn calendar_loop(
     let mut image = None;
 
     loop {
+        let shown_clock = clock_text(false);
         draw(
             conn,
             gc,
@@ -812,29 +580,21 @@ fn calendar_loop(
             m,
             view,
             today,
-            &weather,
+            &shown_clock,
             root_depth,
         )?;
         conn.flush()?;
 
-        // Poll X11 events while a weather refresh is in flight. The timed
-        // receive keeps input latency bounded without busy-spinning. Once the
-        // channel closes, return to a normal blocking X11 wait.
+        // Poll X11 events, waking once a second to refresh the clock line
+        // when the displayed minute flips.
         let event = loop {
             if let Some(event) = conn.poll_for_event()? {
                 break Some(event);
             }
-            match weather_rx.try_recv() {
-                Ok(updated) => {
-                    weather = updated;
-                    break None;
-                }
-                Err(TryRecvError::Disconnected) => break Some(conn.wait_for_event()?),
-                Err(TryRecvError::Empty) => {}
+            wait_for_x_input(conn, CLOCK_POLL_INTERVAL)?;
+            if clock_text(false) != shown_clock {
+                break None;
             }
-            // Sleep in the kernel until input arrives or the weather check
-            // is due again (10 Hz at most, instead of a 50 Hz spin).
-            wait_for_x_input(conn, WEATHER_POLL_INTERVAL)?;
         };
         let Some(event) = event else {
             continue;
@@ -902,10 +662,6 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         .geometry
         .unwrap_or_else(|| Rect::new(0, 0, screen_w, screen_h));
 
-    // Cached weather is shown immediately. A refresh runs in the background
-    // and updates the popup when it completes, so the clock never feels dead
-    // while the network is unavailable or wttr.in is slow.
-    let (weather, weather_rx) = initial_weather();
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(FONT_PX))?;
     let m = Metrics::new(&font);
     let (x, y) = popup_origin(
@@ -976,18 +732,7 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
             window,
             EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
         )?;
-        calendar_loop(
-            &conn,
-            gc,
-            window,
-            &font,
-            &map,
-            &m,
-            weather,
-            weather_rx,
-            screen.root_depth,
-            watch,
-        )
+        calendar_loop(&conn, gc, window, &font, &map, &m, screen.root_depth, watch)
     };
     result
 }
@@ -1120,7 +865,7 @@ mod tests {
             height: 356,
             cell_h: 30,
             header_h: 34,
-            weather_h: 50,
+            clock_h: 50,
             header_top: 74,
         }
     }
@@ -1153,71 +898,19 @@ mod tests {
     }
 
     #[test]
+    fn date_line_spells_the_full_date() {
+        assert_eq!(date_line((2026, 12, 12)), "Saturday, December 12, 2026");
+        assert_eq!(date_line((2024, 2, 29)), "Thursday, February 29, 2024");
+    }
+
+    #[test]
     fn header_hit_zones() {
         let m = test_metrics();
         assert!(matches!(hit_test(&m, 20, 80), Hit::Prev));
         assert!(matches!(hit_test(&m, 320, 80), Hit::Next));
         assert!(matches!(hit_test(&m, 168, 80), Hit::Title));
-        assert!(matches!(hit_test(&m, 20, 20), Hit::Weather));
+        assert!(matches!(hit_test(&m, 20, 20), Hit::Clock));
         assert!(matches!(hit_test(&m, -1, 20), Hit::Outside));
         assert!(matches!(hit_test(&m, 336, 20), Hit::Outside));
-    }
-
-    #[test]
-    fn parses_weather_line() {
-        let w = parse_weather("Light rain|+26°C|Tangerang, Banten, ID\n").expect("weather");
-        assert_eq!(w.condition, "Light rain");
-        assert_eq!(w.temp, "+26°C");
-        assert_eq!(w.location, "Tangerang, Banten, ID");
-        assert_eq!(w.icon(), "\u{f059f}");
-        assert!(parse_weather("").is_none());
-        assert!(parse_weather("   \n").is_none());
-    }
-
-    #[test]
-    fn weather_icons_follow_the_condition() {
-        let icon = |condition: &str| {
-            Weather {
-                condition: condition.to_owned(),
-                ..Weather::default()
-            }
-            .icon()
-        };
-        assert_eq!(icon("Sunny"), "\u{f05a3}");
-        assert_eq!(icon("Clear"), "\u{f05a3}");
-        assert_eq!(icon("Partly cloudy"), "\u{f0599}");
-        assert_eq!(icon("Overcast"), "\u{f0590}");
-        assert_eq!(icon("Light rain"), "\u{f059f}");
-        assert_eq!(icon("Thunderstorm"), "\u{f0595}");
-        assert_eq!(icon("Snow"), "\u{f05a0}");
-        assert_eq!(icon("Fog"), "\u{f0591}");
-        assert_eq!(icon("Windy"), "\u{f05a8}");
-    }
-
-    #[test]
-    fn weather_fields_are_cleaned_and_capped() {
-        assert_eq!(clean_weather_field("  Light\nrain  ", 20), "Light rain");
-        assert_eq!(clean_weather_field("abcdef", 3), "abc");
-    }
-
-    #[test]
-    fn coordinate_locations_are_hidden() {
-        assert!(is_coordinate_location("-6.175000, 106.828600"));
-        assert!(is_coordinate_location("51.5,-0.12"));
-        assert!(!is_coordinate_location("Tangerang, Banten, ID"));
-        assert!(!is_coordinate_location(""));
-        let w = parse_weather("Light rain|+28°C|-6.175000,106.828600").expect("weather");
-        assert!(w.location.is_empty());
-        assert_eq!(w.subtitle(), "Local conditions");
-    }
-
-    #[test]
-    fn weather_subtitle_prefers_the_place_name() {
-        let w = Weather {
-            location: "Bangkok".to_owned(),
-            ..Weather::default()
-        };
-        assert_eq!(w.subtitle(), "Bangkok");
-        assert_eq!(Weather::unavailable().subtitle(), "");
     }
 }
