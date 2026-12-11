@@ -82,6 +82,10 @@ pub struct Config {
     /// Command spawned by the scratchpad toggle when no scratchpad window
     /// exists yet. It must produce a window titled `SCRATCHPAD_TITLE`.
     pub scratchpad_cmd: &'static [&'static str],
+    /// Fetch weather for the calendar popup from wttr.in. Off by default:
+    /// it contacts a third party from the window manager. The
+    /// `DWM_RS_WEATHER` environment variable overrides this at runtime.
+    pub weather_enabled: bool,
     pub layouts: &'static [LayoutKind],
     /// Share of the width taken by the left column of the clockwise layout
     /// (0.50 gives equal columns).
@@ -452,6 +456,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     ],
     dismiss_classes: &[],
     scratchpad_cmd: &[DEFAULT_TERMINAL, "-t", SCRATCHPAD_TITLE],
+    weather_enabled: false,
     layouts: &[
         LayoutKind::Clockwise,
         LayoutKind::Floating,
@@ -585,6 +590,7 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.layouts.len(), 4);
         assert_eq!(DEFAULT_CONFIG.tags.len(), NUM_TAGS);
         assert_eq!(DEFAULT_CONFIG.border_px, 1);
+        const { assert!(!DEFAULT_CONFIG.weather_enabled) }
         assert_eq!(DEFAULT_CONFIG.dpi, 96.0);
         assert_eq!(DEFAULT_CONFIG.bar_height, BASE_BAR_HEIGHT);
         assert_eq!(DEFAULT_CONFIG.master_factor, 0.50);

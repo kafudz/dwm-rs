@@ -266,11 +266,28 @@ fn store_weather(text: &str) {
     }
 }
 
+/// Weather lookups contact wttr.in, so they are off unless enabled in
+/// config (`weather_enabled`) or via the `DWM_RS_WEATHER` environment
+/// switch. When disabled there is no cache read and no network activity.
+fn weather_enabled() -> bool {
+    match std::env::var("DWM_RS_WEATHER") {
+        Ok(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => DEFAULT_CONFIG.weather_enabled,
+    }
+}
+
 /// Return cached weather immediately and refresh stale/missing data in the
 /// background. The calendar window must not wait on DNS or wttr.in before it
 /// becomes visible; the result is sent back to the event loop when ready.
 fn initial_weather() -> (Weather, Receiver<Weather>) {
     let (tx, rx) = mpsc::channel();
+    if !weather_enabled() {
+        drop(tx);
+        return (Weather::unavailable(), rx);
+    }
     if let Some(weather) = fresh_cached_weather() {
         drop(tx);
         return (weather, rx);
