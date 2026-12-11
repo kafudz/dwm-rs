@@ -38,6 +38,7 @@
 //! extension is missing (or another compositor already owns the screen), the
 //! compositor stays disabled and dwm keeps its normal direct-rendering path.
 
+use crate::util::clamp_i16;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -997,8 +998,8 @@ impl Compositor {
         }
         if let Some(entry) = self.windows.get_mut(&window) {
             let old = entry.outer_area();
-            entry.x = x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            entry.y = y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            entry.x = clamp_i16(i64::from(x));
+            entry.y = clamp_i16(i64::from(y));
             let new = entry.outer_area();
             self.add_damage(old.union(new));
         }

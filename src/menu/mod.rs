@@ -5,6 +5,7 @@
 //! the results with `x11rb` + `fontdue`. It uses no GTK, Cairo, C helper or
 //! `unsafe` code; launching an app is a direct `Command::spawn`, not `sh -c`.
 
+use crate::util::{clamp_i16, clamp_u16};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -371,10 +372,10 @@ fn menu_rect(
     let max_x = screen_width.saturating_sub(width) as i32;
     let max_y = screen_height.saturating_sub(height) as i32;
     (
-        x.clamp(0, max_x).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        y.clamp(0, max_y).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        width as u16,
-        height as u16,
+        clamp_i16(x.clamp(0, max_x) as i64),
+        clamp_i16(y.clamp(0, max_y) as i64),
+        clamp_u16(width as i64),
+        clamp_u16(height as i64),
     )
 }
 
@@ -605,13 +606,13 @@ fn draw(
         );
     }
 
-    let needs_buffer = image
-        .as_ref()
-        .is_none_or(|img| img.width() != width as u16 || img.height() != height as u16);
+    let needs_buffer = image.as_ref().is_none_or(|img| {
+        img.width() != clamp_u16(width as i64) || img.height() != clamp_u16(height as i64)
+    });
     if needs_buffer {
         *image = Some(Image::allocate_native(
-            width as u16,
-            height as u16,
+            clamp_u16(width as i64),
+            clamp_u16(height as i64),
             root_depth,
             conn.setup(),
         )?);
@@ -878,7 +879,7 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
         x,
         y,
         width_u16,
-        initial_height as u16,
+        clamp_u16(initial_height as i64),
         0,
         WindowClass::INPUT_OUTPUT,
         screen.root_visual,

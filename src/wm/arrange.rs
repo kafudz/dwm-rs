@@ -1,6 +1,7 @@
 //! Applying layout geometry, restacking and show/hide parking. Split from `wm.rs`; same `Wm` inherent impl.
 
 use super::*;
+use crate::util::{clamp_i16, clamp_u16};
 
 impl Wm {
     /// Update the compositor's cached geometry alongside a WM-owned
@@ -31,8 +32,8 @@ impl Wm {
             compositor.resize_window(
                 &self.conn,
                 window,
-                new.w.min(u32::from(u16::MAX)) as u16,
-                new.h.min(u32::from(u16::MAX)) as u16,
+                clamp_u16(new.w as i64),
+                clamp_u16(new.h as i64),
                 new_border,
             );
         }
@@ -200,10 +201,10 @@ impl Wm {
             event: client.window,
             window: client.window,
             above_sibling: 0,
-            x: client.geom.x as i16,
-            y: client.geom.y as i16,
-            width: client.geom.w as u16,
-            height: client.geom.h as u16,
+            x: clamp_i16(client.geom.x as i64),
+            y: clamp_i16(client.geom.y as i64),
+            width: clamp_u16(client.geom.w as i64),
+            height: clamp_u16(client.geom.h as i64),
             border_width: client.border_width,
             override_redirect: false,
         };

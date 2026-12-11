@@ -14,6 +14,7 @@
 //!   bar is repainted from `Expose` events, and skipping those would leave a
 //!   damaged region blank forever.
 
+use crate::util::{clamp_i16, clamp_u16};
 use std::cell::RefCell;
 
 use anyhow::{anyhow, Result};
@@ -611,14 +612,14 @@ impl Bar {
         y: i32,
         bg: u32,
     ) -> Result<()> {
-        let w_u16 = width.min(u16::MAX as u32) as u16;
-        let h_u16 = self.height.min(u16::MAX as u32) as u16;
+        let w_u16 = clamp_u16(width as i64);
+        let h_u16 = clamp_u16(self.height as i64);
         conn.create_window(
             x11rb::COPY_DEPTH_FROM_PARENT,
             window,
             root,
-            x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            clamp_i16(x as i64),
+            clamp_i16(y as i64),
             w_u16,
             h_u16,
             0,
@@ -717,7 +718,7 @@ pub(crate) fn write_pixels(image: &mut Image<'_>, pixels: &[u32]) {
             for y in 0..height {
                 let src = &pixels[y * width..(y + 1) * width];
                 for (x, &pixel) in src.iter().enumerate() {
-                    image.put_pixel(x as u16, y as u16, pixel);
+                    image.put_pixel(clamp_u16(x as i64), clamp_u16(y as i64), pixel);
                 }
             }
         }

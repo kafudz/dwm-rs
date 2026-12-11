@@ -11,6 +11,7 @@
 //! month; the `<` and `>` header buttons do the same, and clicking the title
 //! returns to today.
 
+use crate::util::{clamp_i16, clamp_u16};
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
@@ -552,8 +553,8 @@ fn popup_origin(
     let max_x = screen_w.saturating_sub(m.width) as i32;
     let max_y = screen_h.saturating_sub(m.height) as i32;
     (
-        x.clamp(0, max_x).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        y.clamp(0, max_y).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        clamp_i16(x.clamp(0, max_x) as i64),
+        clamp_i16(y.clamp(0, max_y) as i64),
     )
 }
 
@@ -758,13 +759,13 @@ fn draw(
         );
     }
 
-    let needs_buffer = image
-        .as_ref()
-        .is_none_or(|img| img.width() != w as u16 || img.height() != h as u16);
+    let needs_buffer = image.as_ref().is_none_or(|img| {
+        img.width() != clamp_u16(w as i64) || img.height() != clamp_u16(h as i64)
+    });
     if needs_buffer {
         *image = Some(Image::allocate_native(
-            w as u16,
-            h as u16,
+            clamp_u16(w as i64),
+            clamp_u16(h as i64),
             root_depth,
             conn.setup(),
         )?);
@@ -927,8 +928,8 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
         screen.root,
         x,
         y,
-        m.width.min(u32::from(u16::MAX)) as u16,
-        m.height.min(u32::from(u16::MAX)) as u16,
+        clamp_u16(m.width as i64),
+        clamp_u16(m.height as i64),
         0,
         WindowClass::INPUT_OUTPUT,
         screen.root_visual,

@@ -123,6 +123,20 @@ pub const fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
 ///
 /// The distribution is computed in `u64` so it stays lossless even for
 /// `n > u32::MAX` (the old `n.min(u32::MAX)` cast broke the sum invariant).
+/// Clamp an integer to the `u16` range. X11 geometry fields are `u16`
+/// while layout math runs in wider types; clamping at the cast site keeps
+/// oversized values saturating instead of wrapping.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn clamp_u16(value: i64) -> u16 {
+    value.clamp(0, i64::from(u16::MAX)) as u16
+}
+
+/// Clamp an integer to the `i16` range (signed X11 geometry fields).
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn clamp_i16(value: i64) -> i16 {
+    value.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+}
+
 pub fn split_evenly(total: u32, n: usize) -> Vec<u32> {
     if n == 0 {
         return Vec::new();
@@ -228,6 +242,16 @@ mod tests {
         assert_eq!(resolve_status_text(Some(" "), Some("other")), "");
         assert_eq!(resolve_status_text(None, Some("other")), "other");
         assert_eq!(resolve_status_text(None, None), "");
+    }
+
+    #[test]
+    fn clamp_helpers_saturate_to_target_range() {
+        assert_eq!(super::clamp_u16(-1), 0);
+        assert_eq!(super::clamp_u16(42), 42);
+        assert_eq!(super::clamp_u16(70_000), u16::MAX);
+        assert_eq!(super::clamp_i16(-70_000), i16::MIN);
+        assert_eq!(super::clamp_i16(-12), -12);
+        assert_eq!(super::clamp_i16(40_000), i16::MAX);
     }
 
     #[test]

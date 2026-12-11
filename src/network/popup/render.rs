@@ -1,6 +1,7 @@
 //! Popup rendering: metrics, hit-testing and pixmap drawing.
 
 use super::*;
+use crate::util::{clamp_i16, clamp_u16};
 
 pub(super) struct Metrics {
     pub(super) width: u32,
@@ -241,8 +242,8 @@ pub(super) fn popup_origin(
     let max_x = screen_w.saturating_sub(m.width) as i32;
     let max_y = screen_h.saturating_sub(m.height) as i32;
     (
-        x.clamp(0, max_x).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        y.clamp(0, max_y).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        clamp_i16(x.clamp(0, max_x) as i64),
+        clamp_i16(y.clamp(0, max_y) as i64),
     )
 }
 
@@ -673,7 +674,12 @@ pub(super) fn draw(
         }
     }
 
-    let mut image = Image::allocate_native(w as u16, h as u16, root_depth, conn.setup())?;
+    let mut image = Image::allocate_native(
+        clamp_u16(w as i64),
+        clamp_u16(h as i64),
+        root_depth,
+        conn.setup(),
+    )?;
     write_pixels(&mut image, &pixels);
     present::put_image(conn, window, gc, root_depth, &image)?;
     Ok(())
@@ -900,7 +906,12 @@ pub(super) fn draw_prompt(
         font.draw_text_at(&mut pixels, w, h, tx, text_y(top), tw + 2, 0, label, fg);
     }
 
-    let mut image = Image::allocate_native(w as u16, h as u16, root_depth, conn.setup())?;
+    let mut image = Image::allocate_native(
+        clamp_u16(w as i64),
+        clamp_u16(h as i64),
+        root_depth,
+        conn.setup(),
+    )?;
     write_pixels(&mut image, &pixels);
     present::put_image(conn, window, gc, root_depth, &image)?;
     Ok(())

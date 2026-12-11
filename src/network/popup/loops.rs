@@ -1,6 +1,7 @@
 //! Popup event loops: network/system popups and the Wi-Fi password prompt.
 
 use super::*;
+use crate::util::clamp_u16;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn popup_loop(
@@ -428,8 +429,8 @@ pub(super) fn open_popup_window(
         screen.root,
         x,
         y,
-        width.min(u32::from(u16::MAX)) as u16,
-        height.min(u32::from(u16::MAX)) as u16,
+        clamp_u16(width as i64),
+        clamp_u16(height as i64),
         0,
         WindowClass::INPUT_OUTPUT,
         screen.root_visual,
@@ -751,8 +752,8 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
         screen.root,
         x,
         y,
-        m.width.min(u32::from(u16::MAX)) as u16,
-        m.height.min(u32::from(u16::MAX)) as u16,
+        clamp_u16(m.width as i64),
+        clamp_u16(m.height as i64),
         0,
         WindowClass::INPUT_OUTPUT,
         screen.root_visual,

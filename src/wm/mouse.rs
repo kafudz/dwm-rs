@@ -1,6 +1,7 @@
 //! Interactive move/resize drag loops. Split from `wm.rs`; same `Wm` inherent impl.
 
 use super::*;
+use crate::util::clamp_u16;
 
 impl Wm {
     pub(crate) fn move_mouse(&mut self) {
@@ -269,8 +270,8 @@ impl Wm {
                     compositor.resize_window(
                         &self.conn,
                         win,
-                        desired.0.min(u32::from(u16::MAX)) as u16,
-                        desired.1.min(u32::from(u16::MAX)) as u16,
+                        clamp_u16(desired.0 as i64),
+                        clamp_u16(desired.1 as i64),
                         border,
                     );
                 }
@@ -301,8 +302,8 @@ impl Wm {
                     compositor.resize_window(
                         &self.conn,
                         win,
-                        desired.0.min(u32::from(u16::MAX)) as u16,
-                        desired.1.min(u32::from(u16::MAX)) as u16,
+                        clamp_u16(desired.0 as i64),
+                        clamp_u16(desired.1 as i64),
                         border,
                     );
                 }

@@ -1,5 +1,6 @@
 //! X11 event dispatch. All policy lives on `Wm`; this module only routes.
 
+use crate::util::clamp_u16;
 use x11rb::protocol::xproto::{Allow, Atom, ConfigureWindowAux, ConnectionExt, Property, Window};
 use x11rb::protocol::Event;
 
@@ -269,7 +270,7 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
                         wm,
                         bar_window,
                         data[2] as u8,
-                        data[3] as u16,
+                        clamp_u16(data[3] as i64),
                         local_x,
                         data[4],
                     );

@@ -1,6 +1,7 @@
 //! Bar rendering: `Bar::draw` and its pixel helpers.
 
 use super::*;
+use crate::util::clamp_u16;
 
 impl Bar {
     /// Draw a complete bar frame. `focused_tags` is the selected client's tag
@@ -461,13 +462,13 @@ impl Bar {
         }
 
         let mut image = self.image.borrow_mut();
-        let needs_buffer = image
-            .as_ref()
-            .is_none_or(|img| img.width() != width as u16 || img.height() != height as u16);
+        let needs_buffer = image.as_ref().is_none_or(|img| {
+            img.width() != clamp_u16(width as i64) || img.height() != clamp_u16(height as i64)
+        });
         if needs_buffer {
             *image = Some(Image::allocate_native(
-                width as u16,
-                height as u16,
+                clamp_u16(width as i64),
+                clamp_u16(height as i64),
                 self.depth,
                 conn.setup(),
             )?);
