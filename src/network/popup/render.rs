@@ -1,0 +1,907 @@
+//! Popup rendering: metrics, hit-testing and pixmap drawing.
+
+use super::*;
+
+pub(super) struct Metrics {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) rows: Vec<RowSpan>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RowSpan {
+    top: u32,
+    height: u32,
+}
+
+pub(super) fn is_section_start(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Header
+            | Kind::WifiHeader
+            | Kind::VolumeHeader
+            | Kind::MicrophoneHeader
+            | Kind::BatteryHeader
+            | Kind::BrightnessHeader
+            | Kind::OutputHeader
+            | Kind::BluetoothHeader
+            | Kind::PowerHeader
+    )
+}
+
+pub(super) fn is_track(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::VolumeSlider | Kind::MicrophoneSlider | Kind::BrightnessSlider | Kind::BatteryBar
+    )
+}
+
+pub(super) fn track_center(kind: Kind, row_mid: i32) -> i32 {
+    if matches!(
+        kind,
+        Kind::VolumeSlider | Kind::MicrophoneSlider | Kind::BrightnessSlider
+    ) {
+        row_mid.saturating_sub(SLIDER_VERTICAL_OFFSET)
+    } else {
+        row_mid
+    }
+}
+
+impl Metrics {
+    pub(super) fn new(font: &FontSet, lines: &[Line], available_width: u32) -> Self {
+        let pad_y = ui_px(PAD_Y);
+        let row_pad = ui_px(ROW_VERTICAL_PADDING);
+        let section_gap = ui_px(SECTION_GAP);
+        let track_extra = ui_px(TRACK_ROW_EXTRA);
+        let action_extra = ui_px(ACTION_ROW_EXTRA);
+        let pbtn_gap = ui_px(POWER_BUTTON_GAP);
+        let pbtn_v_inset = ui_px(POWER_BUTTON_VERTICAL_INSET);
+        let pbtn_h_extra = ui_px(POWER_BUTTON_HEIGHT_EXTRA);
+
+        let base = font.height + row_pad * 2;
+        let mut rows = Vec::with_capacity(lines.len());
+        let mut y = pad_y;
+        for (i, l) in lines.iter().enumerate() {
+            if i > 0 && is_section_start(l.kind) {
+                y = y.saturating_add(section_gap);
+            }
+            let height = if is_track(l.kind) {
+                base.saturating_add(track_extra)
+            } else if matches!(l.kind, Kind::Action | Kind::BluetoothScan) {
+                base.saturating_add(action_extra)
+            } else if l.kind == Kind::PowerButtons {
+                (font.height + pbtn_h_extra) * POWER_BUTTON_ROWS
+                    + pbtn_gap * (POWER_BUTTON_ROWS - 1)
+                    + pbtn_v_inset * 2
+            } else {
+                base
+            };
+            rows.push(RowSpan { top: y, height });
+            y = y.saturating_add(height);
+        }
+        let height = if rows.is_empty() {
+            pad_y * 2
+        } else {
+            y + pad_y
+        };
+        let min_w = ui_px(MIN_WIDTH);
+        let max_w = ui_px(MAX_WIDTH).max(min_w);
+        let width = Self::content_width(font, lines)
+            .clamp(min_w, max_w)
+            .min(available_width.max(1));
+        Self {
+            width,
+            height,
+            rows,
+        }
+    }
+
+    pub(super) fn content_width(font: &FontSet, lines: &[Line]) -> u32 {
+        let pad = ui_px(PAD);
+        let track_inset = ui_px(TRACK_INSET);
+        let icon_col = ui_px(ICON_COL);
+        let detail_gap = ui_px(DETAIL_GAP);
+        let track_min_w = ui_px(TRACK_MIN_WIDTH);
+
+        let row_width = lines.iter().fold(0u32, |widest, l| {
+            let text_x = if matches!(l.kind, Kind::BatteryEstimate | Kind::BatteryInfo) {
+                pad.saturating_add(track_inset)
+            } else if l.icon.is_empty() {
+                pad
+            } else {
+                pad.saturating_add(icon_col)
+            };
+            let detail = reserved_detail(l);
+            let detail_width = if detail.is_empty() {
+                0
+            } else {
+                font.text_width(detail).saturating_add(detail_gap)
+            };
+            let required = text_x
+                .saturating_add(font.text_width(reserved_text(l)))
+                .saturating_add(detail_width)
+                .saturating_add(pad);
+            widest.max(required)
+        });
+        if !lines.iter().any(|l| l.kind == Kind::PowerButtons) {
+            return row_width.max(track_min_w);
+        }
+        let pbtn_gap = ui_px(POWER_BUTTON_GAP);
+        let pbtn_text_gap = ui_px(POWER_BUTTON_TEXT_GAP);
+        let pbtn_h_inset = ui_px(POWER_BUTTON_HORIZONTAL_INSET);
+        let power_label = Power::ALL.iter().fold(0u32, |widest, action| {
+            let width = font
+                .text_width(action.icon())
+                .saturating_add(pbtn_text_gap)
+                .saturating_add(font.text_width(action.label()));
+            widest.max(width)
+        });
+        let button_grid = power_label
+            .saturating_add(pbtn_h_inset.saturating_mul(2))
+            .saturating_mul(POWER_BUTTON_COLS)
+            .saturating_add(pbtn_gap * (POWER_BUTTON_COLS - 1))
+            .saturating_add(pad * 2);
+        row_width.max(button_grid).max(track_min_w)
+    }
+
+    pub(super) fn row_at(&self, y: i32) -> Option<usize> {
+        let pad_y = ui_px(PAD_Y);
+        if y < pad_y as i32 {
+            return None;
+        }
+        let y = y as u32;
+        self.rows
+            .iter()
+            .position(|r| y >= r.top && y < r.top.saturating_add(r.height))
+    }
+
+    pub(super) fn contains(&self, x: i32, y: i32) -> bool {
+        x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32
+    }
+}
+
+pub(super) fn track_bounds(m: &Metrics) -> (i32, i32) {
+    let pad = ui_px(PAD);
+    let track_inset = ui_px(TRACK_INSET);
+    (
+        (pad + track_inset) as i32,
+        (m.width - pad - track_inset) as i32,
+    )
+}
+
+pub(super) fn current_percent(panel: &Panel, target: Target) -> Option<u32> {
+    match target {
+        Target::Volume => panel.vol.map(|v| v.percent),
+        Target::Microphone => panel.mic.map(|v| v.percent),
+        Target::Brightness => panel.bright,
+    }
+}
+
+pub(super) fn apply_target(panel: &mut Panel, target: Target, percent: u32) {
+    match target {
+        Target::Volume => {
+            if let Some(v) = panel.vol.as_mut() {
+                let percent = percent.min(100);
+                if v.percent != percent {
+                    if set_volume(percent) {
+                        v.percent = percent;
+                    } else if let Some(actual) = read_volume() {
+                        *v = actual;
+                    }
+                }
+            }
+        }
+        Target::Microphone => {
+            if let Some(v) = panel.mic.as_mut() {
+                let percent = percent.min(100);
+                if v.percent != percent {
+                    if set_microphone(percent) {
+                        v.percent = percent;
+                    } else if let Some(actual) = read_microphone() {
+                        *v = actual;
+                    }
+                }
+            }
+        }
+        Target::Brightness => {
+            if let Some(b) = panel.bright.as_mut() {
+                let percent = percent.clamp(5, 100);
+                if *b != percent {
+                    if set_brightness(percent) {
+                        *b = percent;
+                    } else if let Some(actual) = read_brightness() {
+                        *b = actual;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn popup_origin(
+    area: Rect,
+    bottom: bool,
+    anchor_center: Option<i32>,
+    m: &Metrics,
+    screen_w: u32,
+    screen_h: u32,
+) -> (i16, i16) {
+    let edge_gap = ui_px(EDGE_GAP);
+    let x = match anchor_center {
+        Some(centre) => centre.saturating_sub((m.width / 2) as i32),
+        None => area.x.saturating_add(edge_gap as i32),
+    };
+    let y = if bottom {
+        area.y
+            .saturating_add(area.h as i32)
+            .saturating_sub((m.height + edge_gap) as i32)
+    } else {
+        area.y.saturating_add(edge_gap as i32)
+    };
+    let max_x = screen_w.saturating_sub(m.width) as i32;
+    let max_y = screen_h.saturating_sub(m.height) as i32;
+    (
+        x.clamp(0, max_x).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        y.clamp(0, max_y).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_track(
+    pixels: &mut [u32],
+    w: u32,
+    h: u32,
+    (x0, x1): (i32, i32),
+    mid: i32,
+    percent: u32,
+    fill: u32,
+    empty: u32,
+    knob: Option<u32>,
+) {
+    let len = (x1 - x0).max(1);
+    let thickness = ui_px(TRACK_THICKNESS);
+    let track_top = mid.saturating_sub((thickness / 2) as i32);
+    FontSet::fill_rect(pixels, w, h, x0, track_top, len as u32, thickness, empty);
+    let end = x0 + (i64::from(len) * i64::from(percent.min(100)) / 100) as i32;
+    let filled = (end - x0).max(0) as u32;
+    if filled > 0 {
+        FontSet::fill_rect(pixels, w, h, x0, track_top, filled, thickness, fill);
+    }
+    if let Some(color) = knob {
+        let handle_h = ui_px(SLIDER_HANDLE_HEIGHT);
+        let handle_top = mid.saturating_sub((handle_h / 2) as i32);
+        FontSet::fill_rect(
+            pixels,
+            w,
+            h,
+            end,
+            handle_top,
+            SLIDER_HANDLE_WIDTH,
+            handle_h,
+            color,
+        );
+    }
+}
+
+pub(super) fn power_button_rect(
+    m: &Metrics,
+    row_index: usize,
+    index: usize,
+    font_height: u32,
+) -> Option<(i32, i32, u32, u32)> {
+    let pad = ui_px(PAD);
+    let pbtn_gap = ui_px(POWER_BUTTON_GAP);
+    let pbtn_v_inset = ui_px(POWER_BUTTON_VERTICAL_INSET);
+    let pbtn_h_extra = ui_px(POWER_BUTTON_HEIGHT_EXTRA);
+
+    let row = *m.rows.get(row_index)?;
+    let col = index as u32 % POWER_BUTTON_COLS;
+    let button_row = index as u32 / POWER_BUTTON_COLS;
+    let gap = pbtn_gap * (POWER_BUTTON_COLS - 1);
+    let button_w = m.width.saturating_sub(pad * 2 + gap) / POWER_BUTTON_COLS;
+    let button_h = font_height + pbtn_h_extra;
+    let x = pad + col * (button_w + pbtn_gap);
+    let y = row.top + pbtn_v_inset + button_row * (button_h + pbtn_gap);
+    Some((x as i32, y as i32, button_w, button_h))
+}
+
+pub(super) fn power_action_at(
+    m: &Metrics,
+    row_index: usize,
+    x: i32,
+    y: i32,
+    font_height: u32,
+) -> Option<Power> {
+    Power::ALL.iter().enumerate().find_map(|(i, action)| {
+        let (bx, by, bw, bh) = power_button_rect(m, row_index, i, font_height)?;
+        (x >= bx && x < bx + bw as i32 && y >= by && y < by + bh as i32).then_some(*action)
+    })
+}
+
+/// A rounded box with an outline: `edge` colour `thickness` pixels wide around
+/// a `face` fill. `outside` is the colour behind the box, which shows through
+/// the cut corners.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_bordered_box(
+    pixels: &mut [u32],
+    w: u32,
+    h: u32,
+    (x, y, bw, bh): (i32, i32, u32, u32),
+    thickness: u32,
+    face: u32,
+    edge: u32,
+    outside: u32,
+) {
+    FontSet::fill_rect(pixels, w, h, x, y, bw, bh, edge);
+    let t = thickness.min(bw / 2).min(bh / 2);
+    if bw > 2 * t && bh > 2 * t {
+        let (ix, iy) = (x + t as i32, y + t as i32);
+        let (iw, ih) = (bw - 2 * t, bh - 2 * t);
+        FontSet::fill_rect(pixels, w, h, ix, iy, iw, ih, face);
+        // The inner corners fade into the outline instead of the background.
+        round_corners(pixels, w, h, ix, iy, iw, ih, edge);
+    }
+    round_corners(pixels, w, h, x, y, bw, bh, outside);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw(
+    conn: &RustConnection,
+    gc: Gcontext,
+    window: Window,
+    font: &FontSet,
+    m: &Metrics,
+    lines: &[Line],
+    panel: Panel,
+    pending_power: Option<Power>,
+    root_depth: u8,
+) -> Result<()> {
+    let pad = ui_px(PAD);
+    let section_gap = ui_px(SECTION_GAP);
+    let icon_col = ui_px(ICON_COL);
+    let detail_gap = ui_px(DETAIL_GAP);
+    let switch_w = ui_px(SWITCH_W);
+    let switch_h = ui_px(SWITCH_H);
+    let popup_icon_sz = ui_px(POPUP_ICON_SIZE);
+    let pbtn_text_gap = ui_px(POWER_BUTTON_TEXT_GAP);
+
+    let colors = DEFAULT_CONFIG.colors;
+    let bg = colors.norm_bg & 0x00ff_ffff;
+    let dim = mix(bg, colors.norm_fg, 0.55);
+    let accent = colors.sel_bg & 0x00ff_ffff;
+    let border = mix(colors.norm_border, accent, 0.6);
+    let rule = mix(bg, colors.norm_fg, 0.18);
+    let action_bg = mix(bg, colors.norm_fg, 0.09);
+    let empty = mix(bg, colors.norm_fg, 0.22);
+    let bright_fill = mix(accent, colors.sel_fg, 0.5);
+    // Outline of the buttons and switches, so they read as controls.
+    let control_edge = mix(bg, colors.norm_fg, 0.4);
+    let edge_px = ui_px(1).max(1);
+    let (w, h) = (m.width, m.height);
+
+    let mut pixels = vec![bg; w as usize * h as usize];
+    FontSet::fill_rect(&mut pixels, w, h, 0, 0, w, 1, border);
+    FontSet::fill_rect(&mut pixels, w, h, 0, h as i32 - 1, w, 1, border);
+    FontSet::fill_rect(&mut pixels, w, h, 0, 0, 1, h, border);
+    FontSet::fill_rect(&mut pixels, w, h, w as i32 - 1, 0, 1, h, border);
+
+    let text_x = (pad + icon_col) as i32;
+    let right_edge = (w - pad) as i32;
+    let bounds = track_bounds(m);
+    for (i, l) in lines.iter().enumerate() {
+        let Some(row) = m.rows.get(i) else {
+            continue;
+        };
+        let top = row.top as i32;
+        let row_h = row.height;
+        let mid = top + row_h as i32 / 2;
+        let fg = match l.kind {
+            Kind::Header
+            | Kind::WifiHeader
+            | Kind::PowerHeader
+            | Kind::VolumeHeader
+            | Kind::MicrophoneHeader
+            | Kind::BatteryHeader
+            | Kind::BrightnessHeader
+            | Kind::OutputHeader
+            | Kind::OutputActive
+            | Kind::BluetoothHeader
+            | Kind::BtDeviceActive
+            | Kind::Active => colors.sel_fg,
+            Kind::BtDeviceLowBattery => 0xff5f5f,
+            Kind::Dim | Kind::BatteryEstimate | Kind::BatteryInfo => dim,
+            Kind::Action | Kind::BluetoothScan => colors.sel_fg,
+            _ => colors.norm_fg,
+        };
+        if i > 0 && is_section_start(l.kind) {
+            let sep_y = top - (section_gap as i32 / 2);
+            FontSet::fill_rect(&mut pixels, w, h, pad as i32, sep_y, w - 2 * pad, 1, rule);
+        }
+
+        let track = match l.kind {
+            Kind::VolumeSlider => {
+                let v = panel.vol.unwrap_or(Volume {
+                    percent: 0,
+                    muted: false,
+                });
+                let fill = if v.muted { dim } else { bright_fill };
+                Some((v.percent, fill, true))
+            }
+            Kind::MicrophoneSlider => {
+                let v = panel.mic.unwrap_or(Volume {
+                    percent: 0,
+                    muted: false,
+                });
+                let fill = if v.muted { dim } else { bright_fill };
+                Some((v.percent, fill, true))
+            }
+            Kind::BrightnessSlider => Some((panel.bright.unwrap_or(0), bright_fill, true)),
+            Kind::BatteryBar => {
+                let b = panel.battery.unwrap_or(Battery {
+                    percent: 0,
+                    charging: false,
+                    state: "",
+                    time_to_empty: None,
+                    time_to_full: None,
+                    full_uwh: None,
+                    design_uwh: None,
+                    cycles: None,
+                });
+                let fill = if b.charging {
+                    0x0050_b070
+                } else if b.percent <= 15 {
+                    0x00d0_5050
+                } else {
+                    bright_fill
+                };
+                Some((b.percent, fill, false))
+            }
+            _ => None,
+        };
+        if let Some((percent, fill, knob)) = track {
+            let knob = knob.then_some(colors.sel_fg);
+            let track_mid = track_center(l.kind, mid);
+            draw_track(
+                &mut pixels,
+                w,
+                h,
+                bounds,
+                track_mid,
+                percent,
+                fill,
+                empty,
+                knob,
+            );
+            continue;
+        }
+
+        if l.kind == Kind::PowerButtons {
+            for (button_index, action) in Power::ALL.iter().enumerate() {
+                let Some((bx, by, bw, bh)) = power_button_rect(m, i, button_index, font.height)
+                else {
+                    continue;
+                };
+                let active = pending_power == Some(*action);
+                let button_bg = if active {
+                    mix(bg, DANGER, 0.45)
+                } else {
+                    action_bg
+                };
+                let button_edge = if active { DANGER } else { control_edge };
+                draw_bordered_box(
+                    &mut pixels,
+                    w,
+                    h,
+                    (bx, by, bw, bh),
+                    edge_px,
+                    button_bg,
+                    button_edge,
+                    bg,
+                );
+                let fg = if active { 0x00ff_ffff } else { colors.sel_fg };
+                let label = if active { "Confirm?" } else { action.label() };
+                let icon_w = font.text_width(action.icon());
+                let label_w = font.text_width(label);
+                let total = icon_w + pbtn_text_gap + label_w;
+                let start = bx + (bw.saturating_sub(total) / 2) as i32;
+                let ty = by + (bh.saturating_sub(font.height) / 2) as i32;
+                font.draw_text_at(
+                    &mut pixels,
+                    w,
+                    h,
+                    start,
+                    ty,
+                    icon_w + 2,
+                    0,
+                    action.icon(),
+                    fg,
+                );
+                font.draw_text_at(
+                    &mut pixels,
+                    w,
+                    h,
+                    start + icon_w as i32 + pbtn_text_gap as i32,
+                    ty,
+                    label_w + 2,
+                    0,
+                    label,
+                    fg,
+                );
+            }
+            continue;
+        }
+
+        if matches!(
+            l.kind,
+            Kind::Active | Kind::OutputActive | Kind::BtDeviceActive
+        ) {
+            let row_w = w - 2 * (pad / 2);
+            let rh = row_h.saturating_sub(2);
+            let rx = (pad / 2) as i32;
+            FontSet::fill_rect(&mut pixels, w, h, rx, top, row_w, rh, accent);
+            round_corners(&mut pixels, w, h, rx, top, row_w, rh, bg);
+        } else if matches!(
+            l.kind,
+            Kind::Action
+                | Kind::BluetoothScan
+                | Kind::WifiAccessPoint
+                | Kind::Output
+                | Kind::BtDevice
+                | Kind::BtDeviceLowBattery
+        ) {
+            let row_w = w - 2 * (pad / 2);
+            let rh = row_h.saturating_sub(6);
+            let rx = (pad / 2) as i32;
+            let ry = top + 3;
+            FontSet::fill_rect(&mut pixels, w, h, rx, ry, row_w, rh, action_bg);
+            round_corners(&mut pixels, w, h, rx, ry, row_w, rh, bg);
+        }
+        let y = top + (row_h.saturating_sub(font.height) / 2) as i32 - 1;
+        let icon = live_icon(l, &panel);
+        if let Some(glyph) = icon.chars().next() {
+            let icon_y = top + (row_h.saturating_sub(popup_icon_sz) / 2) as i32;
+            font.draw_icon_fitted(
+                &mut pixels,
+                w,
+                h,
+                pad as i32,
+                icon_y,
+                popup_icon_sz,
+                popup_icon_sz,
+                glyph,
+                fg,
+            );
+        }
+        let x = if matches!(l.kind, Kind::BatteryEstimate | Kind::BatteryInfo) {
+            bounds.0
+        } else if icon.is_empty() {
+            pad as i32
+        } else {
+            text_x
+        };
+        let text = live_text(l, &panel);
+        let is_switch = l.kind == Kind::BluetoothHeader
+            || (l.kind == Kind::WifiHeader && panel.wifi_enabled.is_some());
+        let detail = if is_switch {
+            Cow::Borrowed("")
+        } else {
+            live_detail(l, &panel)
+        };
+        let detail_w = if detail.is_empty() {
+            0
+        } else {
+            font.text_width(&detail) + detail_gap
+        };
+        if is_switch {
+            let on = if l.kind == Kind::WifiHeader {
+                panel.wifi_enabled == Some(true)
+            } else {
+                l.detail == "On"
+            };
+            let (sx, sy) = (
+                right_edge - switch_w as i32,
+                top + (row_h.saturating_sub(switch_h) / 2) as i32,
+            );
+            let track = if on {
+                accent
+            } else {
+                mix(bg, colors.norm_fg, 0.3)
+            };
+            let switch_edge = if on { bright_fill } else { control_edge };
+            draw_bordered_box(
+                &mut pixels,
+                w,
+                h,
+                (sx, sy, switch_w, switch_h),
+                edge_px,
+                track,
+                switch_edge,
+                bg,
+            );
+            let inset = ui_px(3).max(1);
+            let knob = switch_h.saturating_sub(inset * 2).max(1);
+            let kx = if on {
+                sx + (switch_w - knob - inset) as i32
+            } else {
+                sx + inset as i32
+            };
+            FontSet::fill_rect(
+                &mut pixels,
+                w,
+                h,
+                kx,
+                sy + inset as i32,
+                knob,
+                knob,
+                colors.sel_fg,
+            );
+        }
+        let reserved = if is_switch { switch_w + detail_gap } else { 0 };
+        let text_w = (right_edge - x - reserved as i32).max(0) as u32;
+        font.draw_text_at(
+            &mut pixels,
+            w,
+            h,
+            x,
+            y,
+            text_w.saturating_sub(detail_w),
+            0,
+            &text,
+            fg,
+        );
+        if !detail.is_empty() {
+            let dw = font.text_width(&detail);
+            let detail_fg = if matches!(
+                l.kind,
+                Kind::Active | Kind::OutputActive | Kind::BtDeviceActive
+            ) {
+                mix(accent, colors.sel_fg, 0.75)
+            } else {
+                dim
+            };
+            font.draw_text_at(
+                &mut pixels,
+                w,
+                h,
+                right_edge - dw as i32,
+                y,
+                dw,
+                0,
+                &detail,
+                detail_fg,
+            );
+        }
+    }
+
+    let mut image = Image::allocate_native(w as u16, h as u16, root_depth, conn.setup())?;
+    write_pixels(&mut image, &pixels);
+    present::put_image(conn, window, gc, root_depth, &image)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PromptLayout {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) row_h: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PromptHit {
+    Connect,
+    Cancel,
+    Nothing,
+}
+
+impl PromptLayout {
+    pub(super) fn new(font_height: u32, available_width: u32) -> Self {
+        let pad_y = ui_px(PAD_Y);
+        let row_pad = ui_px(ROW_VERTICAL_PADDING);
+        let prompt_gap = ui_px(PROMPT_GAP);
+        let prompt_w = ui_px(PROMPT_WIDTH);
+        let prompt_min_w = ui_px(PROMPT_MIN_WIDTH);
+        let row_h = font_height + 2 * row_pad;
+        Self {
+            width: prompt_w.min(available_width).max(prompt_min_w),
+            height: 2 * pad_y + 4 * row_h + 3 * prompt_gap,
+            row_h,
+        }
+    }
+
+    pub(super) fn row_top(&self, index: u32) -> i32 {
+        (ui_px(PAD_Y) + index * (self.row_h + ui_px(PROMPT_GAP))) as i32
+    }
+
+    pub(super) fn buttons(&self) -> [(i32, u32); 2] {
+        let pad = ui_px(PAD);
+        let prompt_gap = ui_px(PROMPT_GAP);
+        let inner = self.width.saturating_sub(2 * pad);
+        let bw = inner.saturating_sub(prompt_gap) / 2;
+        [(pad as i32, bw), ((pad + bw + prompt_gap) as i32, bw)]
+    }
+
+    pub(super) fn contains(&self, x: i32, y: i32) -> bool {
+        x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32
+    }
+
+    pub(super) fn hit(&self, x: i32, y: i32) -> PromptHit {
+        let top = self.row_top(3);
+        if y < top || y >= top + self.row_h as i32 {
+            return PromptHit::Nothing;
+        }
+        let [(cx, cw), (px, pw)] = self.buttons();
+        if x >= cx && x < cx + cw as i32 {
+            PromptHit::Connect
+        } else if x >= px && x < px + pw as i32 {
+            PromptHit::Cancel
+        } else {
+            PromptHit::Nothing
+        }
+    }
+}
+
+pub(super) fn masked(text: &str, capacity: usize) -> String {
+    "\u{2022}".repeat(text.chars().count().min(capacity))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_prompt(
+    conn: &RustConnection,
+    gc: Gcontext,
+    window: Window,
+    font: &FontSet,
+    layout: &PromptLayout,
+    ssid: &str,
+    text: &str,
+    root_depth: u8,
+) -> Result<()> {
+    let pad = ui_px(PAD);
+    let icon_col = ui_px(ICON_COL);
+    let field_pad = ui_px(FIELD_PAD);
+    let popup_icon_sz = ui_px(POPUP_ICON_SIZE);
+
+    let colors = DEFAULT_CONFIG.colors;
+    let bg = colors.norm_bg & 0x00ff_ffff;
+    let dim = mix(bg, colors.norm_fg, 0.55);
+    let accent = colors.sel_bg & 0x00ff_ffff;
+    let border = mix(colors.norm_border, accent, 0.6);
+    let action_bg = mix(bg, colors.norm_fg, 0.09);
+    let field_bg = mix(bg, 0x0000_0000, 0.35);
+    let (w, h) = (layout.width, layout.height);
+
+    let mut pixels = vec![bg; w as usize * h as usize];
+    FontSet::fill_rect(&mut pixels, w, h, 0, 0, w, 1, border);
+    FontSet::fill_rect(&mut pixels, w, h, 0, h as i32 - 1, w, 1, border);
+    FontSet::fill_rect(&mut pixels, w, h, 0, 0, 1, h, border);
+    FontSet::fill_rect(&mut pixels, w, h, w as i32 - 1, 0, 1, h, border);
+
+    let text_y = |top: i32| top + (layout.row_h.saturating_sub(font.height) / 2) as i32 - 1;
+    let text_x = (pad + icon_col) as i32;
+
+    let top = layout.row_top(0);
+    let icon_y = top + (layout.row_h.saturating_sub(popup_icon_sz) / 2) as i32;
+    font.draw_icon_fitted(
+        &mut pixels,
+        w,
+        h,
+        pad as i32,
+        icon_y,
+        popup_icon_sz,
+        popup_icon_sz,
+        ICON_LOCK.chars().next().unwrap_or(' '),
+        colors.sel_fg,
+    );
+    font.draw_text_at(
+        &mut pixels,
+        w,
+        h,
+        text_x,
+        text_y(top),
+        (w - pad).saturating_sub(text_x as u32),
+        0,
+        &format!("Connect to {ssid}"),
+        colors.sel_fg,
+    );
+
+    let top = layout.row_top(1);
+    let field_w = w - 2 * pad;
+    FontSet::fill_rect(
+        &mut pixels,
+        w,
+        h,
+        pad as i32,
+        top,
+        field_w,
+        layout.row_h,
+        accent,
+    );
+    FontSet::fill_rect(
+        &mut pixels,
+        w,
+        h,
+        pad as i32 + 1,
+        top + 1,
+        field_w - 2,
+        layout.row_h - 2,
+        field_bg,
+    );
+    let inner_w = field_w.saturating_sub(2 * field_pad);
+    let bullet_w = font.text_width("\u{2022}").max(1);
+    let capacity = (inner_w.saturating_sub(4) / bullet_w) as usize;
+    let shown = masked(text, capacity);
+    let field_x = (pad + field_pad) as i32;
+    let caret_x = if text.is_empty() {
+        font.draw_text_at(
+            &mut pixels,
+            w,
+            h,
+            field_x + 4,
+            text_y(top),
+            inner_w,
+            0,
+            "Password",
+            dim,
+        );
+        field_x
+    } else {
+        font.draw_text_at(
+            &mut pixels,
+            w,
+            h,
+            field_x,
+            text_y(top),
+            inner_w,
+            0,
+            &shown,
+            colors.sel_fg,
+        );
+        field_x + font.text_width(&shown) as i32 + 1
+    };
+    FontSet::fill_rect(
+        &mut pixels,
+        w,
+        h,
+        caret_x,
+        top + 4,
+        1,
+        layout.row_h.saturating_sub(8),
+        colors.sel_fg,
+    );
+
+    let top = layout.row_top(2);
+    font.draw_text_at(
+        &mut pixels,
+        w,
+        h,
+        pad as i32,
+        text_y(top),
+        w - 2 * pad,
+        0,
+        "Enter to connect \u{b7} Esc to cancel",
+        dim,
+    );
+
+    let top = layout.row_top(3);
+    let ready = !text.is_empty();
+    for (i, (bx, bw)) in layout.buttons().into_iter().enumerate() {
+        let (label, face, fg) = if i == 0 {
+            if ready {
+                ("Connect", accent, colors.sel_fg)
+            } else {
+                ("Connect", action_bg, dim)
+            }
+        } else {
+            ("Cancel", action_bg, colors.norm_fg)
+        };
+        FontSet::fill_rect(&mut pixels, w, h, bx, top, bw, layout.row_h, face);
+        round_corners(&mut pixels, w, h, bx, top, bw, layout.row_h, bg);
+        let tw = font.text_width(label);
+        let tx = bx + (bw.saturating_sub(tw) / 2) as i32;
+        font.draw_text_at(&mut pixels, w, h, tx, text_y(top), tw + 2, 0, label, fg);
+    }
+
+    let mut image = Image::allocate_native(w as u16, h as u16, root_depth, conn.setup())?;
+    write_pixels(&mut image, &pixels);
+    present::put_image(conn, window, gc, root_depth, &image)?;
+    Ok(())
+}
