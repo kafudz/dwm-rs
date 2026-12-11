@@ -1,0 +1,108 @@
+//! System-tray residence and XEmbed icon/dock handling for the WM. Split from `wm.rs`; same `Wm` inherent impl.
+
+use super::*;
+
+impl Wm {
+    pub fn refresh_systray(&mut self) -> Result<()> {
+        // On a fast `exec` restart the previous X connection can take a short
+        // moment to release _NET_SYSTEM_TRAY_S0. Do not leave the tray
+        // permanently disabled after one failed startup attempt: the status
+        // ticker heartbeat calls this method again and lets us retry.
+        if self.systray.as_ref().is_some_and(|tray| tray.failed) {
+            match Systray::start(&self.conn, &self.atoms, self.root, self.config) {
+                Ok(Some(tray)) => self.systray = Some(tray),
+                Ok(None) => self.systray = None,
+                Err(error) => tracing::warn!("could not retry system tray startup: {error}"),
+            }
+        }
+        let target = self.systray.as_ref().and_then(|tray| {
+            tray.target_monitor_index(&self.monitors, self.focused_monitor, self.config)
+        });
+        let (status_width, controls_left, caps_right, clock_text_right) = match target {
+            Some(idx) => {
+                let caps = self.caps_span(idx);
+                let tray_controls_left = if self.config.caps_lock_centered_with_clock() {
+                    self.launcher_span(idx).map(|(x, _)| x)
+                } else {
+                    caps.map(|(x, _)| x)
+                };
+                (
+                    self.status_width(idx),
+                    // In the new centred group, the launcher is the first
+                    // control to the right of the clock/tray. Legacy modes keep
+                    // their Caps-left anchor for compatibility.
+                    tray_controls_left,
+                    caps.map(|(x, width)| x.saturating_add(width.min(i32::MAX as u32) as i32)),
+                    if self.config.systray_after_caps_lock_active() {
+                        None
+                    } else {
+                        self.center_module_layout_for_monitor(idx)
+                            .and_then(|layout| layout.tray_clock_right)
+                    },
+                )
+            }
+            None => (self.status_width(self.focused_monitor), None, None, None),
+        };
+        if let Some(tray) = self.systray.as_mut() {
+            tray.refresh(
+                &self.conn,
+                &self.monitors,
+                self.focused_monitor,
+                self.config,
+                self.bar.height,
+                self.bar.font.cap_center_y(self.bar.height),
+                status_width,
+                controls_left,
+                caps_right,
+                clock_text_right,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn handle_tray_message(&mut self, window: Window, data: [u32; 5]) -> Result<()> {
+        let Some(tray) = self.systray.as_ref() else {
+            return Ok(());
+        };
+        if tray.window != window {
+            return Ok(());
+        }
+        if data[1] != crate::systray::SYSTEM_TRAY_REQUEST_DOCK {
+            return Ok(());
+        }
+        let icon = data[2];
+        if icon == 0
+            || icon == self.root
+            || icon == self.wm_check
+            || self.client_key(icon).is_some()
+            || self.monitors.iter().any(|m| m.bar_window == icon)
+        {
+            return Ok(());
+        }
+        let atoms = self.atoms;
+        if let Some(tray) = self.systray.as_mut() {
+            tray.handle_dock_request(&self.conn, &atoms, icon, self.root, self.config)?;
+        }
+        self.refresh_systray()
+    }
+
+    pub(crate) fn update_systray_icon_state(&mut self, window: Window) {
+        let atoms = self.atoms;
+        if let Some(tray) = self.systray.as_mut() {
+            if let Err(err) = tray.update_icon_state(&self.conn, &atoms, window) {
+                tracing::warn!("failed to update tray icon state: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn on_systray_icon_map(&mut self, window: Window) {
+        let atoms = self.atoms;
+        if let Some(tray) = self.systray.as_mut() {
+            if let Err(err) = tray.on_icon_map(&self.conn, &atoms, window) {
+                tracing::warn!("failed to activate tray icon: {err}");
+            }
+        }
+    }
+
+    // ------------------------------------------------------- mouse support
+}

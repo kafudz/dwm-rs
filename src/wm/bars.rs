@@ -1,0 +1,606 @@
+//! Bar rendering inputs, status/clock updates and span hit-testing shared with the renderer. Split from `wm.rs`; same `Wm` inherent impl.
+
+use super::*;
+
+impl Wm {
+    /// Tag masks holding at least one client / an urgent client on a monitor.
+    pub(crate) fn occupied_and_urgent_tags(&self, mon_idx: usize) -> (u32, u32) {
+        let mut occupied = 0u32;
+        let mut urgent = 0u32;
+        if let Some(mon) = self.monitors.get(mon_idx) {
+            for &k in &mon.clients {
+                if let Some(c) = self.clients.get(k) {
+                    occupied |= c.tags;
+                    if c.is_urgent {
+                        urgent |= c.tags;
+                    }
+                }
+            }
+        }
+        (occupied, urgent)
+    }
+
+    pub(crate) fn occupied_tags(&self, mon_idx: usize) -> u32 {
+        self.occupied_and_urgent_tags(mon_idx).0
+    }
+
+    /// Whether tag `mask` gets a box in the bar: always when vacant tags are
+    /// shown, otherwise only when occupied or selected. Drawing, click
+    /// hit-testing and the centre-group prefix width must all agree on this.
+    pub(crate) fn tag_is_drawn(&self, mon_idx: usize, mask: u32, occupied: u32) -> bool {
+        !self.hide_vacant_tags
+            || occupied & mask != 0
+            || self
+                .monitors
+                .get(mon_idx)
+                .is_some_and(|m| m.selected_tags & mask != 0)
+    }
+
+    pub fn draw_bar(&mut self, mon_idx: usize) {
+        let Some(mon) = self.monitors.get(mon_idx) else {
+            return;
+        };
+        if !mon.showbar {
+            return;
+        }
+        let (occupied, urgent) = self.occupied_and_urgent_tags(mon_idx);
+        let systray_width = self.systray_width_for(mon_idx);
+        let status_width = self.status_width(mon_idx);
+        let is_selected = mon_idx == self.focused_monitor;
+        let focused_tags = if is_selected {
+            self.focused_client()
+                .and_then(|k| self.clients.get(k))
+                .filter(|c| c.monitor == mon_idx && c.is_visible_on(mon.selected_tags))
+                .map_or(0, |c| c.tags)
+        } else {
+            0
+        };
+        let network_span = self.network_span(mon_idx);
+        let active_popup = self
+            .active_popup
+            .filter(|(idx, _)| *idx == mon_idx)
+            .map(|(_, anchor)| anchor);
+        let conn = &self.conn;
+        let atoms = &self.atoms;
+        let bar = &self.bar;
+        let config = self.config;
+        let mon = &self.monitors[mon_idx];
+        let _ = bar.draw(
+            conn,
+            atoms,
+            mon,
+            config,
+            occupied,
+            urgent,
+            self.hide_vacant_tags,
+            self.urgent_blink,
+            focused_tags,
+            systray_width,
+            status_width,
+            &self.system_modules,
+            is_selected,
+            &self.clock_text,
+            &self.network_text,
+            network_span,
+            active_popup,
+        );
+        // Do not raise the bar here: restacking it on every redraw generates
+        // events that trigger another redraw. The bar is stacked once when it
+        // is created and kept below floating windows by `restack()`.
+        //
+        // The upload was queued on this connection, so rendering now is
+        // ordered after it and shows the new bar without waiting for Damage.
+        if let Some(bar_window) = self.monitors.get(mon_idx).map(|mon| mon.bar_window) {
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.mark_window_dirty(bar_window);
+            }
+        }
+    }
+
+    pub fn draw_all_bars(&mut self) {
+        let count = self.monitors.len();
+        for i in 0..count {
+            self.draw_bar(i);
+        }
+    }
+
+    pub fn toggle_vacant_tags(&mut self) {
+        self.hide_vacant_tags = !self.hide_vacant_tags;
+        self.draw_all_bars();
+    }
+
+    pub fn toggle_bar(&mut self) {
+        let idx = self.focused_monitor;
+        let bar_height = self.bar.height;
+        let Some(mon) = self.monitors.get_mut(idx) else {
+            return;
+        };
+        // Upstream toggles only `selmon`.
+        mon.showbar = !mon.showbar;
+        mon.sync_geometry(bar_height, self.config.top_bar);
+        self.place_bar_windows().ok();
+        self.arrange(idx);
+        self.refresh_systray().ok();
+        self.draw_bar(idx);
+    }
+
+    // ------------------------------------------------------------ lifecycle
+
+    /// Ask `window` to close with `WM_DELETE_WINDOW`. Returns `false`, having
+    /// sent nothing, when the client does not support the protocol.
+    pub(crate) fn request_close(&self, window: Window) -> bool {
+        let supports_delete = self
+            .atoms
+            .get_u32(&self.conn, window, self.atoms.wm_protocols)
+            .contains(&self.atoms.wm_delete_window);
+        if supports_delete {
+            let event = crate::systray::client_message_bytes(
+                window,
+                self.atoms.wm_protocols,
+                [self.atoms.wm_delete_window, x11rb::CURRENT_TIME, 0, 0, 0],
+            );
+            self.conn
+                .send_event(false, window, EventMask::NO_EVENT, event)
+                .ok();
+            self.conn.flush().ok();
+        }
+        supports_delete
+    }
+
+    /// Width reserved for the tray on one monitor. Upstream's
+    /// `getsystraywidth(m)` returns zero on every monitor the tray does not
+    /// currently belong to.
+    pub(crate) fn systray_width_for(&self, mon_idx: usize) -> u32 {
+        let Some(tray) = self.systray.as_ref() else {
+            return 0;
+        };
+        if tray.target_monitor_index(&self.monitors, self.focused_monitor, self.config)
+            == Some(mon_idx)
+        {
+            tray.width(self.config)
+        } else {
+            0
+        }
+    }
+
+    /// Space reserved for the root-window status text before the systray.
+    pub fn status_width(&self, mon_idx: usize) -> u32 {
+        let text = self
+            .monitors
+            .get(mon_idx)
+            .map(|m| m.status_text.as_str())
+            .unwrap_or("");
+        let external = if text.trim().is_empty() {
+            0
+        } else {
+            effective_status_width(self.bar.text_width(text), self.bar.lrpad())
+        };
+        let modules = if mon_idx == self.focused_monitor {
+            &self.system_modules[..]
+        } else {
+            &[]
+        };
+        let module_width = modules.iter().fold(0u32, |sum, module| {
+            sum.saturating_add(
+                self.bar
+                    .text_width(&module.text)
+                    .saturating_add(self.bar.lrpad()),
+            )
+        });
+        let module_gaps =
+            (modules.len().saturating_sub(1) as u32).saturating_mul(self.bar.module_gap());
+        let between = if external > 0 && module_width > 0 {
+            self.bar.module_gap()
+        } else {
+            0
+        };
+        external
+            .saturating_add(module_width)
+            .saturating_add(module_gaps)
+            .saturating_add(between)
+    }
+
+    /// Resolve a configured module click using the same rectangles as the
+    /// renderer. Coordinates are relative to the bar window.
+    pub fn module_click_action(
+        &self,
+        mon_idx: usize,
+        x: i32,
+        button: u8,
+        modifiers: u16,
+    ) -> Option<Action> {
+        let monitor = self.monitors.get(mon_idx)?;
+        if mon_idx != self.focused_monitor
+            || self.system_modules.is_empty()
+            || self.status_width(mon_idx) == 0
+        {
+            return None;
+        }
+        let tray = if self.config.systray_after_caps_lock_active()
+            || self.config.systray_centered
+            || self.config.systray_before_network
+        {
+            0
+        } else {
+            self.systray_width_for(mon_idx)
+        };
+        let bar_width = monitor.bar_width.saturating_sub(tray) as i32;
+        let status_width = self.status_width(mon_idx).min(bar_width.max(0) as u32) as i32;
+        let gap = self
+            .bar
+            .scaled_px(self.config.status_gap)
+            .min(bar_width.max(0) as u32) as i32;
+        // Match the renderer's tag + layout prefix when the status slot is
+        // wider than the remaining free area. This keeps hitboxes pixel-exact
+        // even on narrow monitors.
+        let mut content_left = 0i32;
+        let occupied = self.occupied_tags(mon_idx);
+        for (i, label) in self.config.tags.iter().enumerate() {
+            if self.tag_is_drawn(mon_idx, 1u32 << i, occupied) {
+                content_left = content_left.saturating_add(
+                    (self.bar.workspace_text_width(label) + self.bar.workspace_lrpad()) as i32,
+                );
+            }
+        }
+        let symbol = monitor.layout().symbol();
+        content_left = content_left
+            .saturating_add((self.bar.layout_text_width(symbol) + self.bar.layout_lrpad()) as i32);
+        let status_left = (bar_width - status_width - gap).max(content_left);
+        let external_width = if monitor.status_text.trim().is_empty() {
+            0
+        } else {
+            effective_status_width(self.bar.text_width(&monitor.status_text), self.bar.lrpad())
+                as i32
+        };
+        let module_left = status_left
+            + external_width
+            + if external_width > 0 {
+                self.bar.module_gap() as i32
+            } else {
+                0
+            };
+        let module_right = (bar_width - gap).max(module_left);
+        let placements = self.bar.status_module_placements_with_centering(
+            &self.system_modules,
+            module_left,
+            module_right,
+            self.config.dynamic_center_module,
+        )?;
+        crate::modules::module_click_at(&self.system_modules, &placements, x, button, modifiers)
+            .map(|click| click.action)
+    }
+
+    /// Box `(x, width)` of the right-aligned status-label cluster on monitor
+    /// `mon_idx`, immediately left of the external status area.
+    pub fn network_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
+        if self.network_text.is_empty() {
+            return None;
+        }
+        let status_x = self.status_x(mon_idx)?;
+        self.bar.network_span(status_x, &self.network_text)
+    }
+
+    /// Box `(x, width)` of the Caps Lock indicator on monitor `mon_idx`. In the
+    /// default dynamic layout it is part of the centred Caps/clock/tray group;
+    /// legacy configurations keep it in the right-side control cluster.
+    pub fn caps_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
+        if self.config.caps_lock_centered_with_clock() {
+            return self
+                .center_module_layout_for_monitor(mon_idx)
+                .and_then(|layout| layout.caps_span);
+        }
+        let status_x = self.status_x(mon_idx)?;
+        Some(self.bar.caps_span(
+            self.network_span(mon_idx),
+            status_x,
+            self.systray_width_for(mon_idx),
+            self.config,
+            self.caps_lock,
+        ))
+    }
+
+    /// Box `(x, width)` of the launcher on monitor `mon_idx`, in the
+    /// right-side control cluster and left of the status labels. Mirrors
+    /// `Bar::draw`; the default Caps/clock/tray group is centred separately.
+    pub fn launcher_span(&self, mon_idx: usize) -> Option<(i32, u32)> {
+        let status_x = self.status_x(mon_idx)?;
+        self.bar.launcher_span_for_status(
+            self.network_span(mon_idx),
+            status_x,
+            self.systray_width_for(mon_idx),
+            self.config,
+            self.caps_lock,
+        )
+    }
+
+    /// Shared centre-group geometry for rendering, tray placement and clock
+    /// hit-testing. In the default layout Caps Lock, clock and tray are measured
+    /// together; the group shifts left when right-side controls encroach, while
+    /// the workspace/layout prefix remains a hard left boundary.
+    pub(crate) fn center_module_layout_for_monitor(
+        &self,
+        mon_idx: usize,
+    ) -> Option<CenterModuleLayout> {
+        let monitor = self.monitors.get(mon_idx)?;
+        let occupied = self.occupied_tags(mon_idx);
+        let mut left = 0i32;
+        for (i, label) in self.config.tags.iter().enumerate() {
+            if self.tag_is_drawn(mon_idx, 1u32 << i, occupied) {
+                left = left.saturating_add(
+                    (self.bar.workspace_text_width(label) + self.bar.workspace_lrpad()) as i32,
+                );
+            }
+        }
+        let symbol = monitor.layout().symbol();
+        left = left
+            .saturating_add((self.bar.layout_text_width(symbol) + self.bar.layout_lrpad()) as i32);
+
+        let network = self.network_span(mon_idx);
+        let mut right = self.status_x(mon_idx)?;
+        if let Some((network_x, _)) = network {
+            right = right.min(network_x);
+        }
+
+        let center_caps = self.config.caps_lock_centered_with_clock();
+        let legacy_caps = if center_caps {
+            None
+        } else {
+            Some(self.bar.caps_span(
+                network,
+                self.status_x(mon_idx)?,
+                self.systray_width_for(mon_idx),
+                self.config,
+                self.caps_lock,
+            ))
+        };
+        if center_caps {
+            if let Some((launcher_x, _)) = self.launcher_span(mon_idx) {
+                right = right.min(launcher_x);
+            }
+        } else if let Some((caps_x, _)) = legacy_caps {
+            right = right.min(caps_x);
+        }
+
+        // Preserve the legacy before-status tray reservation only when it is
+        // actually using that placement. The centred Caps/clock/tray group is
+        // accounted for by the shared geometry below.
+        let tray_width = self.systray_width_for(mon_idx);
+        if tray_width > 1
+            && !self.config.systray_after_caps_lock_active()
+            && !self.config.systray_centered
+            && self.config.systray_before_network
+        {
+            let tray_gap = self
+                .bar
+                .scaled_px(self.config.systray_network_gap)
+                .min(i32::MAX as u32) as i32;
+            let anchor = legacy_caps.map(|(caps_x, _)| caps_x).unwrap_or(right);
+            let tray_left = anchor
+                .saturating_sub(tray_width.min(i32::MAX as u32) as i32)
+                .saturating_sub(tray_gap);
+            right = right.min(tray_left.saturating_sub(tray_gap).max(0));
+        }
+
+        if self.config.dynamic_center_module && self.config.systray_centered {
+            let active_tray =
+                if self.config.show_systray && !self.config.systray_after_caps_lock_active() {
+                    tray_width
+                } else {
+                    0
+                };
+            let tray_gap = if active_tray > 1 {
+                self.bar.scaled_px(self.config.systray_network_gap)
+            } else {
+                0
+            };
+            if center_caps {
+                self.bar.center_module_layout_with_caps(
+                    left,
+                    right,
+                    monitor.bar_width,
+                    &self.clock_text,
+                    active_tray,
+                    tray_gap,
+                    self.bar.caps_icon_size(),
+                    self.bar.scaled_px(self.config.systray_network_gap),
+                )
+            } else {
+                self.bar.center_module_layout(
+                    left,
+                    right,
+                    monitor.bar_width,
+                    &self.clock_text,
+                    active_tray,
+                    tray_gap,
+                )
+            }
+        } else {
+            let span = self.bar.clock_span(monitor.bar_width, &self.clock_text)?;
+            let span_right = span.0.saturating_add(span.1.min(i32::MAX as u32) as i32);
+            if span.0 < left || span_right > right {
+                return None;
+            }
+            Some(CenterModuleLayout {
+                caps_span: None,
+                clock_span: span,
+                tray_clock_right: Some(self.bar.clock_text_right_for_span(span)),
+            })
+        }
+    }
+
+    /// Left edge of the status text area: where right-aligned bar content ends.
+    pub(crate) fn status_x(&self, mon_idx: usize) -> Option<i32> {
+        let full = self.monitors.get(mon_idx)?.bar_width;
+        let tray = self.systray_width_for(mon_idx).min(full);
+        let is_selected = mon_idx == self.focused_monitor;
+        let reserved = if is_selected {
+            self.status_width(mon_idx).min(full)
+        } else {
+            0
+        };
+        let gap = if reserved > 0 {
+            self.bar.scaled_px(self.config.status_gap).min(full) as i32
+        } else {
+            0
+        };
+        // After-Caps, clock-following, and legacy before-status tray layouts
+        // overlay the full-width bar. Only the legacy far-right mode shortens it.
+        let width = if self.config.systray_after_caps_lock_active()
+            || self.config.systray_centered
+            || self.config.systray_before_network
+        {
+            full
+        } else {
+            full.saturating_sub(tray)
+        };
+        Some(width as i32 - reserved as i32 - gap)
+    }
+
+    /// Box `(x, width)` of the first status label for `kind` on monitor
+    /// `mon_idx`. `None` when the cluster has no such label (for example no
+    /// battery on a desktop).
+    pub fn status_label_span(&self, mon_idx: usize, kind: StatusIcon) -> Option<(i32, u32)> {
+        let span = self.network_span(mon_idx)?;
+        let index = self
+            .network_text
+            .split_whitespace()
+            .position(|label| status_label_kind(label) == Some(kind))?;
+        self.bar.status_label_span(span, &self.network_text, index)
+    }
+
+    /// The status label under bar x coordinate `x` on monitor `mon_idx`.
+    pub fn status_label_at(&self, mon_idx: usize, x: i32) -> Option<StatusIcon> {
+        let span = self.network_span(mon_idx)?;
+        let index = self
+            .bar
+            .status_label_index_at(span, &self.network_text, x)?;
+        self.network_text
+            .split_whitespace()
+            .nth(index)
+            .and_then(status_label_kind)
+    }
+
+    /// Read the root window name, falling back to a fixed label.
+    pub(crate) fn read_status_text(&self) -> String {
+        let wm_name = self
+            .atoms
+            .get_text_opt(&self.conn, self.root, self.atoms.wm_name);
+        let net_wm_name = self
+            .atoms
+            .get_text_opt(&self.conn, self.root, self.atoms.net_wm_name);
+        // No built-in "dwm-rs <version>" label: with nothing set on the root
+        // window the right-hand status area stays empty.
+        let external = resolve_status_text(wm_name.as_deref(), net_wm_name.as_deref());
+        let legacy_modules = if self.system_text.starts_with("@dwm-modules-v1\n") {
+            ""
+        } else {
+            self.system_text.as_str()
+        };
+        match (external.is_empty(), legacy_modules.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => external,
+            (true, false) => legacy_modules.to_owned(),
+            (false, false) => format!("{external}  |  {legacy_modules}"),
+        }
+    }
+
+    /// Root-name change (`xsetroot -name`): redraw only when the text really
+    /// differs, since status scripts often rewrite it on a timer.
+    pub fn update_status_if_changed(&mut self) {
+        let text = self.read_status_text();
+        if self.monitors.iter().all(|m| m.status_text == text) {
+            return;
+        }
+        self.apply_status_text(text);
+    }
+
+    /// Minute tick: re-read the local time and redraw only when it changed.
+    pub fn update_clock(&mut self) {
+        // The ticker property arrives once a second; urgent tags blink on
+        // that cadence, so redraw while any client is urgent even when the
+        // clock text itself has not changed.
+        self.urgent_blink = !self.urgent_blink;
+        let text = crate::clock::clock_text(self.caps_lock);
+        let changed = text != self.clock_text;
+        if changed {
+            self.clock_text = text;
+            self.refresh_systray().ok();
+        }
+        if changed || self.clients.iter().any(|(_, c)| c.is_urgent) {
+            self.draw_all_bars();
+        }
+    }
+
+    /// XKB state notification: refresh the clock label only when Caps Lock flips.
+    pub fn set_caps_lock_from_mods(&mut self, locked_mods: u16) {
+        self.set_caps_lock(locked_mods & LOCK != 0);
+    }
+
+    /// Fallback for servers without XKB state notifications: use the modifier
+    /// bits carried by a keyboard event.
+    ///
+    /// This must not query the server. `XkbStateNotify` is subscribed at startup
+    /// and is authoritative for the Caps key itself, so the event's own bit is
+    /// enough here; asking XKB cost a synchronous round trip on every key press
+    /// and every key release.
+    pub fn update_caps_lock_from_event(&mut self, event_state: u16) {
+        self.set_caps_lock(event_state & LOCK != 0);
+    }
+
+    pub(crate) fn set_caps_lock(&mut self, caps: bool) {
+        if caps == self.caps_lock {
+            return;
+        }
+        self.caps_lock = caps;
+        self.clock_text = crate::clock::clock_text(caps);
+        self.refresh_systray().ok();
+        self.draw_all_bars();
+    }
+
+    /// Refresh built-in system modules after the ticker publishes a snapshot.
+    pub fn update_system_status(&mut self) {
+        let text = self
+            .atoms
+            .get_text_opt(&self.conn, self.root, self.atoms.system_status)
+            .unwrap_or_default();
+        if text == self.system_text {
+            return;
+        }
+        self.system_modules = decode_modules(&text).unwrap_or_default();
+        self.system_text = text;
+        self.update_status();
+    }
+
+    /// The ticker thread published a new network label on the root window.
+    pub fn update_network(&mut self) {
+        let text = self
+            .atoms
+            .get_text_opt(&self.conn, self.root, self.atoms.network_status)
+            .unwrap_or_default();
+        if text == self.network_text {
+            // A previous tray manager may still own the selection for a short
+            // time while the old WM connection is being torn down by exec.
+            // The ticker heartbeat gives us another chance to acquire it.
+            if self.systray.as_ref().is_some_and(|tray| tray.failed) {
+                self.refresh_systray().ok();
+            }
+            return;
+        }
+        self.network_text = text;
+        self.refresh_systray().ok();
+        self.draw_all_bars();
+    }
+
+    pub fn update_status(&mut self) {
+        let text = self.read_status_text();
+        self.apply_status_text(text);
+    }
+
+    pub(crate) fn apply_status_text(&mut self, text: String) {
+        for mon in &mut self.monitors {
+            mon.status_text = text.clone();
+        }
+        self.refresh_systray().ok();
+        self.draw_all_bars();
+    }
+}
