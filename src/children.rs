@@ -81,14 +81,21 @@ pub fn parse_stat(stat: &str) -> Option<(u32, u32)> {
 }
 
 /// Return the PIDs of all direct children of `parent`, including zombies.
-/// Used once at startup after an in-place `exec` restart.
+/// Used once at startup after an in-place `exec` restart. Entries that
+/// vanish mid-scan (process exited) are counted at debug level; other
+/// read/parse failures are logged per entry so a restricted /proc setup
+/// does not silently lose inherited children.
 pub fn children_of(parent: u32) -> Vec<u32> {
     let Ok(dir) = fs::read_dir("/proc") else {
+        tracing::warn!("could not list /proc to adopt inherited children");
         return Vec::new();
     };
 
     let mut children = Vec::new();
     let mut stat = String::with_capacity(256);
+    let mut vanished = 0u32;
+    let mut unreadable = 0u32;
+    let mut malformed = 0u32;
     for entry in dir.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -97,24 +104,46 @@ pub fn children_of(parent: u32) -> Vec<u32> {
         if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
-        if read_stat(&entry.path(), &mut stat).is_none() {
-            continue;
+        match read_stat(&entry.path(), &mut stat) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                vanished += 1;
+                continue;
+            }
+            Err(error) => {
+                unreadable += 1;
+                tracing::warn!(entry = %entry.path().display(), %error, "could not read process stat during inheritance scan");
+                continue;
+            }
         }
-        if let Some((pid, ppid)) = parse_stat(&stat) {
-            if ppid == parent && pid != parent {
-                children.push(pid);
+        match parse_stat(&stat) {
+            Some((pid, ppid)) => {
+                if ppid == parent && pid != parent {
+                    children.push(pid);
+                }
+            }
+            None => {
+                malformed += 1;
+                tracing::warn!(entry = %entry.path().display(), "could not parse process stat during inheritance scan");
             }
         }
     }
+    tracing::debug!(
+        matched = children.len(),
+        vanished,
+        unreadable,
+        malformed,
+        "inheritance scan of /proc complete"
+    );
     children.sort_unstable();
     children
 }
 
-fn read_stat(path: &std::path::Path, buffer: &mut String) -> Option<()> {
+fn read_stat(path: &std::path::Path, buffer: &mut String) -> io::Result<()> {
     buffer.clear();
-    let mut file = fs::File::open(path.join("stat")).ok()?;
-    file.read_to_string(buffer).ok()?;
-    Some(())
+    let mut file = fs::File::open(path.join("stat"))?;
+    file.read_to_string(buffer)?;
+    Ok(())
 }
 
 fn reaper_client() -> io::Result<ReaperClient> {
@@ -222,6 +251,7 @@ pub fn reap(child: Child) {
 /// Wait for an inherited child PID after an in-place `exec` restart.
 fn register_inherited(client: &ReaperClient, pid: u32) -> io::Result<()> {
     if pid_from_u32(pid).is_none() {
+        tracing::debug!(pid, "skipping inherited child with out-of-range pid");
         return Ok(());
     }
     client.register(pid, open_pidfd(pid))
