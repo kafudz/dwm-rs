@@ -44,18 +44,18 @@ impl Wm {
             None => (self.status_width(self.focused_monitor), None, None, None),
         };
         if let Some(tray) = self.systray.as_mut() {
-            tray.refresh(
-                &self.conn,
-                &self.monitors,
-                self.focused_monitor,
-                self.config,
-                self.bar.height,
-                self.bar.font.cap_center_y(self.bar.height),
+            tray.refresh(crate::systray::TrayRefresh {
+                conn: &self.conn,
+                monitors: &self.monitors,
+                focused: self.focused_monitor,
+                config: self.config,
+                bar_height: self.bar.height,
+                text_center_y: self.bar.font.cap_center_y(self.bar.height),
                 status_width,
                 controls_left,
                 caps_right,
                 clock_text_right,
-            )?;
+            })?;
         }
         Ok(())
     }

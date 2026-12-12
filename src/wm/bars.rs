@@ -61,29 +61,28 @@ impl Wm {
             .filter(|(idx, _)| *idx == mon_idx)
             .map(|(_, anchor)| anchor);
         let conn = &self.conn;
-        let atoms = &self.atoms;
+        let _atoms = &self.atoms;
         let bar = &self.bar;
         let config = self.config;
         let mon = &self.monitors[mon_idx];
-        let _ = bar.draw(
+        let _ = bar.draw(crate::bar::BarDraw {
             conn,
-            atoms,
-            mon,
+            monitor: mon,
             config,
             occupied,
             urgent,
-            self.hide_vacant_tags,
-            self.urgent_blink,
+            hide_vacant: self.hide_vacant_tags,
+            urgent_visible: self.urgent_blink,
             focused_tags,
             systray_width,
             status_width,
-            &self.system_modules,
+            modules: &self.system_modules,
             is_selected,
-            &self.clock_text,
-            &self.network_text,
+            clock_text: &self.clock_text,
+            network_text: &self.network_text,
             network_span,
             active_popup,
-        );
+        });
         // Do not raise the bar here: restacking it on every redraw generates
         // events that trigger another redraw. The bar is stacked once when it
         // is created and kept below floating windows by `restack()`.
@@ -394,14 +393,16 @@ impl Wm {
             };
             if center_caps {
                 self.bar.center_module_layout_with_caps(
-                    left,
-                    right,
-                    monitor.bar_width,
+                    crate::bar::CenterCapsInput {
+                        left,
+                        right,
+                        full_width: monitor.bar_width,
+                        tray_width: active_tray,
+                        tray_gap,
+                        caps_width: self.bar.caps_icon_size(),
+                        caps_gap: self.bar.scaled_px(self.config.systray_network_gap),
+                    },
                     &self.clock_text,
-                    active_tray,
-                    tray_gap,
-                    self.bar.caps_icon_size(),
-                    self.bar.scaled_px(self.config.systray_network_gap),
                 )
             } else {
                 self.bar.center_module_layout(

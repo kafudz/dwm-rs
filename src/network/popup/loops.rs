@@ -3,23 +3,41 @@
 use super::*;
 use crate::util::clamp_u16;
 
-#[allow(clippy::too_many_arguments)]
+/// Everything `popup_loop` needs beyond the surface and its window.
+pub(super) struct PopupLoopArgs<'a> {
+    pub(super) map: &'a KeyMap,
+    pub(super) m: &'a Metrics,
+    pub(super) mode: PopupMode,
+    pub(super) lines: &'a [Line],
+    pub(super) access_points: &'a [AccessPoint],
+    pub(super) devices: Option<&'a [Device]>,
+    pub(super) panel: &'a mut Panel,
+    pub(super) watch: Option<WorkspaceWatch>,
+    pub(super) refresh_check: Option<&'a dyn Fn() -> bool>,
+}
+
 pub(super) fn popup_loop(
-    conn: &RustConnection,
-    gc: Gcontext,
+    surface: PopupSurface,
     window: Window,
-    font: &FontSet,
-    map: &KeyMap,
-    m: &Metrics,
-    mode: PopupMode,
-    lines: &[Line],
-    access_points: &[AccessPoint],
-    devices: Option<&[Device]>,
-    panel: &mut Panel,
-    root_depth: u8,
-    mut watch: Option<WorkspaceWatch>,
-    refresh_check: Option<&dyn Fn() -> bool>,
+    args: PopupLoopArgs,
 ) -> Result<Option<PopupAction>> {
+    let PopupSurface {
+        conn,
+        gc,
+        font,
+        root_depth,
+    } = surface;
+    let PopupLoopArgs {
+        map,
+        m,
+        mode,
+        lines,
+        access_points,
+        devices,
+        panel,
+        mut watch,
+        refresh_check,
+    } = args;
     let (tx0, tx1) = track_bounds(m);
     let icon_edge = (ui_px(PAD) + ui_px(ICON_COL)) as i32;
     let mut dragging: Option<Target> = None;
@@ -28,15 +46,17 @@ pub(super) fn popup_loop(
     let mut last_bt_poll = Instant::now();
     loop {
         draw(
-            conn,
-            gc,
+            PopupSurface {
+                conn,
+                gc,
+                font,
+                root_depth,
+            },
             window,
-            font,
             m,
             lines,
             *panel,
             pending_power,
-            root_depth,
         )?;
         conn.flush()?;
         let event = if refresh_check.is_some() {
@@ -273,26 +293,31 @@ impl Drop for SecretText {
 }
 
 pub(super) fn prompt_loop(
-    conn: &RustConnection,
-    gc: Gcontext,
+    surface: PopupSurface,
     window: Window,
-    font: &FontSet,
     map: &KeyMap,
     layout: &PromptLayout,
     ssid: &str,
-    root_depth: u8,
 ) -> Result<Option<SecretText>> {
+    let PopupSurface {
+        conn,
+        gc,
+        font,
+        root_depth,
+    } = surface;
     let mut text = SecretText::new();
     loop {
         draw_prompt(
-            conn,
-            gc,
+            PopupSurface {
+                conn,
+                gc,
+                font,
+                root_depth,
+            },
             window,
-            font,
             layout,
             ssid,
             text.as_str(),
-            root_depth,
         )?;
         conn.flush()?;
         match conn.wait_for_event()? {
@@ -361,17 +386,20 @@ pub(super) fn prompt_loop(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn prompt_wifi_password(
-    conn: &RustConnection,
+    surface: PopupSurface,
     screen: &Screen,
-    gc: Gcontext,
-    font: &FontSet,
     map: &KeyMap,
     area: Rect,
     invocation: &CalendarInvocation,
     ssid: &str,
 ) -> Result<Option<SecretText>> {
+    let PopupSurface {
+        conn,
+        gc,
+        font,
+        root_depth: _,
+    } = surface;
     let (screen_w, screen_h) = (
         u32::from(screen.width_in_pixels),
         u32::from(screen.height_in_pixels),
@@ -399,14 +427,16 @@ pub(super) fn prompt_wifi_password(
             EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
         )?;
         prompt_loop(
-            conn,
-            gc,
+            PopupSurface {
+                conn,
+                gc,
+                font,
+                root_depth: screen.root_depth,
+            },
             window,
-            font,
             map,
             &layout,
             ssid,
-            screen.root_depth,
         )
     };
     let _ = conn.destroy_window(window);
@@ -583,518 +613,6 @@ pub(super) fn stop_scan(scan: &mut Option<Child>) {
         let _ = child.kill();
         let _ = child.wait();
     }
-}
-
-pub fn parse_cli(args: &[String]) -> Option<Result<(PopupMode, CalendarInvocation)>> {
-    let mode = match args.first().map(String::as_str)? {
-        "--network" => PopupMode::Network,
-        "--volume" => PopupMode::Volume,
-        "--system" => PopupMode::System,
-        _ => return None,
-    };
-    Some(parse_args(&args[1..]).map(|invocation| (mode, invocation)))
-}
-
-/// Everything the status popups read from the system in one pass.
-type PopupData = (
-    Option<Vec<Device>>,
-    Vec<AccessPoint>,
-    Panel,
-    Vec<Output>,
-    Option<BtState>,
-);
-
-pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
-    exit_when_orphaned();
-    let read_data: Arc<dyn Fn() -> PopupData + Send + Sync> = Arc::new(move || {
-        let want_network = mode == PopupMode::Network;
-        let want_volume = mode == PopupMode::Volume;
-        let want_brightness = mode == PopupMode::System;
-        let want_battery = mode == PopupMode::System;
-        let (devices, wifi_enabled, mut aps, vol, mic, bright, battery, outputs, bt) =
-            thread::scope(|scope| {
-                let devices_task = scope.spawn(move || {
-                    if !want_network {
-                        return None;
-                    }
-                    nmcli(&[
-                        "-t",
-                        "-f",
-                        "DEVICE,TYPE,STATE,CONNECTION",
-                        "device",
-                        "status",
-                    ])
-                    .map(|text| parse_devices(&text))
-                });
-                let wifi_task = scope.spawn(move || {
-                    if want_network {
-                        read_wifi_enabled()
-                    } else {
-                        None
-                    }
-                });
-                let aps_task = scope.spawn(move || {
-                    if !want_network {
-                        return Vec::new();
-                    }
-                    nmcli(&[
-                        "-t",
-                        "-f",
-                        "IN-USE,SSID,SIGNAL,SECURITY",
-                        "device",
-                        "wifi",
-                        "list",
-                        "--rescan",
-                        "no",
-                    ])
-                    .map(|text| parse_access_points(&text))
-                    .unwrap_or_default()
-                });
-                let volume_task =
-                    scope.spawn(move || if want_volume { read_volume() } else { None });
-                let microphone_task =
-                    scope.spawn(move || if want_volume { read_microphone() } else { None });
-                let brightness_task = scope.spawn(move || {
-                    if want_brightness {
-                        read_brightness()
-                    } else {
-                        None
-                    }
-                });
-                let battery_task =
-                    scope.spawn(move || if want_battery { read_battery() } else { None });
-                let bluetooth_task = scope.spawn(move || {
-                    if want_network {
-                        bluetooth::read_state()
-                    } else {
-                        None
-                    }
-                });
-                let outputs_task = scope.spawn(move || {
-                    if want_volume {
-                        read_outputs()
-                    } else {
-                        Vec::new()
-                    }
-                });
-
-                (
-                    devices_task.join().ok().flatten(),
-                    wifi_task.join().ok().flatten(),
-                    aps_task.join().unwrap_or_default(),
-                    volume_task.join().ok().flatten(),
-                    microphone_task.join().ok().flatten(),
-                    brightness_task.join().ok().flatten(),
-                    battery_task.join().ok().flatten(),
-                    outputs_task.join().unwrap_or_default(),
-                    bluetooth_task.join().ok().flatten(),
-                )
-            });
-        if wifi_enabled == Some(false) {
-            aps.clear();
-        }
-        let panel = Panel {
-            vol,
-            mic,
-            bright,
-            battery,
-            wifi_enabled,
-        };
-        (devices, aps, panel, outputs, bt)
-    });
-    // Start the (sometimes slow) helper queries while the X connection and
-    // font are being prepared. The popup window is mapped before joining this
-    // thread, so a slow `nmcli`/`pactl` never hides the popup.
-    let data_thread = {
-        let read_data = Arc::clone(&read_data);
-        thread::Builder::new()
-            .name("dwm-rs-popup-data".into())
-            .spawn(move || read_data())
-            .ok()
-    };
-    let (conn, screen_num) = RustConnection::connect(None)?;
-    let screen = conn
-        .setup()
-        .roots
-        .get(screen_num)
-        .cloned()
-        .ok_or_else(|| anyhow!("X screen {screen_num} missing from connection setup"))?;
-    let (screen_w, screen_h) = (
-        u32::from(screen.width_in_pixels),
-        u32::from(screen.height_in_pixels),
-    );
-    let area = invocation
-        .geometry
-        .unwrap_or_else(|| Rect::new(0, 0, screen_w, screen_h));
-
-    let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(ui_font_px(FONT_PX)))?;
-    let available_width = area.w.saturating_sub(ui_px(EDGE_GAP).saturating_mul(2));
-    // Show a small placeholder immediately. The real content replaces it as
-    // soon as the background data read finishes.
-    let mut lines = vec![line(Kind::Dim, "", "Loading...")];
-    let mut m = Metrics::new(&font, &lines, available_width);
-    let (x, y) = popup_origin(
-        area,
-        invocation.bottom,
-        invocation.anchor_center,
-        &m,
-        screen_w,
-        screen_h,
-    );
-
-    let gc = conn.generate_id()?;
-    conn.create_gc(gc, screen.root, &CreateGCAux::new())?;
-
-    let window = conn.generate_id()?;
-    conn.create_window(
-        screen.root_depth,
-        window,
-        screen.root,
-        x,
-        y,
-        clamp_u16(m.width as i64),
-        clamp_u16(m.height as i64),
-        0,
-        WindowClass::INPUT_OUTPUT,
-        screen.root_visual,
-        &CreateWindowAux::new()
-            .background_pixel(DEFAULT_CONFIG.colors.norm_bg)
-            .override_redirect(1)
-            .event_mask(
-                EventMask::EXPOSURE
-                    | EventMask::KEY_PRESS
-                    | EventMask::BUTTON_PRESS
-                    | EventMask::BUTTON_RELEASE
-                    | EventMask::BUTTON1_MOTION
-                    | EventMask::STRUCTURE_NOTIFY,
-            ),
-    )?;
-    conn.change_property(
-        PropMode::REPLACE,
-        window,
-        AtomEnum::WM_CLASS,
-        AtomEnum::STRING,
-        8,
-        NET_WM_CLASS.len() as u32,
-        NET_WM_CLASS,
-    )?;
-    conn.change_property(
-        PropMode::REPLACE,
-        window,
-        AtomEnum::WM_NAME,
-        AtomEnum::STRING,
-        8,
-        NET_TITLE.len() as u32,
-        NET_TITLE,
-    )?;
-    conn.map_window(window)?;
-    conn.configure_window(
-        window,
-        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-    )?;
-    conn.flush()?;
-
-    // The window is visible now. If the helper thread is still running, paint
-    // the placeholder so the user gets immediate feedback instead of a blank
-    // box while `nmcli` or `pactl` finishes.
-    if data_thread
-        .as_ref()
-        .is_some_and(|handle| !handle.is_finished())
-    {
-        let placeholder = Panel {
-            vol: None,
-            mic: None,
-            bright: None,
-            battery: None,
-            wifi_enabled: None,
-        };
-        draw(
-            &conn,
-            gc,
-            window,
-            &font,
-            &m,
-            &lines,
-            placeholder,
-            None,
-            screen.root_depth,
-        )?;
-        conn.flush()?;
-    }
-
-    let (mut devices, mut aps, mut panel, mut outputs, mut bt_state) = match data_thread {
-        Some(handle) => handle.join().unwrap_or_else(|_| read_data()),
-        None => read_data(),
-    };
-    if mode == PopupMode::Network && panel.wifi_enabled == Some(true) {
-        start_wifi_rescan();
-    }
-    let bt_pending = bluetooth::Pending::default();
-    let mut bt_scan: Option<Child> = None;
-    lines = build_popup(
-        mode,
-        devices.as_deref(),
-        &aps,
-        panel,
-        &outputs,
-        bt_state.as_ref(),
-        None,
-    );
-    m = Metrics::new(&font, &lines, available_width);
-    let (x, y) = popup_origin(
-        area,
-        invocation.bottom,
-        invocation.anchor_center,
-        &m,
-        screen_w,
-        screen_h,
-    );
-    conn.configure_window(
-        window,
-        &ConfigureWindowAux::new()
-            .x(i32::from(x))
-            .y(i32::from(y))
-            .width(m.width.min(u32::from(u16::MAX)))
-            .height(m.height.min(u32::from(u16::MAX)))
-            .stack_mode(StackMode::ABOVE),
-    )?;
-    conn.flush()?;
-
-    // Input that arrived while the placeholder was visible was aimed at a
-    // window without its real content. Drop it instead of applying it to the
-    // buttons/rows that are about to appear under the pointer.
-    for _ in 0..64 {
-        if conn.poll_for_event()?.is_none() {
-            break;
-        }
-    }
-
-    let map = keymap(&conn)?;
-    let session = PopupSession::acquire(
-        &conn,
-        window,
-        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON1_MOTION,
-    )?;
-    let result = loop {
-        let watch = WorkspaceWatch::new(&conn, screen.root);
-        let changed = || {
-            let (d, a, p, o, b) = read_data();
-            let pending = bluetooth::pending_op(&bt_pending);
-            build_popup(mode, d.as_deref(), &a, p, &o, b.as_ref(), pending.as_ref()) != lines
-        };
-        let outcome = popup_loop(
-            &conn,
-            gc,
-            window,
-            &font,
-            &map,
-            &m,
-            mode,
-            &lines,
-            &aps,
-            devices.as_deref(),
-            &mut panel,
-            screen.root_depth,
-            watch,
-            (mode == PopupMode::Network).then_some(&changed as &dyn Fn() -> bool),
-        );
-        // Everything below keeps the popup open and redraws the same window.
-        let rebuild = matches!(
-            &outcome,
-            Ok(Some(
-                PopupAction::ToggleWifi(_)
-                    | PopupAction::Refresh
-                    | PopupAction::BluetoothToggle(_)
-                    | PopupAction::BluetoothScan
-                    | PopupAction::BluetoothDevice(_)
-                    | PopupAction::BluetoothForget(_)
-            ))
-        );
-        if rebuild {
-            if let Ok(Some(action)) = &outcome {
-                match action {
-                    PopupAction::ToggleWifi(enabled) => {
-                        if let Err(err) = run_wifi_toggle(*enabled) {
-                            report_action_error("Wi-Fi", err);
-                        }
-                        if *enabled {
-                            start_wifi_rescan();
-                            thread::sleep(WIFI_TOGGLE_SETTLE);
-                        }
-                    }
-                    PopupAction::BluetoothToggle(on) => {
-                        stop_scan(&mut bt_scan);
-                        if let Err(err) = bluetooth::set_power(*on) {
-                            report_action_error("Bluetooth", err);
-                        }
-                    }
-                    PopupAction::BluetoothScan => {
-                        stop_scan(&mut bt_scan);
-                        bt_scan = bluetooth::start_scan().ok();
-                    }
-                    PopupAction::BluetoothForget(addr) => {
-                        if let Err(err) = bluetooth::forget(addr) {
-                            report_action_error("Forget device", err);
-                        }
-                    }
-                    PopupAction::BluetoothDevice(addr) => {
-                        let device = bt_state
-                            .as_ref()
-                            .and_then(|s| s.devices.iter().find(|d| d.addr == *addr))
-                            .cloned();
-                        if let Some(device) = device {
-                            // Connecting while a scan runs is unreliable on
-                            // many adapters, so the scan stops first.
-                            stop_scan(&mut bt_scan);
-                            let addr = addr.clone();
-                            if device.connected {
-                                bluetooth::spawn_op(
-                                    &bt_pending,
-                                    addr,
-                                    "Disconnecting...",
-                                    "Bluetooth disconnect",
-                                    bluetooth::disconnect,
-                                );
-                            } else if device.paired {
-                                bluetooth::spawn_op(
-                                    &bt_pending,
-                                    addr,
-                                    "Connecting...",
-                                    "Bluetooth connect",
-                                    bluetooth::connect,
-                                );
-                            } else {
-                                bluetooth::spawn_op(
-                                    &bt_pending,
-                                    addr,
-                                    "Pairing...",
-                                    "Bluetooth pairing",
-                                    bluetooth::pair_and_connect,
-                                );
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            (devices, aps, panel, outputs, bt_state) = read_data();
-            let pending = bluetooth::pending_op(&bt_pending);
-            lines = build_popup(
-                mode,
-                devices.as_deref(),
-                &aps,
-                panel,
-                &outputs,
-                bt_state.as_ref(),
-                pending.as_ref(),
-            );
-            m = Metrics::new(&font, &lines, available_width);
-            let (x, y) = popup_origin(
-                area,
-                invocation.bottom,
-                invocation.anchor_center,
-                &m,
-                screen_w,
-                screen_h,
-            );
-            conn.configure_window(
-                window,
-                &ConfigureWindowAux::new()
-                    .x(i32::from(x))
-                    .y(i32::from(y))
-                    .width(m.width.min(u32::from(u16::MAX)))
-                    .height(m.height.min(u32::from(u16::MAX))),
-            )?;
-            continue;
-        }
-        break outcome;
-    };
-    drop(session);
-    stop_scan(&mut bt_scan);
-
-    match result? {
-        Some(PopupAction::EditConnections) => {
-            match Command::new(DEFAULT_CONFIG.connection_editor)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(child) => reap_in_background(child),
-                Err(err) => report_action_error(
-                    "Edit connections",
-                    anyhow!(
-                        "could not start {}: {err}",
-                        DEFAULT_CONFIG.connection_editor
-                    ),
-                ),
-            }
-        }
-        Some(PopupAction::ConnectWifi(ssid)) => {
-            let _ = conn.destroy_window(window);
-            let _ = conn.flush();
-            match try_wifi_connect(&ssid) {
-                Ok(true) => {}
-                Ok(false) => {
-                    let secured = aps.iter().any(|ap| {
-                        ap.ssid == ssid && !(ap.security.is_empty() || ap.security == "--")
-                    });
-                    if secured {
-                        match prompt_wifi_password(
-                            &conn,
-                            &screen,
-                            gc,
-                            &font,
-                            &map,
-                            area,
-                            &invocation,
-                            &ssid,
-                        ) {
-                            Ok(Some(password)) => {
-                                if let Err(err) = connect_with_password(&ssid, password.as_bytes())
-                                {
-                                    report_action_error("Connect to Wi-Fi", err);
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(err) => report_action_error("Connect to Wi-Fi", err),
-                        }
-                    } else {
-                        report_action_error(
-                            "Connect to Wi-Fi",
-                            anyhow!("could not connect to {ssid}"),
-                        );
-                    }
-                }
-                Err(err) => report_action_error("Connect to Wi-Fi", err),
-            }
-        }
-        Some(PopupAction::DisconnectWifi { device, ssid }) => {
-            if let Err(err) = run_wifi_disconnect(device.as_deref(), &ssid) {
-                report_action_error("Disconnect Wi-Fi", err);
-            }
-        }
-        Some(PopupAction::Power(action)) => {
-            if let Err(err) = run_power(action) {
-                report_action_error(action.label(), err);
-            }
-        }
-        Some(PopupAction::SetOutput(id)) => {
-            if let Err(err) = run_set_output(&id) {
-                report_action_error("Audio output", err);
-            }
-        }
-        Some(
-            PopupAction::BluetoothToggle(_)
-            | PopupAction::BluetoothScan
-            | PopupAction::BluetoothDevice(_)
-            | PopupAction::BluetoothForget(_)
-            | PopupAction::Refresh
-            | PopupAction::ToggleWifi(_),
-        )
-        | None => {}
-    }
-    Ok(())
 }
 
 #[cfg(test)]

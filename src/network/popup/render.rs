@@ -247,11 +247,8 @@ pub(super) fn popup_origin(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_track(
-    pixels: &mut [u32],
-    w: u32,
-    h: u32,
+    canvas: Canvas,
     (x0, x1): (i32, i32),
     mid: i32,
     percent: u32,
@@ -259,22 +256,35 @@ pub(super) fn draw_track(
     empty: u32,
     knob: Option<u32>,
 ) {
+    let Canvas { buf: pixels, w, h } = canvas;
     let len = (x1 - x0).max(1);
     let thickness = ui_px(TRACK_THICKNESS);
     let track_top = mid.saturating_sub((thickness / 2) as i32);
-    FontSet::fill_rect(pixels, w, h, x0, track_top, len as u32, thickness, empty);
+    FontSet::fill_rect(
+        Canvas::new(pixels, w, h),
+        x0,
+        track_top,
+        len as u32,
+        thickness,
+        empty,
+    );
     let end = x0 + (i64::from(len) * i64::from(percent.min(100)) / 100) as i32;
     let filled = (end - x0).max(0) as u32;
     if filled > 0 {
-        FontSet::fill_rect(pixels, w, h, x0, track_top, filled, thickness, fill);
+        FontSet::fill_rect(
+            Canvas::new(pixels, w, h),
+            x0,
+            track_top,
+            filled,
+            thickness,
+            fill,
+        );
     }
     if let Some(color) = knob {
         let handle_h = ui_px(SLIDER_HANDLE_HEIGHT);
         let handle_top = mid.saturating_sub((handle_h / 2) as i32);
         FontSet::fill_rect(
-            pixels,
-            w,
-            h,
+            Canvas::new(pixels, w, h),
             end,
             handle_top,
             SLIDER_HANDLE_WIDTH,
@@ -322,41 +332,42 @@ pub(super) fn power_action_at(
 /// A rounded box with an outline: `edge` colour `thickness` pixels wide around
 /// a `face` fill. `outside` is the colour behind the box, which shows through
 /// the cut corners.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_bordered_box(
-    pixels: &mut [u32],
-    w: u32,
-    h: u32,
-    (x, y, bw, bh): (i32, i32, u32, u32),
+    canvas: Canvas,
+    rect: Rect,
     thickness: u32,
     face: u32,
     edge: u32,
     outside: u32,
 ) {
-    FontSet::fill_rect(pixels, w, h, x, y, bw, bh, edge);
+    let Canvas { buf: pixels, w, h } = canvas;
+    let Rect { x, y, w: bw, h: bh } = rect;
+    FontSet::fill_rect(Canvas::new(pixels, w, h), x, y, bw, bh, edge);
     let t = thickness.min(bw / 2).min(bh / 2);
     if bw > 2 * t && bh > 2 * t {
         let (ix, iy) = (x + t as i32, y + t as i32);
         let (iw, ih) = (bw - 2 * t, bh - 2 * t);
-        FontSet::fill_rect(pixels, w, h, ix, iy, iw, ih, face);
+        FontSet::fill_rect(Canvas::new(pixels, w, h), ix, iy, iw, ih, face);
         // The inner corners fade into the outline instead of the background.
-        round_corners(pixels, w, h, ix, iy, iw, ih, edge);
+        round_corners(Canvas::new(pixels, w, h), Rect::new(ix, iy, iw, ih), edge);
     }
-    round_corners(pixels, w, h, x, y, bw, bh, outside);
+    round_corners(Canvas::new(pixels, w, h), Rect::new(x, y, bw, bh), outside);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
-    conn: &RustConnection,
-    gc: Gcontext,
+    surface: PopupSurface,
     window: Window,
-    font: &FontSet,
     m: &Metrics,
     lines: &[Line],
     panel: Panel,
     pending_power: Option<Power>,
-    root_depth: u8,
 ) -> Result<()> {
+    let PopupSurface {
+        conn,
+        gc,
+        font,
+        root_depth,
+    } = surface;
     let pad = ui_px(PAD);
     let section_gap = ui_px(SECTION_GAP);
     let icon_col = ui_px(ICON_COL);
@@ -381,10 +392,24 @@ pub(super) fn draw(
     let (w, h) = (m.width, m.height);
 
     let mut pixels = vec![bg; w as usize * h as usize];
-    FontSet::fill_rect(&mut pixels, w, h, 0, 0, w, 1, border);
-    FontSet::fill_rect(&mut pixels, w, h, 0, h as i32 - 1, w, 1, border);
-    FontSet::fill_rect(&mut pixels, w, h, 0, 0, 1, h, border);
-    FontSet::fill_rect(&mut pixels, w, h, w as i32 - 1, 0, 1, h, border);
+    FontSet::fill_rect(Canvas::new(&mut pixels, w, h), 0, 0, w, 1, border);
+    FontSet::fill_rect(
+        Canvas::new(&mut pixels, w, h),
+        0,
+        h as i32 - 1,
+        w,
+        1,
+        border,
+    );
+    FontSet::fill_rect(Canvas::new(&mut pixels, w, h), 0, 0, 1, h, border);
+    FontSet::fill_rect(
+        Canvas::new(&mut pixels, w, h),
+        w as i32 - 1,
+        0,
+        1,
+        h,
+        border,
+    );
 
     let text_x = (pad + icon_col) as i32;
     let right_edge = (w - pad) as i32;
@@ -416,7 +441,14 @@ pub(super) fn draw(
         };
         if i > 0 && is_section_start(l.kind) {
             let sep_y = top - (section_gap as i32 / 2);
-            FontSet::fill_rect(&mut pixels, w, h, pad as i32, sep_y, w - 2 * pad, 1, rule);
+            FontSet::fill_rect(
+                Canvas::new(&mut pixels, w, h),
+                pad as i32,
+                sep_y,
+                w - 2 * pad,
+                1,
+                rule,
+            );
         }
 
         let track = match l.kind {
@@ -463,9 +495,7 @@ pub(super) fn draw(
             let knob = knob.then_some(colors.sel_fg);
             let track_mid = track_center(l.kind, mid);
             draw_track(
-                &mut pixels,
-                w,
-                h,
+                Canvas::new(&mut pixels, w, h),
                 bounds,
                 track_mid,
                 percent,
@@ -490,10 +520,8 @@ pub(super) fn draw(
                 };
                 let button_edge = if active { DANGER } else { control_edge };
                 draw_bordered_box(
-                    &mut pixels,
-                    w,
-                    h,
-                    (bx, by, bw, bh),
+                    Canvas::new(&mut pixels, w, h),
+                    Rect::new(bx, by, bw, bh),
                     edge_px,
                     button_bg,
                     button_edge,
@@ -507,24 +535,24 @@ pub(super) fn draw(
                 let start = bx + (bw.saturating_sub(total) / 2) as i32;
                 let ty = by + (bh.saturating_sub(font.height) / 2) as i32;
                 font.draw_text_at(
-                    &mut pixels,
-                    w,
-                    h,
-                    start,
-                    ty,
-                    icon_w + 2,
-                    0,
+                    Canvas::new(&mut pixels, w, h),
+                    TextPlacement {
+                        x: start,
+                        y: ty,
+                        width: icon_w + 2,
+                        lpad: 0,
+                    },
                     action.icon(),
                     fg,
                 );
                 font.draw_text_at(
-                    &mut pixels,
-                    w,
-                    h,
-                    start + icon_w as i32 + pbtn_text_gap as i32,
-                    ty,
-                    label_w + 2,
-                    0,
+                    Canvas::new(&mut pixels, w, h),
+                    TextPlacement {
+                        x: start + icon_w as i32 + pbtn_text_gap as i32,
+                        y: ty,
+                        width: label_w + 2,
+                        lpad: 0,
+                    },
                     label,
                     fg,
                 );
@@ -539,8 +567,12 @@ pub(super) fn draw(
             let row_w = w - 2 * (pad / 2);
             let rh = row_h.saturating_sub(2);
             let rx = (pad / 2) as i32;
-            FontSet::fill_rect(&mut pixels, w, h, rx, top, row_w, rh, accent);
-            round_corners(&mut pixels, w, h, rx, top, row_w, rh, bg);
+            FontSet::fill_rect(Canvas::new(&mut pixels, w, h), rx, top, row_w, rh, accent);
+            round_corners(
+                Canvas::new(&mut pixels, w, h),
+                Rect::new(rx, top, row_w, rh),
+                bg,
+            );
         } else if matches!(
             l.kind,
             Kind::Action
@@ -554,21 +586,20 @@ pub(super) fn draw(
             let rh = row_h.saturating_sub(6);
             let rx = (pad / 2) as i32;
             let ry = top + 3;
-            FontSet::fill_rect(&mut pixels, w, h, rx, ry, row_w, rh, action_bg);
-            round_corners(&mut pixels, w, h, rx, ry, row_w, rh, bg);
+            FontSet::fill_rect(Canvas::new(&mut pixels, w, h), rx, ry, row_w, rh, action_bg);
+            round_corners(
+                Canvas::new(&mut pixels, w, h),
+                Rect::new(rx, ry, row_w, rh),
+                bg,
+            );
         }
         let y = top + (row_h.saturating_sub(font.height) / 2) as i32 - 1;
         let icon = live_icon(l, &panel);
         if let Some(glyph) = icon.chars().next() {
             let icon_y = top + (row_h.saturating_sub(popup_icon_sz) / 2) as i32;
             font.draw_icon_fitted(
-                &mut pixels,
-                w,
-                h,
-                pad as i32,
-                icon_y,
-                popup_icon_sz,
-                popup_icon_sz,
+                Canvas::new(&mut pixels, w, h),
+                Rect::new(pad as i32, icon_y, popup_icon_sz, popup_icon_sz),
                 glyph,
                 fg,
             );
@@ -610,10 +641,8 @@ pub(super) fn draw(
             };
             let switch_edge = if on { bright_fill } else { control_edge };
             draw_bordered_box(
-                &mut pixels,
-                w,
-                h,
-                (sx, sy, switch_w, switch_h),
+                Canvas::new(&mut pixels, w, h),
+                Rect::new(sx, sy, switch_w, switch_h),
                 edge_px,
                 track,
                 switch_edge,
@@ -627,9 +656,7 @@ pub(super) fn draw(
                 sx + inset as i32
             };
             FontSet::fill_rect(
-                &mut pixels,
-                w,
-                h,
+                Canvas::new(&mut pixels, w, h),
                 kx,
                 sy + inset as i32,
                 knob,
@@ -640,13 +667,13 @@ pub(super) fn draw(
         let reserved = if is_switch { switch_w + detail_gap } else { 0 };
         let text_w = (right_edge - x - reserved as i32).max(0) as u32;
         font.draw_text_at(
-            &mut pixels,
-            w,
-            h,
-            x,
-            y,
-            text_w.saturating_sub(detail_w),
-            0,
+            Canvas::new(&mut pixels, w, h),
+            TextPlacement {
+                x,
+                y,
+                width: text_w.saturating_sub(detail_w),
+                lpad: 0,
+            },
             &text,
             fg,
         );
@@ -661,13 +688,13 @@ pub(super) fn draw(
                 dim
             };
             font.draw_text_at(
-                &mut pixels,
-                w,
-                h,
-                right_edge - dw as i32,
-                y,
-                dw,
-                0,
+                Canvas::new(&mut pixels, w, h),
+                TextPlacement {
+                    x: right_edge - dw as i32,
+                    y,
+                    width: dw,
+                    lpad: 0,
+                },
                 &detail,
                 detail_fg,
             );
@@ -750,17 +777,19 @@ pub(super) fn masked(text: &str, capacity: usize) -> String {
     "\u{2022}".repeat(text.chars().count().min(capacity))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_prompt(
-    conn: &RustConnection,
-    gc: Gcontext,
+    surface: PopupSurface,
     window: Window,
-    font: &FontSet,
     layout: &PromptLayout,
     ssid: &str,
     text: &str,
-    root_depth: u8,
 ) -> Result<()> {
+    let PopupSurface {
+        conn,
+        gc,
+        font,
+        root_depth,
+    } = surface;
     let pad = ui_px(PAD);
     let icon_col = ui_px(ICON_COL);
     let field_pad = ui_px(FIELD_PAD);
@@ -776,10 +805,24 @@ pub(super) fn draw_prompt(
     let (w, h) = (layout.width, layout.height);
 
     let mut pixels = vec![bg; w as usize * h as usize];
-    FontSet::fill_rect(&mut pixels, w, h, 0, 0, w, 1, border);
-    FontSet::fill_rect(&mut pixels, w, h, 0, h as i32 - 1, w, 1, border);
-    FontSet::fill_rect(&mut pixels, w, h, 0, 0, 1, h, border);
-    FontSet::fill_rect(&mut pixels, w, h, w as i32 - 1, 0, 1, h, border);
+    FontSet::fill_rect(Canvas::new(&mut pixels, w, h), 0, 0, w, 1, border);
+    FontSet::fill_rect(
+        Canvas::new(&mut pixels, w, h),
+        0,
+        h as i32 - 1,
+        w,
+        1,
+        border,
+    );
+    FontSet::fill_rect(Canvas::new(&mut pixels, w, h), 0, 0, 1, h, border);
+    FontSet::fill_rect(
+        Canvas::new(&mut pixels, w, h),
+        w as i32 - 1,
+        0,
+        1,
+        h,
+        border,
+    );
 
     let text_y = |top: i32| top + (layout.row_h.saturating_sub(font.height) / 2) as i32 - 1;
     let text_x = (pad + icon_col) as i32;
@@ -787,24 +830,19 @@ pub(super) fn draw_prompt(
     let top = layout.row_top(0);
     let icon_y = top + (layout.row_h.saturating_sub(popup_icon_sz) / 2) as i32;
     font.draw_icon_fitted(
-        &mut pixels,
-        w,
-        h,
-        pad as i32,
-        icon_y,
-        popup_icon_sz,
-        popup_icon_sz,
+        Canvas::new(&mut pixels, w, h),
+        Rect::new(pad as i32, icon_y, popup_icon_sz, popup_icon_sz),
         ICON_LOCK.chars().next().unwrap_or(' '),
         colors.sel_fg,
     );
     font.draw_text_at(
-        &mut pixels,
-        w,
-        h,
-        text_x,
-        text_y(top),
-        (w - pad).saturating_sub(text_x as u32),
-        0,
+        Canvas::new(&mut pixels, w, h),
+        TextPlacement {
+            x: text_x,
+            y: text_y(top),
+            width: (w - pad).saturating_sub(text_x as u32),
+            lpad: 0,
+        },
         &format!("Connect to {ssid}"),
         colors.sel_fg,
     );
@@ -812,9 +850,7 @@ pub(super) fn draw_prompt(
     let top = layout.row_top(1);
     let field_w = w - 2 * pad;
     FontSet::fill_rect(
-        &mut pixels,
-        w,
-        h,
+        Canvas::new(&mut pixels, w, h),
         pad as i32,
         top,
         field_w,
@@ -822,9 +858,7 @@ pub(super) fn draw_prompt(
         accent,
     );
     FontSet::fill_rect(
-        &mut pixels,
-        w,
-        h,
+        Canvas::new(&mut pixels, w, h),
         pad as i32 + 1,
         top + 1,
         field_w - 2,
@@ -838,35 +872,33 @@ pub(super) fn draw_prompt(
     let field_x = (pad + field_pad) as i32;
     let caret_x = if text.is_empty() {
         font.draw_text_at(
-            &mut pixels,
-            w,
-            h,
-            field_x + 4,
-            text_y(top),
-            inner_w,
-            0,
+            Canvas::new(&mut pixels, w, h),
+            TextPlacement {
+                x: field_x + 4,
+                y: text_y(top),
+                width: inner_w,
+                lpad: 0,
+            },
             "Password",
             dim,
         );
         field_x
     } else {
         font.draw_text_at(
-            &mut pixels,
-            w,
-            h,
-            field_x,
-            text_y(top),
-            inner_w,
-            0,
+            Canvas::new(&mut pixels, w, h),
+            TextPlacement {
+                x: field_x,
+                y: text_y(top),
+                width: inner_w,
+                lpad: 0,
+            },
             &shown,
             colors.sel_fg,
         );
         field_x + font.text_width(&shown) as i32 + 1
     };
     FontSet::fill_rect(
-        &mut pixels,
-        w,
-        h,
+        Canvas::new(&mut pixels, w, h),
         caret_x,
         top + 4,
         1,
@@ -876,13 +908,13 @@ pub(super) fn draw_prompt(
 
     let top = layout.row_top(2);
     font.draw_text_at(
-        &mut pixels,
-        w,
-        h,
-        pad as i32,
-        text_y(top),
-        w - 2 * pad,
-        0,
+        Canvas::new(&mut pixels, w, h),
+        TextPlacement {
+            x: pad as i32,
+            y: text_y(top),
+            width: w - 2 * pad,
+            lpad: 0,
+        },
         "Enter to connect \u{b7} Esc to cancel",
         dim,
     );
@@ -899,11 +931,32 @@ pub(super) fn draw_prompt(
         } else {
             ("Cancel", action_bg, colors.norm_fg)
         };
-        FontSet::fill_rect(&mut pixels, w, h, bx, top, bw, layout.row_h, face);
-        round_corners(&mut pixels, w, h, bx, top, bw, layout.row_h, bg);
+        FontSet::fill_rect(
+            Canvas::new(&mut pixels, w, h),
+            bx,
+            top,
+            bw,
+            layout.row_h,
+            face,
+        );
+        round_corners(
+            Canvas::new(&mut pixels, w, h),
+            Rect::new(bx, top, bw, layout.row_h),
+            bg,
+        );
         let tw = font.text_width(label);
         let tx = bx + (bw.saturating_sub(tw) / 2) as i32;
-        font.draw_text_at(&mut pixels, w, h, tx, text_y(top), tw + 2, 0, label, fg);
+        font.draw_text_at(
+            Canvas::new(&mut pixels, w, h),
+            TextPlacement {
+                x: tx,
+                y: text_y(top),
+                width: tw + 2,
+                lpad: 0,
+            },
+            label,
+            fg,
+        );
     }
 
     let mut image = Image::allocate_native(

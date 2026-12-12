@@ -27,7 +27,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::bar::write_pixels;
 use crate::clock::{clock_text, date_output, CLOCK_ICON};
 use crate::config::DEFAULT_CONFIG;
-use crate::font::{FontSet, POPUP_ICON_SIZE};
+use crate::font::{Canvas, FontSet, TextPlacement, POPUP_ICON_SIZE};
 use crate::keys::KeyMap;
 use crate::menu::{
     exit_when_orphaned, keymap, mix, parse_rect, relay_click_to_wm, PopupSession, WorkspaceWatch,
@@ -351,36 +351,71 @@ fn popup_origin(
 
 // ---------------------------------------------------------------- drawing
 
-fn centered(
-    font: &FontSet,
-    pixels: &mut [u32],
-    m: &Metrics,
-    cx: i32,
-    cw: u32,
-    top: i32,
-    h: u32,
-    text: &str,
-    fg: u32,
-) {
+/// Everything `draw` needs besides the calendar state it renders.
+struct CalendarDraw<'a> {
+    conn: &'a RustConnection,
+    gc: Gcontext,
+    window: Window,
+    image: &'a mut Option<Image<'static>>,
+    pixels: &'a mut Vec<u32>,
+    font: &'a FontSet,
+    m: &'a Metrics,
+    view: View,
+    today: (i32, u32, u32),
+    clock_line: &'a str,
+    root_depth: u8,
+}
+
+/// Everything `calendar_loop` needs besides the month it shows.
+struct CalendarLoopCtx<'a> {
+    conn: &'a RustConnection,
+    gc: Gcontext,
+    window: Window,
+    font: &'a FontSet,
+    map: &'a KeyMap,
+    m: &'a Metrics,
+    root_depth: u8,
+    watch: Option<WorkspaceWatch>,
+}
+
+fn centered(font: &FontSet, canvas: Canvas, m: &Metrics, cell: Rect, text: &str, fg: u32) {
+    let Canvas { buf: pixels, .. } = canvas;
+    let Rect {
+        x: cx,
+        y: top,
+        w: cw,
+        h,
+    } = cell;
     let tw = font.text_width(text);
     let x = cx + (cw.saturating_sub(tw) / 2) as i32;
     let y = top + (h.saturating_sub(font.height) / 2) as i32;
-    font.draw_text_at(pixels, m.width, m.height, x, y, tw + 2, 0, text, fg);
+    font.draw_text_at(
+        Canvas::new(pixels, m.width, m.height),
+        TextPlacement {
+            x,
+            y,
+            width: tw + 2,
+            lpad: 0,
+        },
+        text,
+        fg,
+    );
 }
 
-fn draw(
-    conn: &RustConnection,
-    gc: Gcontext,
-    window: Window,
-    image: &mut Option<Image<'static>>,
-    pixels: &mut Vec<u32>,
-    font: &FontSet,
-    m: &Metrics,
-    view: View,
-    today: (i32, u32, u32),
-    clock_line: &str,
-    root_depth: u8,
-) -> Result<()> {
+fn draw(ctx: CalendarDraw) -> Result<()> {
+    let CalendarDraw {
+        conn,
+        gc,
+        window,
+        image,
+        pixels,
+        font,
+        m,
+        view,
+        today,
+        clock_line,
+        root_depth,
+    } = ctx;
     let colors = DEFAULT_CONFIG.colors;
     let bg = colors.norm_bg & 0x00ff_ffff;
     let dim = mix(bg, colors.norm_fg, 0.55);
@@ -391,10 +426,10 @@ fn draw(
 
     pixels.clear();
     pixels.resize(w as usize * h as usize, bg);
-    FontSet::fill_rect(pixels, w, h, 0, 0, w, 1, border);
-    FontSet::fill_rect(pixels, w, h, 0, h as i32 - 1, w, 1, border);
-    FontSet::fill_rect(pixels, w, h, 0, 0, 1, h, border);
-    FontSet::fill_rect(pixels, w, h, w as i32 - 1, 0, 1, h, border);
+    FontSet::fill_rect(Canvas::new(pixels, w, h), 0, 0, w, 1, border);
+    FontSet::fill_rect(Canvas::new(pixels, w, h), 0, h as i32 - 1, w, 1, border);
+    FontSet::fill_rect(Canvas::new(pixels, w, h), 0, 0, 1, h, border);
+    FontSet::fill_rect(Canvas::new(pixels, w, h), w as i32 - 1, 0, 1, h, border);
 
     // Clock block: current time, with the full date underneath.
     let clock_top = PAD as i32;
@@ -403,63 +438,59 @@ fn draw(
     let line2_y = line1_y + font.height as i32;
     let icon_y = clock_top + (m.clock_h.saturating_sub(POPUP_ICON_SIZE) / 2) as i32;
     font.draw_icon_fitted(
-        pixels,
-        w,
-        h,
-        PAD as i32,
-        icon_y,
-        POPUP_ICON_SIZE,
-        POPUP_ICON_SIZE,
+        Canvas::new(pixels, w, h),
+        Rect::new(PAD as i32, icon_y, POPUP_ICON_SIZE, POPUP_ICON_SIZE),
         CLOCK_ICON.chars().next().unwrap_or(' '),
         accent,
     );
     let clock_w = ((w - PAD) as i32 - clock_text_x).max(0) as u32;
     font.draw_text_at(
-        pixels,
-        w,
-        h,
-        clock_text_x,
-        line1_y,
-        clock_w,
-        0,
+        Canvas::new(pixels, w, h),
+        TextPlacement {
+            x: clock_text_x,
+            y: line1_y,
+            width: clock_w,
+            lpad: 0,
+        },
         clock_line,
         colors.sel_fg,
     );
     font.draw_text_at(
-        pixels,
-        w,
-        h,
-        clock_text_x,
-        line2_y,
-        clock_w,
-        0,
+        Canvas::new(pixels, w, h),
+        TextPlacement {
+            x: clock_text_x,
+            y: line2_y,
+            width: clock_w,
+            lpad: 0,
+        },
         &date_line(today),
         dim,
     );
     let clock_sep = (PAD + m.clock_h + CLOCK_GAP / 2) as i32;
-    FontSet::fill_rect(pixels, w, h, PAD as i32, clock_sep, w - 2 * PAD, 1, rule);
+    FontSet::fill_rect(
+        Canvas::new(pixels, w, h),
+        PAD as i32,
+        clock_sep,
+        w - 2 * PAD,
+        1,
+        rule,
+    );
 
     // Header: previous, "Month Year", next.
     let top = m.header_top as i32;
     centered(
         font,
-        pixels,
+        Canvas::new(pixels, m.width, m.height),
         m,
-        PAD as i32,
-        CELL_W,
-        top,
-        m.header_h,
+        Rect::new(PAD as i32, top, CELL_W, m.header_h),
         "<",
         colors.norm_fg,
     );
     centered(
         font,
-        pixels,
+        Canvas::new(pixels, m.width, m.height),
         m,
-        (w - PAD - CELL_W) as i32,
-        CELL_W,
-        top,
-        m.header_h,
+        Rect::new((w - PAD - CELL_W) as i32, top, CELL_W, m.header_h),
         ">",
         colors.norm_fg,
     );
@@ -470,12 +501,14 @@ fn draw(
     );
     centered(
         font,
-        pixels,
+        Canvas::new(pixels, m.width, m.height),
         m,
-        (PAD + CELL_W) as i32,
-        w - 2 * (PAD + CELL_W),
-        top,
-        m.header_h,
+        Rect::new(
+            (PAD + CELL_W) as i32,
+            top,
+            w - 2 * (PAD + CELL_W),
+            m.header_h,
+        ),
         &title,
         colors.sel_fg,
     );
@@ -484,7 +517,14 @@ fn draw(
     let row0 = top + m.header_h as i32;
     for (col, label) in WEEKDAYS.iter().enumerate() {
         let cx = (PAD + col as u32 * CELL_W) as i32;
-        centered(font, pixels, m, cx, CELL_W, row0, m.cell_h, label, dim);
+        centered(
+            font,
+            Canvas::new(pixels, m.width, m.height),
+            m,
+            Rect::new(cx, row0, CELL_W, m.cell_h),
+            label,
+            dim,
+        );
     }
 
     // Day grid.
@@ -499,9 +539,7 @@ fn draw(
         let is_today = is_today_month && day == today.2;
         let fg = if is_today {
             FontSet::fill_rect(
-                pixels,
-                w,
-                h,
+                Canvas::new(pixels, w, h),
                 cx + 2,
                 cy + 1,
                 CELL_W - 4,
@@ -517,12 +555,9 @@ fn draw(
         };
         centered(
             font,
-            pixels,
+            Canvas::new(pixels, m.width, m.height),
             m,
-            cx,
-            CELL_W,
-            cy,
-            m.cell_h,
+            Rect::new(cx, cy, CELL_W, m.cell_h),
             &day.to_string(),
             fg,
         );
@@ -549,16 +584,17 @@ fn draw(
 
 // ------------------------------------------------------------- event loop
 
-fn calendar_loop(
-    conn: &RustConnection,
-    gc: Gcontext,
-    window: Window,
-    font: &FontSet,
-    map: &KeyMap,
-    m: &Metrics,
-    root_depth: u8,
-    mut watch: Option<WorkspaceWatch>,
-) -> Result<()> {
+fn calendar_loop(ctx: CalendarLoopCtx) -> Result<()> {
+    let CalendarLoopCtx {
+        conn,
+        gc,
+        window,
+        font,
+        map,
+        m,
+        root_depth,
+        mut watch,
+    } = ctx;
     let today = today();
     let home = View {
         year: today.0,
@@ -570,19 +606,19 @@ fn calendar_loop(
 
     loop {
         let shown_clock = clock_text(false);
-        draw(
+        draw(CalendarDraw {
             conn,
             gc,
             window,
-            &mut image,
-            &mut pixels,
+            image: &mut image,
+            pixels: &mut pixels,
             font,
             m,
             view,
             today,
-            &shown_clock,
+            clock_line: &shown_clock,
             root_depth,
-        )?;
+        })?;
         conn.flush()?;
 
         // Poll X11 events, waking once a second to refresh the clock line
@@ -732,7 +768,16 @@ pub fn run(invocation: CalendarInvocation) -> Result<()> {
             window,
             EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
         )?;
-        calendar_loop(&conn, gc, window, &font, &map, &m, screen.root_depth, watch)
+        calendar_loop(CalendarLoopCtx {
+            conn: &conn,
+            gc,
+            window,
+            font: &font,
+            map: &map,
+            m: &m,
+            root_depth: screen.root_depth,
+            watch,
+        })
     };
     result
 }

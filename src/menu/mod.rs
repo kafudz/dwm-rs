@@ -35,7 +35,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::bar::write_pixels;
 use crate::config::{DEFAULT_CONFIG, DEFAULT_TERMINAL};
-use crate::font::FontSet;
+use crate::font::{Canvas, FontSet, TextPlacement};
 use crate::keys::{KeyMap, MenuMode, CLEANMASK, CONTROL, LOCK, MOD4, SHIFT};
 use crate::present;
 use crate::util::Rect;
@@ -400,50 +400,60 @@ fn field_height(font: &FontSet) -> u32 {
     font.height + FIELD_PAD_Y * 2
 }
 
-pub(crate) fn round_corners(
-    pixels: &mut [u32],
-    img_w: u32,
-    img_h: u32,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-    under: u32,
-) {
-    if w < 6 || h < 6 {
-        return;
-    }
-    let (right, bottom) = (x + w as i32 - 1, y + h as i32 - 1);
-    let cuts = [(0, 0), (1, 0), (0, 1)];
-    for (dx, dy) in cuts {
-        for (px, py) in [
-            (x + dx, y + dy),
-            (right - dx, y + dy),
-            (x + dx, bottom - dy),
-            (right - dx, bottom - dy),
-        ] {
-            FontSet::fill_rect(pixels, img_w, img_h, px, py, 1, 1, under);
-        }
-    }
-}
+pub(crate) use crate::font::round_corners;
 
-#[allow(clippy::too_many_arguments)]
-fn draw(
-    conn: &RustConnection,
+/// Everything `draw` needs besides itself.
+struct MenuDrawCtx<'a> {
+    conn: &'a RustConnection,
     gc: Gcontext,
     window: Window,
-    image: &mut Option<Image<'static>>,
-    pixels: &mut Vec<u32>,
-    state: &MenuState,
-    apps: &[DesktopApp],
-    prompt: &str,
-    font: &FontSet,
+    image: &'a mut Option<Image<'static>>,
+    pixels: &'a mut Vec<u32>,
+    state: &'a MenuState,
+    apps: &'a [DesktopApp],
+    prompt: &'a str,
+    font: &'a FontSet,
     width: u32,
     height: u32,
     root_depth: u8,
     input_h: u32,
     row_h: u32,
-) -> Result<()> {
+}
+
+/// Everything `menu_loop` needs besides the applications it lists.
+struct MenuLoopCtx<'a> {
+    conn: &'a RustConnection,
+    gc: Gcontext,
+    window: Window,
+    apps: &'a [DesktopApp],
+    prompt: &'a str,
+    font: &'a FontSet,
+    map: &'a KeyMap,
+    width: u32,
+    height: u32,
+    root_depth: u8,
+    input_h: u32,
+    row_h: u32,
+    max_height: u32,
+}
+
+fn draw(ctx: MenuDrawCtx) -> Result<()> {
+    let MenuDrawCtx {
+        conn,
+        gc,
+        window,
+        image,
+        pixels,
+        state,
+        apps,
+        prompt,
+        font,
+        width,
+        height,
+        root_depth,
+        input_h,
+        row_h,
+    } = ctx;
     let colors = DEFAULT_CONFIG.colors;
     let bg = colors.norm_bg & 0x00ff_ffff;
     let dim = mix(bg, colors.norm_fg, 0.55);
@@ -454,22 +464,18 @@ fn draw(
     pixels.clear();
     pixels.resize(width as usize * height as usize, bg);
 
-    FontSet::fill_rect(pixels, width, height, 0, 0, width, 1, border);
+    FontSet::fill_rect(Canvas::new(pixels, width, height), 0, 0, width, 1, border);
     FontSet::fill_rect(
-        pixels,
-        width,
-        height,
+        Canvas::new(pixels, width, height),
         0,
         height as i32 - 1,
         width,
         1,
         border,
     );
-    FontSet::fill_rect(pixels, width, height, 0, 0, 1, height, border);
+    FontSet::fill_rect(Canvas::new(pixels, width, height), 0, 0, 1, height, border);
     FontSet::fill_rect(
-        pixels,
-        width,
-        height,
+        Canvas::new(pixels, width, height),
         width as i32 - 1,
         0,
         1,
@@ -480,28 +486,54 @@ fn draw(
     let pad = OUTER_PAD as i32;
     let field_w = width.saturating_sub(OUTER_PAD * 2);
     let field_h = field_height(font);
-    FontSet::fill_rect(pixels, width, height, pad, pad, field_w, field_h, field_bg);
-    FontSet::fill_rect(pixels, width, height, pad, pad, 3, field_h, accent);
-    round_corners(pixels, width, height, pad, pad, field_w, field_h, bg);
+    FontSet::fill_rect(
+        Canvas::new(pixels, width, height),
+        pad,
+        pad,
+        field_w,
+        field_h,
+        field_bg,
+    );
+    FontSet::fill_rect(
+        Canvas::new(pixels, width, height),
+        pad,
+        pad,
+        3,
+        field_h,
+        accent,
+    );
+    round_corners(
+        Canvas::new(pixels, width, height),
+        Rect::new(pad, pad, field_w, field_h),
+        bg,
+    );
 
     let text_y = pad + FIELD_PAD_Y as i32;
     let prompt_x = pad + TEXT_INSET as i32;
     let prompt_width = font.text_width(prompt);
     font.draw_text_at(
-        pixels, width, height, prompt_x, text_y, field_w, 0, prompt, dim,
+        Canvas::new(pixels, width, height),
+        TextPlacement {
+            x: prompt_x,
+            y: text_y,
+            width: field_w,
+            lpad: 0,
+        },
+        prompt,
+        dim,
     );
 
     let count = state.ranked.len().to_string();
     let count_width = font.text_width(&count);
     let count_x = pad + field_w as i32 - TEXT_INSET as i32 - count_width as i32;
     font.draw_text_at(
-        pixels,
-        width,
-        height,
-        count_x,
-        text_y,
-        count_width + 2,
-        0,
+        Canvas::new(pixels, width, height),
+        TextPlacement {
+            x: count_x,
+            y: text_y,
+            width: count_width + 2,
+            lpad: 0,
+        },
         &count,
         dim,
     );
@@ -509,13 +541,13 @@ fn draw(
     let query_x = prompt_x + prompt_width as i32 + 4;
     let query_width = (count_x - 12 - query_x).max(0) as u32;
     font.draw_text_at(
-        pixels,
-        width,
-        height,
-        query_x,
-        text_y,
-        query_width,
-        0,
+        Canvas::new(pixels, width, height),
+        TextPlacement {
+            x: query_x,
+            y: text_y,
+            width: query_width,
+            lpad: 0,
+        },
         &state.query,
         colors.sel_fg,
     );
@@ -523,9 +555,7 @@ fn draw(
     let caret_x = query_x + font.text_width(&state.prefix()) as i32;
     if caret_x < count_x - 8 {
         FontSet::fill_rect(
-            pixels,
-            width,
-            height,
+            Canvas::new(pixels, width, height),
             caret_x,
             text_y,
             2,
@@ -543,13 +573,13 @@ fn draw(
 
     if state.ranked.is_empty() {
         font.draw_text_at(
-            pixels,
-            width,
-            height,
-            row_text_x,
-            input_h as i32 + text_dy,
-            row_text_w,
-            0,
+            Canvas::new(pixels, width, height),
+            TextPlacement {
+                x: row_text_x,
+                y: input_h as i32 + text_dy,
+                width: row_text_w,
+                lpad: 0,
+            },
             "No matching entries",
             dim,
         );
@@ -570,17 +600,28 @@ fn draw(
             colors.norm_fg
         };
         if selected {
-            FontSet::fill_rect(pixels, width, height, pad, y, item_w, item_h, accent);
-            round_corners(pixels, width, height, pad, y, item_w, item_h, bg);
+            FontSet::fill_rect(
+                Canvas::new(pixels, width, height),
+                pad,
+                y,
+                item_w,
+                item_h,
+                accent,
+            );
+            round_corners(
+                Canvas::new(pixels, width, height),
+                Rect::new(pad, y, item_w, item_h),
+                bg,
+            );
         }
         font.draw_text_at(
-            pixels,
-            width,
-            height,
-            row_text_x,
-            y + text_dy,
-            row_text_w,
-            0,
+            Canvas::new(pixels, width, height),
+            TextPlacement {
+                x: row_text_x,
+                y: y + text_dy,
+                width: row_text_w,
+                lpad: 0,
+            },
             &apps[idx].name,
             fg,
         );
@@ -595,9 +636,7 @@ fn draw(
         let max_scroll = (total - visible_rows).max(1) as u32;
         let thumb_y = input_h as i32 + (travel * state.scroll as u32 / max_scroll) as i32;
         FontSet::fill_rect(
-            pixels,
-            width,
-            height,
+            Canvas::new(pixels, width, height),
             width as i32 - 6,
             thumb_y,
             3,
@@ -625,21 +664,22 @@ fn draw(
     Ok(())
 }
 
-fn menu_loop(
-    conn: &RustConnection,
-    gc: Gcontext,
-    window: Window,
-    apps: &[DesktopApp],
-    prompt: &str,
-    font: &FontSet,
-    map: &KeyMap,
-    width: u32,
-    height: u32,
-    root_depth: u8,
-    input_h: u32,
-    row_h: u32,
-    max_height: u32,
-) -> Result<()> {
+fn menu_loop(ctx: MenuLoopCtx) -> Result<()> {
+    let MenuLoopCtx {
+        conn,
+        gc,
+        window,
+        apps,
+        prompt,
+        font,
+        map,
+        width,
+        height,
+        root_depth,
+        input_h,
+        row_h,
+        max_height,
+    } = ctx;
     let mut state = MenuState::new(apps);
     let mut pixels = Vec::new();
     let mut image = None;
@@ -658,22 +698,22 @@ fn menu_loop(
         let visible_rows =
             (current_height.saturating_sub(input_h.saturating_add(LIST_PADDING)) / row_h) as usize;
 
-        draw(
+        draw(MenuDrawCtx {
             conn,
             gc,
             window,
-            &mut image,
-            &mut pixels,
-            &state,
+            image: &mut image,
+            pixels: &mut pixels,
+            state: &state,
             apps,
             prompt,
             font,
             width,
-            current_height,
+            height: current_height,
             root_depth,
             input_h,
             row_h,
-        )?;
+        })?;
         conn.flush()?;
 
         match conn.wait_for_event()? {
@@ -925,277 +965,25 @@ pub fn run(invocation: MenuInvocation) -> Result<()> {
             window,
             EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
         )?;
-        menu_loop(
-            &conn,
+        menu_loop(MenuLoopCtx {
+            conn: &conn,
             gc,
             window,
-            &apps,
-            invocation.mode.prompt(),
-            &font,
-            &map,
+            apps: &apps,
+            prompt: invocation.mode.prompt(),
+            font: &font,
+            map: &map,
             width,
-            initial_height,
-            screen.root_depth,
+            height: initial_height,
+            root_depth: screen.root_depth,
             input_h,
             row_h,
             max_height,
-        )
+        })
     };
     result
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn terminal_desktop_entries_use_st_rs() {
-        let command = vec!["top".to_owned(), "-b".to_owned()];
-        assert_eq!(
-            terminal_argv(&command),
-            vec![
-                "st-rs".to_owned(),
-                "-e".to_owned(),
-                "top".to_owned(),
-                "-b".to_owned()
-            ]
-        );
-    }
-
-    #[test]
-    fn parses_cli() {
-        let args = vec![
-            "--menu".to_owned(),
-            "apps".to_owned(),
-            "--geometry".to_owned(),
-            "10,20,400,500".to_owned(),
-            "--anchor-center".to_owned(),
-            "1234".to_owned(),
-        ];
-        let invocation = parse_cli(&args).unwrap().unwrap();
-        assert_eq!(invocation.mode, MenuMode::Apps);
-        assert_eq!(invocation.geometry, Some(Rect::new(10, 20, 400, 500)));
-        assert_eq!(invocation.anchor_center, Some(1234));
-        assert_eq!(
-            parse_cli(&["--commands".to_owned()]).unwrap().unwrap().mode,
-            MenuMode::Commands
-        );
-        assert!(parse_cli(&[
-            "--menu".to_owned(),
-            "apps".to_owned(),
-            "--anchor-center".to_owned(),
-        ])
-        .unwrap()
-        .is_err());
-        assert!(parse_cli(&["--wm".to_owned()]).is_none());
-    }
-
-    #[test]
-    fn parses_desktop_entry() {
-        let entry = r#"
-[Desktop Entry]
-Type=Application
-Name=Firefox
-Exec=firefox %u
-Keywords=web;browser;
-Terminal=false
-"#;
-        let app = parse_desktop_entry(entry).expect("valid desktop entry");
-        assert_eq!(app.name, "Firefox");
-        assert_eq!(app.exec, "firefox");
-        assert_eq!(app.argv, vec!["firefox"]);
-        assert!(app.search.contains("browser"));
-        assert!(!app.terminal);
-    }
-
-    #[test]
-    fn skips_hidden_non_app_and_try_exec_failures() {
-        let hidden = "[Desktop Entry]\nName=Hidden\nExec=hidden\nHidden=true\n";
-        assert!(parse_desktop_entry(hidden).is_none());
-        let missing =
-            "[Desktop Entry]\nName=Missing\nExec=missing\nTryExec=definitely-not-a-real-binary\n";
-        assert!(parse_desktop_entry(missing).is_none());
-        let panel = "[Desktop Entry]\nType=Application\nName=Panel\nExec=panel\nNoDisplay=true\n";
-        assert!(parse_desktop_entry(panel).is_none());
-    }
-
-    #[test]
-    fn expands_field_codes() {
-        assert_eq!(expand_exec("app %f %U %% %i"), "app %");
-        assert_eq!(expand_exec("env FOO=1 app"), "env FOO=1 app");
-    }
-
-    #[test]
-    fn splits_exec_without_a_shell() {
-        assert_eq!(
-            split_exec("app --title=\"My App\" \"two words\" plain\\ space don't"),
-            vec!["app", "--title=My App", "two words", "plain space", "don't"]
-        );
-    }
-
-    #[test]
-    fn parses_working_directory() {
-        let app = parse_desktop_entry(
-            "[Desktop Entry]\nType=Application\nName=Gamma\nExec=gamma\nWorkingDirectory=/tmp/work\n",
-        )
-        .expect("valid desktop entry");
-        assert_eq!(app.workdir, Some(PathBuf::from("/tmp/work")));
-    }
-
-    #[test]
-    fn loader_recurses_and_dedups_by_desktop_id() {
-        let base = std::env::temp_dir().join(format!("dwm-rs-menu-test-{}", std::process::id()));
-        let top = base.join("applications");
-        let sub = top.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        let write = |path: &Path, name: &str| {
-            std::fs::write(
-                path,
-                format!("[Desktop Entry]\nType=Application\nName={name}\nExec=run-{name}\n"),
-            )
-            .unwrap();
-        };
-        write(&top.join("same.desktop"), "Top");
-        write(&sub.join("same.desktop"), "Sub");
-        write(&top.join("other.desktop"), "Top");
-
-        let apps = load_apps_from_dirs(&[top]);
-        let _ = std::fs::remove_dir_all(&base);
-        assert_eq!(apps.iter().filter(|a| a.name == "Top").count(), 2);
-        assert_eq!(apps.iter().filter(|a| a.name == "Sub").count(), 1);
-        assert_eq!(apps.len(), 3);
-    }
-
-    #[test]
-    fn fuzzy_score_prefers_prefix_matches() {
-        let fir: Vec<char> = "fir".chars().collect();
-        let web: Vec<char> = "web".chars().collect();
-        let firefox: Vec<char> = "firefox web browser".chars().collect();
-
-        let prefix = fuzzy_score(&firefox, &fir).unwrap();
-        let middle = fuzzy_score(&firefox, &web).unwrap();
-        assert!(prefix > middle);
-
-        let zzz: Vec<char> = "zzz".chars().collect();
-        assert!(fuzzy_score(&firefox, &zzz).is_none());
-    }
-
-    #[test]
-    fn maps_only_real_text_keysyms() {
-        assert_eq!(keysym_to_char(0x0061), Some('a'));
-        assert_eq!(keysym_to_char(XK_KP_0 + 7), Some('7'));
-        assert_eq!(keysym_to_char(0x0101_f600), Some('😀'));
-        assert_eq!(keysym_to_char(XK_UP), None);
-    }
-
-    #[test]
-    fn empty_query_lists_everything_alphabetically() {
-        let apps = vec![
-            DesktopApp::new("zebra".into(), "z".into(), "zebra".into(), false),
-            DesktopApp::new("alpha".into(), "a".into(), "alpha".into(), false),
-        ];
-        let ranked = ranked_indices(&apps, &[]);
-        assert_eq!(ranked, vec![1, 0]);
-    }
-
-    #[test]
-    fn mix_blends_channels() {
-        assert_eq!(mix(0x00_0000, 0xff_ffff, 0.0), 0x00_0000);
-        assert_eq!(mix(0x00_0000, 0xff_ffff, 1.0), 0xff_ffff);
-        assert_eq!(mix(0x10_2030, 0x10_2030, 0.5), 0x10_2030);
-        assert_eq!(mix(0x00_0000, 0x64_c8_fa, 0.5), 0x32_64_7d);
-    }
-
-    #[test]
-    fn rounded_corners_only_touch_the_corners() {
-        let mut px = vec![1u32; 10 * 10];
-        round_corners(&mut px, 10, 10, 0, 0, 10, 10, 9);
-        assert_eq!(px[0], 9);
-        assert_eq!(px[9], 9);
-        assert_eq!(px[90], 9);
-        assert_eq!(px[99], 9);
-        assert_eq!(px[5 * 10 + 5], 1);
-    }
-
-    #[test]
-    fn names_sort_case_insensitively() {
-        let apps = vec![
-            DesktopApp::new("Zeta".into(), "z".into(), "zeta".into(), false),
-            DesktopApp::new("alpha".into(), "a".into(), "alpha".into(), false),
-            DesktopApp::new("Beta".into(), "b".into(), "beta".into(), false),
-        ];
-        assert_eq!(ranked_indices(&apps, &[]), vec![1, 2, 0]);
-    }
-
-    #[test]
-    fn menu_window_is_400_pixels_wide() {
-        let (x, y, width, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, None);
-        assert_eq!(width, 400);
-        assert_eq!(x, 760);
-        // The launcher popup is top-centred, with the established 80 px
-        // breathing room below the top edge / bar region.
-        assert_eq!(y, 110);
-
-        // On a monitor with a non-zero root origin, centring remains relative
-        // to that monitor rather than the full desktop's left edge.
-        let (second_x, second_y, _, _) =
-            menu_rect(Rect::new(1920, 0, 1280, 1024), 3200, 1080, None);
-        assert_eq!(second_x, 2360);
-        assert_eq!(second_y, 80);
-
-        let (anchored_x, _, _, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, Some(1000));
-        assert_eq!(anchored_x, 800);
-
-        let (left_x, _, _, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, Some(20));
-        let (right_x, _, _, _) = menu_rect(Rect::new(0, 30, 1920, 1050), 1920, 1080, Some(1910));
-        assert_eq!(left_x, 0);
-        assert_eq!(right_x, 1520);
-    }
-
-    #[test]
-    fn menu_height_tracks_result_count() {
-        let three = desired_height(3, 50, 40, 560);
-        let one = desired_height(1, 50, 40, 560);
-        let none = desired_height(0, 50, 40, 560);
-        let many = desired_height(100, 50, 40, 560);
-        assert_eq!(three, 50 + 4 + 3 * 40);
-        assert_eq!(one, 50 + 4 + 40);
-        assert_eq!(none, one);
-        assert_eq!(many, 560);
-        assert_eq!(desired_height(3, 50, 40, 70), 70);
-        assert!(one < three && three < many);
-    }
-
-    #[test]
-    fn prompt_text_edits_at_the_caret() {
-        let mut state = MenuState::new(&[]);
-        state.insert('f', &[], 1);
-        state.insert('i', &[], 1);
-        state.move_cursor(-1);
-        state.insert('r', &[], 1);
-        assert_eq!(state.query, "fri");
-        assert_eq!(state.prefix(), "fr");
-        state.backspace(&[], 1);
-        assert_eq!(state.query, "fi");
-        state.move_cursor(i32::MAX);
-        state.delete(&[], 1);
-        state.clear_before(&[], 1);
-        assert_eq!(state.query, "");
-    }
-
-    #[test]
-    fn prompt_edit_helpers_handle_words_and_tails() {
-        let mut state = MenuState::new(&[]);
-        for c in "alpha beta".chars() {
-            state.insert(c, &[], 1);
-        }
-        assert_eq!(state.query, "alpha beta");
-        state.delete_word_before(&[], 1);
-        assert_eq!(state.query, "alpha ");
-        state.clear_after(&[], 1);
-        assert_eq!(state.query, "alpha ");
-        state.move_cursor(i32::MIN);
-        state.clear_after(&[], 1);
-        assert_eq!(state.query, "");
-    }
-}
+#[path = "tests.rs"]
+mod tests;

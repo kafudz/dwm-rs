@@ -442,13 +442,24 @@ pub fn status_label_kind(label: &str) -> Option<StatusIcon> {
     }
 }
 
+/// X surface shared by every popup draw/loop entry point: the connection,
+/// its GC, the font and the root depth. The popup window itself is passed
+/// separately (the password prompt creates its window after this).
+pub(super) struct PopupSurface<'a> {
+    pub(super) conn: &'a RustConnection,
+    pub(super) gc: Gcontext,
+    pub(super) font: &'a FontSet,
+    pub(super) root_depth: u8,
+}
+
+mod cli;
 mod loops;
 mod render;
 
+pub use self::cli::{parse_cli, run};
 #[cfg(test)]
 pub(crate) use self::loops::bt_battery_is_low;
 use self::loops::build_bluetooth_lines;
-pub use self::loops::{parse_cli, run};
 #[cfg(test)]
 pub(crate) use self::render::draw_bordered_box;
 use self::render::*;

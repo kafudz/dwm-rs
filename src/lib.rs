@@ -8,7 +8,6 @@
 //! keybindings, colours, fonts, rules and layouts all live there.
 
 #![deny(unsafe_code)]
-#![allow(clippy::too_many_arguments)]
 // Narrowing casts audited with clippy::cast_possible_truncation: u16/i16
 // targets go through util::clamp_u16/clamp_i16; the remaining casts
 // (usize/u64/float → int) operate on lengths and coordinates bounded by

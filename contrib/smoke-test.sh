@@ -6,6 +6,8 @@
 set -u
 
 BIN=${1:-./target/release/dwm-rs}
+# Optional second argument: the tray-dock test client (examples/tray-client).
+TRAY_CLIENT=${2:-}
 if ! command -v Xvfb >/dev/null 2>&1; then
     echo "smoke: Xvfb not found, skipping"
     exit 0
@@ -25,7 +27,9 @@ Xvfb "$DISPLAY" -screen 0 1280x800x24 >/tmp/smoke-xvfb.log 2>&1 &
 XVFB_PID=$!
 WM_PID=""
 CLIENT_PID=""
+TRAY_PID=""
 cleanup() {
+    [ -n "$TRAY_PID" ] && kill "$TRAY_PID" 2>/dev/null
     [ -n "$CLIENT_PID" ] && kill "$CLIENT_PID" 2>/dev/null
     [ -n "$WM_PID" ] && kill "$WM_PID" 2>/dev/null
     kill "$XVFB_PID" 2>/dev/null
@@ -51,6 +55,13 @@ win() {
 
 # Bar window exists (full-width strip at the top of the tree).
 xwininfo -root -tree 2>/dev/null | grep -q '1280x' || fail "bar window missing"
+
+# RandR is queryable and the WM survives it (full hotplug paths are unit
+# tested; a mode change against Xvfb's fixed screen is not reliable here).
+if command -v xrandr >/dev/null 2>&1; then
+    xrandr >/dev/null 2>&1 || true
+    kill -0 "$WM_PID" 2>/dev/null || fail "WM died after RandR query"
+fi
 
 # Menu opens on Mod+P and closes on Escape.
 xdotool key --clearmodifiers alt+p
@@ -81,9 +92,51 @@ if command -v xterm >/dev/null 2>&1; then
     CLIENT_PID=$!
     sleep 2
     [ -n "$(win 'smokewin')" ] || fail "client window did not appear"
+    # Click-to-focus: clicking the client must make it the active window.
+    SMOKEWIN=$(win 'smokewin')
+    GEOM=$(xdotool getwindowgeometry "$SMOKEWIN" 2>/dev/null)
+    GX=$(printf '%s' "$GEOM" | sed -n 's/.*Position: \([0-9-]*\),.*/\1/p')
+    GY=$(printf '%s' "$GEOM" | sed -n 's/.*Position: [0-9-]*,\([0-9-]*\).*/\1/p')
+    GSIZE=$(printf '%s' "$GEOM" | sed -n 's/.*Geometry: \([0-9]*\)x\([0-9]*\).*/\1 \2/p')
+    GW=$(printf '%s' "$GSIZE" | cut -d' ' -f1)
+    GH=$(printf '%s' "$GSIZE" | cut -d' ' -f2)
+    if [ -n "$GX" ] && [ -n "$GY" ] && [ -n "$GW" ] && [ -n "$GH" ]; then
+        xdotool mousemove --sync $((GX + GW / 2)) $((GY + GH / 2)) click 1
+        sleep 1
+        ACTIVE=$(xprop -root _NET_ACTIVE_WINDOW 2>/dev/null | sed 's/.*# //')
+        [ "$ACTIVE" = "$(printf '0x%x' "$SMOKEWIN")" ] || fail "click did not focus smokewin (active=$ACTIVE)"
+    fi
+    # Keyboard focus cycling neither crashes nor hangs the WM.
+    xdotool key --clearmodifiers alt+j
+    sleep 0.5
+    xdotool key --clearmodifiers alt+k
+    sleep 0.5
+    kill -0 "$WM_PID" 2>/dev/null || fail "WM died during keyboard focus cycling"
     xdotool windowclose "$(win 'smokewin')" 2>/dev/null || true
     sleep 1
     CLIENT_PID=""
+fi
+
+# System tray: dock a fake icon, check the tray window sizes up with the
+# icon inside it, then undock by killing the client.
+if [ -n "$TRAY_CLIENT" ] && [ -x "$TRAY_CLIENT" ]; then
+    "$TRAY_CLIENT" >/tmp/smoke-tray.log 2>&1 &
+    TRAY_PID=$!
+    sleep 2
+    kill -0 "$TRAY_PID" 2>/dev/null || fail "tray client exited early (see /tmp/smoke-tray.log)"
+    TRAY_OWNER=$(sed -n 's/.*TRAY_OWNER=\(0x[0-9a-fA-F]*\).*/\1/p' /tmp/smoke-tray.log | head -n1)
+    ICON=$(sed -n 's/.*ICON=\(0x[0-9a-fA-F]*\).*/\1/p' /tmp/smoke-tray.log | head -n1)
+    [ -n "$TRAY_OWNER" ] && [ -n "$ICON" ] || fail "tray client did not report window ids"
+    TRAY_GEOM=$(xwininfo -id "$TRAY_OWNER" 2>/dev/null)
+    TRAY_W=$(printf '%s' "$TRAY_GEOM" | sed -n 's/.*Width: \([0-9]*\).*/\1/p')
+    TRAY_H=$(printf '%s' "$TRAY_GEOM" | sed -n 's/.*Height: \([0-9]*\).*/\1/p')
+    [ "${TRAY_W:-0}" -gt 1 ] 2>/dev/null || fail "tray window has no width after dock (w=$TRAY_W)"
+    [ "${TRAY_H:-0}" -ge 16 ] 2>/dev/null || fail "tray window height implausible (h=$TRAY_H)"
+    xwininfo -root -tree 2>/dev/null | grep -qF "$ICON (" || fail "tray icon missing from window tree after dock"
+    kill "$TRAY_PID" 2>/dev/null
+    TRAY_PID=""
+    sleep 2
+    kill -0 "$WM_PID" 2>/dev/null || fail "WM died after tray icon exit"
 fi
 
 # Clean quit via the configured binding.

@@ -25,15 +25,15 @@ impl Wm {
                 continue;
             }
             if !mon.bar_created {
-                self.bar.create_window(
-                    &self.conn,
-                    mon.bar_window,
-                    self.root,
+                self.bar.create_window(crate::bar::BarWindowSpec {
+                    conn: &self.conn,
+                    window: mon.bar_window,
+                    root: self.root,
                     width,
                     x,
                     y,
-                    self.config.colors.norm_bg,
-                )?;
+                    bg: self.config.colors.norm_bg,
+                })?;
                 mon.bar_created = true;
             } else {
                 self.conn.configure_window(

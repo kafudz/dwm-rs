@@ -119,6 +119,45 @@ where
         .map(|(index, _)| index)
 }
 
+/// Inputs to `status_icon_prefix_spans_for`.
+pub(super) struct PrefixSpansInput {
+    pub(super) network_x: Option<i32>,
+    pub(super) status_x: i32,
+    pub(super) left_pad: u32,
+    pub(super) caps_launcher_gap: u32,
+    pub(super) launcher_network_gap: u32,
+    pub(super) caps_size: u32,
+    pub(super) launcher_size: u32,
+    pub(super) tray_width: u32,
+    pub(super) caps_tray_gap: u32,
+    pub(super) tray_launcher_gap: u32,
+}
+
+/// Inputs to `center_module_layout_for_group`.
+pub(super) struct CenterGroupInput {
+    pub(super) clock_width: u32,
+    pub(super) lrpad: u32,
+    pub(super) left: i32,
+    pub(super) right: i32,
+    pub(super) full_width: u32,
+    pub(super) tray_width: u32,
+    pub(super) tray_gap: u32,
+    pub(super) caps_width: u32,
+    pub(super) caps_gap: u32,
+}
+
+/// Inputs to `Bar::center_module_layout_with_caps` besides the clock text
+/// (from which the clock width and Caps visibility are derived).
+pub(crate) struct CenterCapsInput {
+    pub(crate) left: i32,
+    pub(crate) right: i32,
+    pub(crate) full_width: u32,
+    pub(crate) tray_width: u32,
+    pub(crate) tray_gap: u32,
+    pub(crate) caps_width: u32,
+    pub(crate) caps_gap: u32,
+}
+
 /// Boxes `(caps, launcher)` for legacy right-side control layouts. When the
 /// after-Caps tray mode is enabled, its slot is inserted between Caps Lock and
 /// MENU. The default dynamic-centre layout draws Caps Lock beside the clock
@@ -127,18 +166,19 @@ where
 /// `network_x` is the left edge of the status-label cluster; its first label is
 /// drawn `left_pad` pixels into that box. Without a status cluster the launcher
 /// sits `launcher_network_gap` pixels left of `status_x`.
-pub(super) fn status_icon_prefix_spans_for(
-    network_x: Option<i32>,
-    status_x: i32,
-    left_pad: u32,
-    caps_launcher_gap: u32,
-    launcher_network_gap: u32,
-    caps_size: u32,
-    launcher_size: u32,
-    tray_width: u32,
-    caps_tray_gap: u32,
-    tray_launcher_gap: u32,
-) -> ((i32, u32), (i32, u32)) {
+pub(super) fn status_icon_prefix_spans_for(input: PrefixSpansInput) -> ((i32, u32), (i32, u32)) {
+    let PrefixSpansInput {
+        network_x,
+        status_x,
+        left_pad,
+        caps_launcher_gap,
+        launcher_network_gap,
+        caps_size,
+        launcher_size,
+        tray_width,
+        caps_tray_gap,
+        tray_launcher_gap,
+    } = input;
     let clamp = |v: u32| v.min(i32::MAX as u32) as i32;
     let launcher_right = match network_x {
         Some(nx) => nx.saturating_add(clamp(left_pad)),
@@ -209,7 +249,7 @@ pub(super) fn center_module_layout_for(
     tray_width: u32,
     tray_gap: u32,
 ) -> Option<CenterModuleLayout> {
-    center_module_layout_for_group(
+    center_module_layout_for_group(CenterGroupInput {
         clock_width,
         lrpad,
         left,
@@ -217,9 +257,9 @@ pub(super) fn center_module_layout_for(
         full_width,
         tray_width,
         tray_gap,
-        0,
-        0,
-    )
+        caps_width: 0,
+        caps_gap: 0,
+    })
 }
 
 /// Place an optional Caps Lock cell, clock and tray as one dynamic centre
@@ -229,16 +269,19 @@ pub(super) fn center_module_layout_for(
 /// If the tray cannot fit, Caps Lock + clock are kept centred and the tray is
 /// hidden. If that pair cannot fit, the clock alone is retained where possible.
 pub(super) fn center_module_layout_for_group(
-    clock_width: u32,
-    lrpad: u32,
-    left: i32,
-    right: i32,
-    full_width: u32,
-    tray_width: u32,
-    tray_gap: u32,
-    caps_width: u32,
-    caps_gap: u32,
+    input: CenterGroupInput,
 ) -> Option<CenterModuleLayout> {
+    let CenterGroupInput {
+        clock_width,
+        lrpad,
+        left,
+        right,
+        full_width,
+        tray_width,
+        tray_gap,
+        caps_width,
+        caps_gap,
+    } = input;
     if clock_width == 0 || full_width == 0 {
         return None;
     }

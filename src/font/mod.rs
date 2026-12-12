@@ -16,6 +16,32 @@ use anyhow::{anyhow, Result};
 use fontdb::{Database, Family, Query};
 use fontdue::{Font, FontSettings, Metrics};
 
+use crate::util::Rect;
+
+/// A 24-bit ZPixmap scratch buffer plus its stride dimensions. Replaces
+/// the `(buf, img_w, img_h)` triple threaded through every draw call.
+pub struct Canvas<'a> {
+    pub buf: &'a mut [u32],
+    pub w: u32,
+    pub h: u32,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(buf: &'a mut [u32], w: u32, h: u32) -> Self {
+        Self { buf, w, h }
+    }
+}
+
+/// Where a run of text starts and may extend to: origin, clip width, and
+/// left padding before the first glyph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub lpad: u32,
+}
+
 /// Reference display DPI (1.0x UI scale).
 pub const DEFAULT_DPI: f32 = 96.0;
 const POINTS_PER_INCH: f32 = 72.0;
@@ -501,16 +527,12 @@ impl FontSet {
     }
 
     /// Fill a rectangle in a 24-bit ZPixmap buffer.
-    pub fn fill_rect(
-        buf: &mut [u32],
-        img_w: u32,
-        img_h: u32,
-        x: i32,
-        y: i32,
-        w: u32,
-        h: u32,
-        color: u32,
-    ) {
+    pub fn fill_rect(canvas: Canvas, x: i32, y: i32, w: u32, h: u32, color: u32) {
+        let Canvas {
+            buf,
+            w: img_w,
+            h: img_h,
+        } = canvas;
         let iw = img_w as i64;
         let ih = img_h as i64;
         let x0 = x as i64;
@@ -537,18 +559,13 @@ impl FontSet {
     /// Draw `text` with `y` as the top of the line rather than vertically
     /// centring it in the whole image. Used by the standalone application menu,
     /// where every row needs its own baseline.
-    pub fn draw_text_at(
-        &self,
-        buf: &mut [u32],
-        img_w: u32,
-        img_h: u32,
-        x: i32,
-        y: i32,
-        width: u32,
-        lpad: u32,
-        text: &str,
-        fg: u32,
-    ) -> i32 {
+    pub fn draw_text_at(&self, canvas: Canvas, place: TextPlacement, text: &str, fg: u32) -> i32 {
+        let Canvas {
+            buf,
+            w: img_w,
+            h: img_h,
+        } = canvas;
+        let TextPlacement { x, y, width, lpad } = place;
         let x64 = x as i64;
         let right = x64 + width as i64;
         let mut cx = x64 + lpad as i64;
@@ -562,12 +579,12 @@ impl FontSet {
                     if cx + ea > right {
                         break;
                     }
-                    self.blit(buf, img_w, img_h, cx, baseline, e, fg);
+                    self.blit(Canvas::new(&mut *buf, img_w, img_h), cx, baseline, e, fg);
                     cx += ea;
                 }
                 break;
             }
-            self.blit(buf, img_w, img_h, cx, baseline, c, fg);
+            self.blit(Canvas::new(&mut *buf, img_w, img_h), cx, baseline, c, fg);
             cx += advance;
         }
         right.clamp(i32::MIN as i64, i32::MAX as i64) as i32
@@ -575,18 +592,13 @@ impl FontSet {
 
     /// Draw `text` into a 24-bit ZPixmap buffer, clipped to `width` pixels
     /// starting at `x`. Returns `x + width`, like the `drw_text()`.
-    pub fn draw_text(
-        &self,
-        buf: &mut [u32],
-        img_w: u32,
-        img_h: u32,
-        x: i32,
-        y: i32,
-        width: u32,
-        lpad: u32,
-        text: &str,
-        fg: u32,
-    ) -> i32 {
+    pub fn draw_text(&self, canvas: Canvas, place: TextPlacement, text: &str, fg: u32) -> i32 {
+        let Canvas {
+            buf,
+            w: img_w,
+            h: img_h,
+        } = canvas;
+        let TextPlacement { x, y, width, lpad } = place;
         let x64 = x as i64;
         let right = x64 + width as i64;
         let mut cx = x64 + lpad as i64;
@@ -601,12 +613,12 @@ impl FontSet {
                     if cx + ea > right {
                         break;
                     }
-                    self.blit(buf, img_w, img_h, cx, baseline, e, fg);
+                    self.blit(Canvas::new(&mut *buf, img_w, img_h), cx, baseline, e, fg);
                     cx += ea;
                 }
                 break;
             }
-            self.blit(buf, img_w, img_h, cx, baseline, c, fg);
+            self.blit(Canvas::new(&mut *buf, img_w, img_h), cx, baseline, c, fg);
             cx += advance;
         }
         right.clamp(i32::MIN as i64, i32::MAX as i64) as i32
@@ -654,19 +666,18 @@ impl FontSet {
 
     /// Draw a single glyph scaled to fit inside a cell and centred in it.
     /// Appropriate for popup controls and standalone icons.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_icon_fitted(
-        &self,
-        buf: &mut [u32],
-        img_w: u32,
-        img_h: u32,
-        x: i32,
-        y: i32,
-        box_w: u32,
-        box_h: u32,
-        c: char,
-        fg: u32,
-    ) {
+    pub fn draw_icon_fitted(&self, canvas: Canvas, cell: Rect, c: char, fg: u32) {
+        let Canvas {
+            buf,
+            w: img_w,
+            h: img_h,
+        } = canvas;
+        let Rect {
+            x,
+            y,
+            w: box_w,
+            h: box_h,
+        } = cell;
         let Some(glyph) = self.fitted_icon_glyph(c, box_w, box_h) else {
             return;
         };
@@ -674,9 +685,7 @@ impl FontSet {
         let left = x as i64 + (box_w as i64 - m.width as i64) / 2;
         let top = y as i64 + (box_h as i64 - m.height as i64) / 2;
         Self::blit_bitmap(
-            buf,
-            img_w,
-            img_h,
+            Canvas::new(buf, img_w, img_h),
             left,
             top,
             m.width,
@@ -690,19 +699,19 @@ impl FontSet {
     /// baseline as text rendered by [`Self::draw_text`]. `baseline` must come
     /// from [`Self::baseline_y`]. This removes the line-height-vs-cap-height offset
     /// that made centred icon cells look too low or too high beside text.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_icon_at_baseline(
-        &self,
-        buf: &mut [u32],
-        img_w: u32,
-        img_h: u32,
-        x: i32,
-        baseline: i32,
-        box_w: u32,
-        box_h: u32,
-        c: char,
-        fg: u32,
-    ) {
+    pub fn draw_icon_at_baseline(&self, canvas: Canvas, cell: Rect, c: char, fg: u32) {
+        let Canvas {
+            buf,
+            w: img_w,
+            h: img_h,
+        } = canvas;
+        // `cell.y` carries the shared text baseline in this variant.
+        let Rect {
+            x,
+            y: baseline,
+            w: box_w,
+            h: box_h,
+        } = cell;
         let Some(glyph) = self.fitted_icon_glyph(c, box_w, box_h) else {
             return;
         };
@@ -713,9 +722,7 @@ impl FontSet {
         // accounting for it keeps less common faces aligned as well.
         let top = baseline as i64 - self.cap_ymin as i64 - m.height as i64;
         Self::blit_bitmap(
-            buf,
-            img_w,
-            img_h,
+            Canvas::new(buf, img_w, img_h),
             left,
             top,
             m.width,
@@ -729,18 +736,18 @@ impl FontSet {
     /// primary font's uppercase cap height. This is preferable for compact
     /// inline controls such as the clock icon, where visual centre alignment
     /// looks more balanced than sharing the text baseline.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_icon_centered_on_cap(
-        &self,
-        buf: &mut [u32],
-        img_w: u32,
-        img_h: u32,
-        x: i32,
-        box_w: u32,
-        box_h: u32,
-        c: char,
-        fg: u32,
-    ) {
+    pub fn draw_icon_centered_on_cap(&self, canvas: Canvas, cell: Rect, c: char, fg: u32) {
+        let Canvas {
+            buf,
+            w: img_w,
+            h: img_h,
+        } = canvas;
+        let Rect {
+            x,
+            w: box_w,
+            h: box_h,
+            ..
+        } = cell;
         let Some(glyph) = self.fitted_icon_glyph(c, box_w, box_h) else {
             return;
         };
@@ -748,9 +755,7 @@ impl FontSet {
         let left = x as i64 + (box_w as i64 - metrics.width as i64) / 2;
         let top = self.cap_center_y(img_h) as i64 - metrics.height as i64 / 2;
         Self::blit_bitmap(
-            buf,
-            img_w,
-            img_h,
+            Canvas::new(buf, img_w, img_h),
             left,
             top,
             metrics.width,
@@ -760,16 +765,12 @@ impl FontSet {
         );
     }
 
-    fn blit(
-        &self,
-        buf: &mut [u32],
-        img_w: u32,
-        img_h: u32,
-        x: i64,
-        baseline: i64,
-        c: char,
-        fg: u32,
-    ) {
+    fn blit(&self, canvas: Canvas, x: i64, baseline: i64, c: char, fg: u32) {
+        let Canvas {
+            buf,
+            w: img_w,
+            h: img_h,
+        } = canvas;
         let Some(glyph) = self.glyph(c) else { return };
         let m = &glyph.metrics;
         let left = x + m.xmin as i64;
@@ -777,9 +778,7 @@ impl FontSet {
         // above the baseline, so in screen coordinates (y down) it is `- ymin`.
         let top = baseline - m.ymin as i64 - m.height as i64;
         Self::blit_bitmap(
-            buf,
-            img_w,
-            img_h,
+            Canvas::new(buf, img_w, img_h),
             left,
             top,
             m.width,
@@ -789,11 +788,8 @@ impl FontSet {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn blit_bitmap(
-        buf: &mut [u32],
-        img_w: u32,
-        img_h: u32,
+        canvas: Canvas,
         left: i64,
         top: i64,
         width: usize,
@@ -801,6 +797,11 @@ impl FontSet {
         pixels: &[u8],
         fg: u32,
     ) {
+        let Canvas {
+            buf,
+            w: img_w,
+            h: img_h,
+        } = canvas;
         let iw = img_w as i64;
         let ih = img_h as i64;
         let fg = fg & 0x00ff_ffff;
@@ -897,201 +898,32 @@ fn blend_pixel(fg: u32, dst: u32, alpha: u32) -> u32 {
     (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gamma_blend_endpoints_and_identity() {
-        assert_eq!(blend_pixel(0xffffff, 0x000000, 0), 0x000000);
-        assert_eq!(blend_pixel(0xffffff, 0x000000, 255), 0xffffff);
-        assert_eq!(blend_pixel(0x123456, 0x123456, 100), 0x123456);
-        // Every sRGB code survives a round trip through linear light.
-        for code in 0..=255u32 {
-            assert_eq!(linear_to_srgb(srgb_to_linear_table()[code as usize]), code);
-        }
+/// Cut the four corners of a box by painting its `under` colour over
+/// 1px L-trominoes at each corner.
+pub(crate) fn round_corners(canvas: Canvas, rect: Rect, under: u32) {
+    let Canvas {
+        buf: pixels,
+        w: img_w,
+        h: img_h,
+    } = canvas;
+    let Rect { x, y, w, h } = rect;
+    if w < 6 || h < 6 {
+        return;
     }
-
-    #[test]
-    fn gamma_blend_is_monotonic_and_keeps_light_text_weight() {
-        let mut last = 0;
-        for alpha in 0..=255 {
-            let green = (blend_pixel(0xffffff, 0x000000, alpha) >> 8) & 0xff;
-            assert!(green >= last);
-            last = green;
-        }
-        // Half coverage of white on black is ~188 in sRGB, not the naive 128.
-        let half = blend_pixel(0xffffff, 0x000000, 128) & 0xff;
-        assert!((180..=195).contains(&half), "got {half}");
-    }
-
-    #[test]
-    fn dpi_helpers_handle_96_baseline() {
-        assert!((dpi_scale(96.0) - 1.0).abs() < f32::EPSILON);
-        assert!((dpi_scale(144.0) - 1.5).abs() < f32::EPSILON);
-        assert!((dpi_scale(0.0) - 1.0).abs() < f32::EPSILON);
-        assert!((dpi_scale(-10.0) - 1.0).abs() < f32::EPSILON);
-        assert!((points_to_px(12.0, 96.0) - 16.0).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn parses_xft_pattern() {
-        assert_eq!(
-            parse_pattern("JetBrainsMono Nerd Font:size=12"),
-            ("JetBrainsMono Nerd Font".to_string(), 12.0)
-        );
-        assert_eq!(parse_pattern("fixed"), ("fixed".to_string(), 12.0));
-    }
-
-    #[test]
-    fn cap_center_uses_the_same_baseline_as_bar_text() {
-        let Ok(font) = FontSet::load("DejaVu Sans:size=14") else {
-            // Font availability varies across minimal CI images.
-            return;
-        };
-        let baseline = font.baseline_y(32) as i64;
-        let top = baseline - font.cap_ymin as i64 - font.cap_height as i64;
-        assert_eq!(
-            font.cap_center_y(32) as i64,
-            top + font.cap_height as i64 / 2
-        );
-        assert!(font.cap_height > 0);
-    }
-
-    #[test]
-    fn inline_icon_is_centered_on_text_cap_height() {
-        let Ok(font) = FontSet::load("DejaVu Sans:size=14") else {
-            // Font availability varies across minimal CI images.
-            return;
-        };
-        let (width, height) = (40usize, 32usize);
-        let mut pixels = vec![0u32; width * height];
-        font.draw_icon_centered_on_cap(
-            &mut pixels,
-            width as u32,
-            height as u32,
-            8,
-            14,
-            14,
-            'A',
-            0x00ff_ffff,
-        );
-
-        let mut min_y = height;
-        let mut max_y = 0usize;
-        for y in 0..height {
-            for x in 0..width {
-                if pixels[y * width + x] != 0 {
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
-                }
-            }
-        }
-        assert!(max_y >= min_y, "expected the inline glyph to render");
-        let ink_center = (min_y + max_y) as i32 / 2;
-        assert!(
-            (ink_center - font.cap_center_y(height as u32)).abs() <= 1,
-            "icon ink centre {ink_center} should match text cap centre {}",
-            font.cap_center_y(height as u32)
-        );
-    }
-
-    #[test]
-    fn loads_nerd_font_and_measures_glyphs() {
-        if let Ok(font) = FontSet::load("JetBrainsMono Nerd Font:size=12") {
-            assert!(font.height > 0);
-            let plain = font.text_width("T");
-            // Use a standard ASCII character instead of a Nerd Font glyph,
-            // which may be stripped during upload or missing in fallback fonts.
-            let glyph = font.text_width("g");
-            assert!(plain > 0 && glyph > 0);
-            assert!(font.text_width("TT") > plain);
-        }
-    }
-
-    #[test]
-    fn sized_load_overrides_pattern_size() {
-        if let Ok(font) = FontSet::load_sized("JetBrainsMono Nerd Font:size=12", Some(16.0)) {
-            assert!((font.size() - 16.0).abs() < f32::EPSILON);
-            assert!(font.height >= 16);
-        }
-    }
-
-    #[test]
-    fn dpi_load_preserves_pixel_size_at_96_dpi() {
-        if let Ok(font) =
-            FontSet::load_with_dpi("JetBrainsMono Nerd Font:size=16", None, 96.0, false)
-        {
-            assert!((font.size() - 16.0).abs() < f32::EPSILON);
-        }
-    }
-
-    #[test]
-    fn fitted_icons_fill_their_cell_and_are_cached() {
-        if let Ok(font) = FontSet::load("JetBrainsMono Nerd Font:size=14") {
-            let (w, h) = (32usize, 32usize);
-            let ink = |c: char| {
-                let mut buf = vec![0u32; w * h];
-                font.draw_icon_fitted(&mut buf, w as u32, h as u32, 6, 6, 20, 20, c, 0x00ff_ffff);
-                let mut min = (w, h);
-                let mut max = (0usize, 0usize);
-                for y in 0..h {
-                    for x in 0..w {
-                        if buf[y * w + x] != 0 {
-                            min = (min.0.min(x), min.1.min(y));
-                            max = (max.0.max(x), max.1.max(y));
-                        }
-                    }
-                }
-                (max.0 + 1 - min.0, max.1 + 1 - min.1)
-            };
-            // Two icons with different natural ink heights must both scale up
-            // to the same 20px cell.
-            for c in ['\u{f05a9}', '\u{f057e}', '\u{f05a8}', '\u{f0079}'] {
-                let (iw, ih) = ink(c);
-                assert!(
-                    iw.max(ih) >= 19 && iw.max(ih) <= 20,
-                    "icon {c:?} did not fill its cell: {iw}x{ih}"
-                );
-            }
-            // A second draw of the same glyph reuses the cached bitmap.
-            let first = font
-                .icon_cache
-                .borrow()
-                .get(&('\u{f05a9}', 20, 20))
-                .cloned()
-                .expect("first draw must cache the scaled icon");
-            let mut buf = vec![0u32; w * h];
-            font.draw_icon_fitted(
-                &mut buf,
-                w as u32,
-                h as u32,
-                6,
-                6,
-                20,
-                20,
-                '\u{f05a9}',
-                0x00ff_ffff,
-            );
-            let second = font
-                .icon_cache
-                .borrow()
-                .get(&('\u{f05a9}', 20, 20))
-                .cloned()
-                .expect("second draw must reuse the cache");
-            assert!(Rc::ptr_eq(
-                first.as_ref().expect("cached icon"),
-                second.as_ref().expect("cached icon")
-            ));
-        }
-    }
-
-    #[test]
-    fn glyph_cache_hands_out_shared_bitmaps() {
-        if let Ok(font) = FontSet::load("JetBrainsMono Nerd Font:size=12") {
-            let a = font.glyph('A').expect("A should have a glyph");
-            let b = font.glyph('A').expect("A should stay cached");
-            assert!(std::rc::Rc::ptr_eq(&a, &b));
+    let (right, bottom) = (x + w as i32 - 1, y + h as i32 - 1);
+    let cuts = [(0, 0), (1, 0), (0, 1)];
+    for (dx, dy) in cuts {
+        for (px, py) in [
+            (x + dx, y + dy),
+            (right - dx, y + dy),
+            (x + dx, bottom - dy),
+            (right - dx, bottom - dy),
+        ] {
+            FontSet::fill_rect(Canvas::new(pixels, img_w, img_h), px, py, 1, 1, under);
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

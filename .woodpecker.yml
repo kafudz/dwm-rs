@@ -53,7 +53,8 @@ steps:
     commands:
       - pacman -Syu --noconfirm --needed rust xorg-server-xvfb xdotool x11-utils xterm
       - cargo build --locked --release
-      - ./contrib/smoke-test.sh ./target/release/dwm-rs
+      - cargo build --example tray-client
+      - ./contrib/smoke-test.sh ./target/release/dwm-rs ./target/debug/examples/tray-client
 
   build:
     image: *arch_image

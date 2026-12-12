@@ -1,37 +1,52 @@
 //! Bar rendering: `Bar::draw` and its pixel helpers.
 
 use super::*;
-use crate::util::clamp_u16;
+use crate::util::{clamp_u16, Rect};
+
+/// Everything `Bar::draw` needs besides the bar itself. The bar issues no
+/// property requests while drawing (the old per-draw `_NET_WM_NAME` delete
+/// was a redundant round-trip), so no `Atoms` are passed.
+pub struct BarDraw<'a> {
+    pub conn: &'a RustConnection,
+    pub monitor: &'a Monitor,
+    pub config: &'a Config,
+    pub occupied: u32,
+    pub urgent: u32,
+    pub hide_vacant: bool,
+    pub urgent_visible: bool,
+    pub focused_tags: u32,
+    pub systray_width: u32,
+    pub status_width: u32,
+    pub modules: &'a [ModuleValue],
+    pub is_selected: bool,
+    pub clock_text: &'a str,
+    pub network_text: &'a str,
+    pub network_span: Option<(i32, u32)>,
+    pub active_popup: Option<PopupAnchor>,
+}
 
 impl Bar {
     /// Draw a complete bar frame. `focused_tags` is the selected client's tag
     /// mask, used for the filled occupancy squares.
-    ///
-    /// `_atoms` is retained for API stability with the WM call sites; the bar
-    /// itself issues no property requests while drawing (the old per-draw
-    /// `_NET_WM_NAME` delete was a redundant round-trip: the bar never sets
-    /// that property and nothing in this stack reads it).
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw(
-        &self,
-        conn: &RustConnection,
-        _atoms: &Atoms,
-        monitor: &Monitor,
-        config: &Config,
-        occupied: u32,
-        urgent: u32,
-        hide_vacant: bool,
-        urgent_visible: bool,
-        focused_tags: u32,
-        systray_width: u32,
-        status_width: u32,
-        modules: &[ModuleValue],
-        is_selected: bool,
-        clock_text: &str,
-        network_text: &str,
-        network_span: Option<(i32, u32)>,
-        active_popup: Option<PopupAnchor>,
-    ) -> Result<()> {
+    pub fn draw(&self, ctx: BarDraw) -> Result<()> {
+        let BarDraw {
+            conn,
+            monitor,
+            config,
+            occupied,
+            urgent,
+            hide_vacant,
+            urgent_visible,
+            focused_tags,
+            systray_width,
+            status_width,
+            modules,
+            is_selected,
+            clock_text,
+            network_text,
+            network_span,
+            active_popup,
+        } = ctx;
         if !monitor.showbar {
             return Ok(());
         }
@@ -79,8 +94,18 @@ impl Bar {
                         font: &FontSet,
                         pad: u32| {
             let (box_bg, box_fg) = if invert { (fg, bg) } else { (bg, fg) };
-            FontSet::fill_rect(pixels, width, height, x, 0, w, height, box_bg);
-            font.draw_text(pixels, width, height, x, 0, w, pad / 2, text, box_fg);
+            FontSet::fill_rect(Canvas::new(pixels, width, height), x, 0, w, height, box_bg);
+            font.draw_text(
+                Canvas::new(pixels, width, height),
+                TextPlacement {
+                    x,
+                    y: 0,
+                    width: w,
+                    lpad: pad / 2,
+                },
+                text,
+                box_fg,
+            );
         };
 
         let mut x = 0i32;
@@ -109,24 +134,41 @@ impl Bar {
                 let sy = boxs;
                 let filled = is_selected && focused_tags & mask != 0;
                 if filled {
-                    FontSet::fill_rect(&mut pixels, width, height, sx, sy, boxw, boxw, color);
-                } else {
-                    FontSet::fill_rect(&mut pixels, width, height, sx, sy, boxw, 1, color);
                     FontSet::fill_rect(
-                        &mut pixels,
-                        width,
-                        height,
+                        Canvas::new(&mut pixels, width, height),
+                        sx,
+                        sy,
+                        boxw,
+                        boxw,
+                        color,
+                    );
+                } else {
+                    FontSet::fill_rect(
+                        Canvas::new(&mut pixels, width, height),
+                        sx,
+                        sy,
+                        boxw,
+                        1,
+                        color,
+                    );
+                    FontSet::fill_rect(
+                        Canvas::new(&mut pixels, width, height),
                         sx,
                         sy + boxw as i32 - 1,
                         boxw,
                         1,
                         color,
                     );
-                    FontSet::fill_rect(&mut pixels, width, height, sx, sy, 1, boxw, color);
                     FontSet::fill_rect(
-                        &mut pixels,
-                        width,
-                        height,
+                        Canvas::new(&mut pixels, width, height),
+                        sx,
+                        sy,
+                        1,
+                        boxw,
+                        color,
+                    );
+                    FontSet::fill_rect(
+                        Canvas::new(&mut pixels, width, height),
                         sx + boxw as i32 - 1,
                         sy,
                         1,
@@ -169,9 +211,7 @@ impl Bar {
 
         if status_x > x {
             FontSet::fill_rect(
-                &mut pixels,
-                width,
-                height,
+                Canvas::new(&mut pixels, width, height),
                 x,
                 0,
                 (status_x - x) as u32,
@@ -188,13 +228,13 @@ impl Bar {
             if external_width > 0 {
                 let lpad = (lrpad / 2).saturating_sub(2);
                 self.font.draw_text(
-                    &mut pixels,
-                    width,
-                    height,
-                    status_x,
-                    0,
-                    external_width,
-                    lpad,
+                    Canvas::new(&mut pixels, width, height),
+                    TextPlacement {
+                        x: status_x,
+                        y: 0,
+                        width: external_width,
+                        lpad,
+                    },
                     &monitor.status_text,
                     c.norm_fg,
                 );
@@ -237,8 +277,20 @@ impl Bar {
         let mut right_limit = status_x;
         let net = network_span.filter(|&(nx, _)| nx >= x);
         let network_left = net.map(|(nx, nw)| {
-            FontSet::fill_rect(&mut pixels, width, height, nx, 0, nw, height, c.norm_bg);
-            self.draw_status_labels(&mut pixels, width, height, nx, network_text, c.norm_fg);
+            FontSet::fill_rect(
+                Canvas::new(&mut pixels, width, height),
+                nx,
+                0,
+                nw,
+                height,
+                c.norm_bg,
+            );
+            self.draw_status_labels(
+                Canvas::new(&mut pixels, width, height),
+                nx,
+                network_text,
+                c.norm_fg,
+            );
             right_limit = right_limit.min(nx);
             nx
         });
@@ -263,13 +315,8 @@ impl Bar {
                 let glyph_color = c.sel_bg;
                 if let Some(glyph) = CAPS_ICON.chars().next() {
                     self.font.draw_icon_at_baseline(
-                        &mut pixels,
-                        width,
-                        height,
-                        caps_x,
-                        self.font.baseline_y(height),
-                        caps_sz,
-                        caps_sz,
+                        Canvas::new(&mut pixels, width, height),
+                        Rect::new(caps_x, self.font.baseline_y(height), caps_sz, caps_sz),
                         glyph,
                         glyph_color,
                     );
@@ -278,13 +325,13 @@ impl Bar {
             let (launcher_x, launcher_sz) = launcher;
             if launcher_x >= x {
                 self.font.draw_text(
-                    &mut pixels,
-                    width,
-                    height,
-                    launcher_x,
-                    0,
-                    launcher_sz,
-                    0,
+                    Canvas::new(&mut pixels, width, height),
+                    TextPlacement {
+                        x: launcher_x,
+                        y: 0,
+                        width: launcher_sz,
+                        lpad: 0,
+                    },
                     LAUNCHER_LABEL,
                     c.norm_fg,
                 );
@@ -331,14 +378,16 @@ impl Bar {
             };
             if center_caps {
                 self.center_module_layout_with_caps(
-                    x,
-                    right_limit,
-                    width,
+                    CenterCapsInput {
+                        left: x,
+                        right: right_limit,
+                        full_width: width,
+                        tray_width: active_tray,
+                        tray_gap,
+                        caps_width: self.caps_icon_size(),
+                        caps_gap: self.scaled_px(config.systray_network_gap),
+                    },
                     clock_text,
-                    active_tray,
-                    tray_gap,
-                    self.caps_icon_size(),
-                    self.scaled_px(config.systray_network_gap),
                 )
             } else {
                 self.center_module_layout(x, right_limit, width, clock_text, active_tray, tray_gap)
@@ -362,13 +411,8 @@ impl Bar {
                 let glyph_color = c.sel_bg;
                 if let Some(glyph) = CAPS_ICON.chars().next() {
                     self.font.draw_icon_at_baseline(
-                        &mut pixels,
-                        width,
-                        height,
-                        caps_x,
-                        self.font.baseline_y(height),
-                        caps_sz,
-                        caps_sz,
+                        Canvas::new(&mut pixels, width, height),
+                        Rect::new(caps_x, self.font.baseline_y(height), caps_sz, caps_sz),
                         glyph,
                         glyph_color,
                     );
@@ -388,12 +432,8 @@ impl Bar {
                     // centre. Matching only the baseline made the clock glyph
                     // look visually low beside the time on some icon fonts.
                     wfont.draw_icon_centered_on_cap(
-                        &mut pixels,
-                        width,
-                        height,
-                        icon_x,
-                        clock_sz,
-                        clock_sz,
+                        Canvas::new(&mut pixels, width, height),
+                        Rect::new(icon_x, 0, clock_sz, clock_sz),
                         icon,
                         c.sel_fg,
                     );
@@ -407,13 +447,13 @@ impl Bar {
                     clock_overline_width_scaled(tail_width, clock_sz, clock_gap),
                 ));
                 wfont.draw_text(
-                    &mut pixels,
-                    width,
-                    height,
-                    text_x,
-                    0,
-                    tail_width.saturating_add(2),
-                    0,
+                    Canvas::new(&mut pixels, width, height),
+                    TextPlacement {
+                        x: text_x,
+                        y: 0,
+                        width: tail_width.saturating_add(2),
+                        lpad: 0,
+                    },
                     tail,
                     c.sel_fg,
                 );
@@ -423,13 +463,13 @@ impl Bar {
                     self.workspace_text_width(clock_text),
                 ));
                 wfont.draw_text(
-                    &mut pixels,
-                    width,
-                    height,
-                    cx,
-                    0,
-                    cw,
-                    left_pad,
+                    Canvas::new(&mut pixels, width, height),
+                    TextPlacement {
+                        x: cx,
+                        y: 0,
+                        width: cw,
+                        lpad: left_pad,
+                    },
                     clock_text,
                     c.sel_fg,
                 );
@@ -450,9 +490,7 @@ impl Bar {
         );
         if let Some((ox, ow)) = overline {
             FontSet::fill_rect(
-                &mut pixels,
-                width,
-                height,
+                Canvas::new(&mut pixels, width, height),
                 ox,
                 POPUP_OVERLINE_Y,
                 ow,
