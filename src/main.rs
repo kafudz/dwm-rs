@@ -9,6 +9,11 @@ use tracing_subscriber::EnvFilter;
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
 
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        println!("dwm-rs {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     // The WM launches this same executable as a short-lived menu child. It
     // stays pure Rust and needs no external dmenu binary.
     if let Some(invocation) = menu::parse_cli(&args) {
