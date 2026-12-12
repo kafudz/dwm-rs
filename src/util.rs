@@ -174,6 +174,32 @@ pub fn resolve_status_text(wm_name: Option<&str>, net_wm_name: Option<&str>) -> 
         .to_string()
 }
 
+/// Run `f`, converting a panic into an `Err` carrying the panic payload.
+///
+/// The WM event loop wraps each step in this so one bad handler (for
+/// example a slice index that slipped a bounds check) is logged and the
+/// offending event dropped, instead of aborting the whole X session.
+/// The closure may capture `&mut` state freely; unwinding leaves that
+/// state wherever the panic struck, which is still preferable to death
+/// and is healed by the next full refresh.
+pub(crate) fn catch_panic<F, R>(f: F) -> Result<R, Box<dyn std::any::Any + Send>>
+where
+    F: FnOnce() -> R,
+{
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+}
+
+/// Human-readable message from a caught panic payload.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +278,16 @@ mod tests {
         assert_eq!(super::clamp_i16(-70_000), i16::MIN);
         assert_eq!(super::clamp_i16(-12), -12);
         assert_eq!(super::clamp_i16(40_000), i16::MAX);
+    }
+
+    #[test]
+    fn catch_panic_passes_values_through_and_catches_panics() {
+        assert_eq!(catch_panic(|| 42).ok(), Some(42));
+        let payload = catch_panic(|| panic!("boom {}", 7)).expect_err("panic must be caught");
+        assert_eq!(panic_message(&*payload), "boom 7");
+        let payload =
+            catch_panic(|| std::panic::panic_any(13u32)).expect_err("panic must be caught");
+        assert_eq!(panic_message(&*payload), "non-string panic payload");
     }
 
     #[test]

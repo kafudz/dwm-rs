@@ -85,11 +85,13 @@ pub struct Config {
     pub scratchpad_cmd: &'static [&'static str],
     /// External tools the built-in popups and power actions shell out to.
     /// Point these at wrappers or alternative implementations as needed.
-    pub curl_cmd: &'static str,
+    /// A missing tool only disables its own popup section/status icon; the
+    /// WM itself keeps running.
     pub nmcli_cmd: &'static str,
     pub pactl_cmd: &'static str,
     pub brightness_cmd: &'static str,
     pub bluetooth_cmd: &'static str,
+    pub rfkill_cmd: &'static str,
     pub lock_cmd: &'static str,
     pub loginctl_cmd: &'static str,
     pub systemctl_cmd: &'static str,
@@ -465,11 +467,11 @@ pub const DEFAULT_CONFIG: Config = Config {
     ],
     dismiss_classes: &[],
     scratchpad_cmd: &[DEFAULT_TERMINAL, "-t", SCRATCHPAD_TITLE],
-    curl_cmd: "curl",
     nmcli_cmd: "nmcli",
     pactl_cmd: "pactl",
     brightness_cmd: "brightnessctl",
     bluetooth_cmd: "bluetoothctl",
+    rfkill_cmd: "rfkill",
     lock_cmd: "i3lock",
     loginctl_cmd: "loginctl",
     systemctl_cmd: "systemctl",

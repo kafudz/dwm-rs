@@ -1026,6 +1026,55 @@ mod tests {
     }
 
     #[test]
+    fn centered_tray_never_overlaps_clock_or_controls_across_layouts() {
+        let mut config = crate::config::DEFAULT_CONFIG;
+        config.systray_after_caps_lock = false;
+        let gap = config.systray_network_gap as i32;
+        for mon_w in [800i32, 1280, 1600, 1920, 2560] {
+            let mon = Rect::new(0, 0, mon_w as u32, 32);
+            for clock_right in [mon_w / 4, mon_w / 2, mon_w * 3 / 4] {
+                for controls_left in [clock_right + 120, mon_w] {
+                    for total in [26u32, 64, 150, 300, 600] {
+                        if let Some(x) = tray_x(
+                            mon,
+                            total,
+                            40,
+                            Some(controls_left),
+                            None,
+                            Some(clock_right),
+                            &config,
+                        ) {
+                            assert!(
+                                x >= clock_right + gap,
+                                "tray at {x} overlaps clock ending {clock_right}"
+                            );
+                            assert!(
+                                x + total as i32 <= controls_left - gap,
+                                "tray at {x} (+{total}) overlaps controls at {controls_left}"
+                            );
+                            assert!(x >= 0 && x + total as i32 <= mon_w);
+                        }
+                    }
+                }
+            }
+        }
+        // After-CapsLock mode: tray follows the caps anchor inside the bar.
+        config.systray_after_caps_lock = true;
+        config.systray_centered = false;
+        for mon_w in [800i32, 1280, 1920] {
+            let mon = Rect::new(0, 0, mon_w as u32, 32);
+            for caps_right in [0, mon_w / 2, mon_w - 100] {
+                for total in [26u32, 64, 200] {
+                    if let Some(x) = tray_x(mon, total, 40, None, Some(caps_right), None, &config) {
+                        assert_eq!(x, caps_right + gap);
+                        assert!(x + total as i32 <= mon_w);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tray_icons_follow_the_text_cap_line_and_stay_clamped() {
         // Align image-based tray icons with the visible uppercase text ink,
         // which sits above the geometric centre of the full line box.

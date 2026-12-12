@@ -359,7 +359,7 @@ fn check_output(args: &[&str], ok_marker: &str, what: &str) -> Result<()> {
 /// block, the usual reason `power on` fails on laptops.
 pub fn set_power(on: bool) -> Result<()> {
     if on {
-        let _ = Command::new("rfkill")
+        let _ = Command::new(DEFAULT_CONFIG.rfkill_cmd)
             .args(["unblock", "bluetooth"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

@@ -214,8 +214,8 @@ pub fn parse_ymd(text: &str) -> Option<(i32, u32, u32)> {
         .then_some((year, month, day))
 }
 
-/// Today's local date. `date(1)` knows the time zone; if it is unavailable the
-/// UTC date is used so the popup still opens.
+/// Today's local date, from the pure-Rust zone lookup in `clock.rs`
+/// (`TZ`/`/etc/localtime` TZif parsing); the UTC date is the fallback.
 /// Full date line under the clock, e.g. "Tuesday, December 12, 2026".
 fn date_line(today: (i32, u32, u32)) -> String {
     let (year, month, day) = today;

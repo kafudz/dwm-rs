@@ -25,5 +25,8 @@ x11rb = { version = "0.13", features = ["image", "randr", "composite", "damage",
 [profile.release]
 lto = true
 codegen-units = 1
-panic = "abort"
+# Unwind, not abort: the event loop wraps each step in `catch_unwind`
+# (see `Wm::run`), so a stray panic in one handler is logged and dropped
+# instead of taking the whole X session down with it.
+panic = "unwind"
 strip = true

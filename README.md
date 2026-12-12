@@ -14,10 +14,52 @@ Run it from `~/.xinitrc` with `exec dwm-rs`. The display-manager session
 (`contrib/dwm-rs-session`, installed as `dwm-rs-session` by the PKGBUILD)
 runs `~/.xinitrc` when present and falls back to starting `dwm-rs` directly.
 
+## Runtime dependencies
+
+Required: an X11 server (Xorg or compatible) and system fonts (`fontdb`
+scans them; a Nerd Font such as JetBrainsMono Nerd Font is recommended for
+the bar icons). There is no Xlib/libX11 dependency — the X protocol is
+pure Rust via `x11rb`. Building needs `cargo`/`rustc` only.
+
+Everything below is optional. A missing tool only disables its own
+feature (a popup section or status icon); the window manager keeps
+running. Program names are `Config` fields in `src/config.rs` (`nmcli_cmd`,
+`pactl_cmd`, …), so wrappers or alternatives can be substituted there:
+
+- `st-rs` — default terminal (`Mod+Return`, `Terminal=true` apps)
+- `nmcli` (NetworkManager) — Wi-Fi/ethernet status and network popup;
+  `nm-connection-editor` for the connection editor button
+- `pactl` (PipeWire/PulseAudio) — volume display and keys
+- `brightnessctl` — brightness keys and the system popup
+- `bluetoothctl` + `rfkill` (BlueZ) — Bluetooth status and controls
+- `i3lock` — screen lock; `loginctl`/`systemctl` (systemd) — power actions;
+  `notify-send` (libnotify) — notifications
+
+The clock and calendar read the system zone directly (`TZ`,
+`/etc/localtime` TZif data) in pure Rust; no `date(1)` is needed.
+
+## Popups
+
+All dialogs are built in — the same binary re-invokes itself as a
+short-lived child, so no external menu/dmenu binary is required:
+
+- **Launcher** (`Mod+p`, `Mod+o`, or the MENU button): searchable list of
+  `.desktop` applications.
+- **Calendar** (click the clock): month grid under the local time/date.
+  Makes no network requests.
+- **Network** (click the network icon): connections and Wi-Fi, plus a
+  Bluetooth section and a connection-editor button.
+- **Volume** (click the volume icon): output device and volume controls.
+- **System** (click the battery icon): brightness, battery state, and
+  lock/power actions.
+
 ## Configure
 
-Edit `src/config.rs` and rebuild. Keybindings, colours, fonts, rules and
-layouts all live there. `Mod` is `Alt`; `Mod+Return` opens `st-rs` (also used for
+There is deliberately no runtime configuration file (no `config.toml`):
+configuration is compile-time only. Edit `src/config.rs`, rebuild with
+`cargo build --release`, reinstall, and restart (`Mod+Shift+r` restarts
+in place). Keybindings, colours, fonts, rules and layouts all live there,
+as do the external tool program names listed above. `Mod` is `Alt`; `Mod+Return` opens `st-rs` (also used for
 `.desktop` entries with `Terminal=true`), `Mod+p` opens the menu, and
 `Mod+Shift+q` quits.
 

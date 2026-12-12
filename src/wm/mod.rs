@@ -514,26 +514,46 @@ impl Wm {
 
     pub fn run(&mut self) -> Result<()> {
         while self.running {
-            let evt = match self.deferred_events.pop_front() {
-                Some(evt) => {
-                    self.check_for_resume();
-                    // The grab loop already observed this event in the
-                    // compositor. Observing it again would re-subtract an
-                    // empty Damage and re-add the whole bounding rectangle.
-                    event::dispatch_policy(self, evt);
-                    self.poll_popup_child();
-                    self.present_compositor();
+            // One bad event must not kill the session: catch any panic in
+            // this step, log it, drop the event and keep the loop alive.
+            // Real connection errors still propagate and end the session.
+            match crate::util::catch_panic(|| self.run_one_step()) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(payload) => {
+                    tracing::error!(
+                        panic = %crate::util::panic_message(&*payload),
+                        "caught panic in event loop step; continuing"
+                    );
                     let _ = self.conn.flush();
-                    continue;
                 }
-                None => self.next_event()?,
-            };
-            self.check_for_resume();
-            event::dispatch(self, evt);
-            self.poll_popup_child();
-            self.present_compositor();
-            let _ = self.conn.flush();
+            }
         }
+        Ok(())
+    }
+
+    /// One iteration of the event loop: obtain an event, dispatch it, poll
+    /// popup children, present a compositor frame and flush.
+    fn run_one_step(&mut self) -> Result<()> {
+        let evt = match self.deferred_events.pop_front() {
+            Some(evt) => {
+                self.check_for_resume();
+                // The grab loop already observed this event in the
+                // compositor. Observing it again would re-subtract an
+                // empty Damage and re-add the whole bounding rectangle.
+                event::dispatch_policy(self, evt);
+                self.poll_popup_child();
+                self.present_compositor();
+                let _ = self.conn.flush();
+                return Ok(());
+            }
+            None => self.next_event()?,
+        };
+        self.check_for_resume();
+        event::dispatch(self, evt);
+        self.poll_popup_child();
+        self.present_compositor();
+        let _ = self.conn.flush();
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-# Maintainer: koi
+# Maintainer: koi (Codeberg: kafudz)
 _pkgname=dwm-rs
 pkgname=$_pkgname-git
 pkgver=2.1.1.r366.gcd50e6f
@@ -18,7 +18,12 @@ checkdepends=('ttf-dejavu' 'fontconfig')
 optdepends=(
   'st-rs: default terminal bound to Mod+Return and Terminal=true applications'
   'xorg-xinit: for starting the X server and WM via startx'
+  'networkmanager: Wi-Fi/ethernet status and network popup (nmcli)'
+  'libpulse: volume status and controls (pactl)'
+  'brightnessctl: brightness keys and system popup'
   'bluez-utils: Bluetooth status icon and popup (bluetoothctl)'
+  'i3lock: screen lock action in the system popup'
+  'libnotify: desktop notifications (notify-send)'
 )
 provides=("$_pkgname")
 conflicts=("$_pkgname")

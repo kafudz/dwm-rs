@@ -1,6 +1,8 @@
 //! Clock formatting, status icons, background ticker, and DPI scaling helpers.
 
-use std::process::Command;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,7 +13,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::font::dpi_scale;
-use crate::network::{output_with_timeout, status_text};
+use crate::network::status_text;
 
 pub const CLOCK_ICON: &str = "\u{f0150}";
 pub const CAPS_ICON: &str = "\u{f141e}";
@@ -39,7 +41,6 @@ const TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// Network, audio, Bluetooth and battery icons do not need process-spawning
 /// service queries every second. Keep those queries off the clock heartbeat.
 const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-const DATE_CMD_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// Scale a 96-DPI integer pixel measurement to `dpi`, keeping at least `1` px
 /// whenever `base > 0`.
@@ -85,7 +86,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32, u32) {
     (year, m as u32, d as u32, weekday)
 }
 
-/// Parse the output of `date +%z` (`+0700`, `-0530`, `+07:00`, `+07`) into
+/// Parse a `%z`-style UTC offset (`+0700`, `-0530`, `+07:00`, `+07`) into
 /// seconds east of UTC.
 pub fn parse_utc_offset(text: &str) -> Option<i64> {
     let text = text.trim();
@@ -113,60 +114,269 @@ pub fn parse_utc_offset(text: &str) -> Option<i64> {
 /// `timedatectl set-timezone` are picked up within this time.
 const OFFSET_REFRESH: Duration = Duration::from_secs(300);
 
-/// The last offset `date` reported and when.
-static OFFSET_CACHE: Mutex<Option<(Instant, i64)>> = Mutex::new(None);
+/// The last `(offset seconds east of UTC, abbreviation)` looked up and when.
+static OFFSET_CACHE: Mutex<Option<(Instant, i64, String)>> = Mutex::new(None);
 
-fn read_utc_offset() -> Option<i64> {
-    let out = output_with_timeout(Command::new("date").arg("+%z"), DATE_CMD_TIMEOUT).ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_utc_offset(&String::from_utf8(out.stdout).ok()?)
+fn be_u32(data: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(data.get(off..off + 4)?.try_into().ok()?))
 }
 
-/// Seconds the local time zone is ahead of UTC. `date(1)` knows the system
-/// time zone (`TZ`, `/etc/localtime`), so no time-zone database is needed here.
-/// The answer is cached; when `date` is unavailable the last known offset is
-/// kept, and UTC is used only if there never was one.
-fn local_offset_secs() -> i64 {
-    let cached = *OFFSET_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, offset)) = cached {
-        if at.elapsed() < OFFSET_REFRESH {
-            return offset;
+fn be_i32(data: &[u8], off: usize) -> Option<i32> {
+    Some(i32::from_be_bytes(data.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn be_i64(data: &[u8], off: usize) -> Option<i64> {
+    Some(i64::from_be_bytes(data.get(off..off + 8)?.try_into().ok()?))
+}
+
+/// Offset and abbreviation in effect at `ts` from one TZif block starting at
+/// `hdr`, plus the offset just past the block (where a v2 header follows).
+/// `time_size` is 4 for the v1 block and 8 for the v2 block.
+fn tzif_block(data: &[u8], hdr: usize, ts: i64, time_size: usize) -> Option<(i64, String, usize)> {
+    if data.get(hdr..hdr + 4)? != b"TZif" {
+        return None;
+    }
+    // Counts start at byte 20: isutcnt, isstdcnt, leapcnt, timecnt,
+    // typecnt, charcnt (each a big-endian u32).
+    let leapcnt = be_u32(data, hdr + 28)? as usize;
+    let timecnt = be_u32(data, hdr + 32)? as usize;
+    let typecnt = be_u32(data, hdr + 36)? as usize;
+    let charcnt = be_u32(data, hdr + 40)? as usize;
+    let isutcnt = be_u32(data, hdr + 20)? as usize;
+    let isstdcnt = be_u32(data, hdr + 24)? as usize;
+    if typecnt == 0 {
+        return None;
+    }
+    let trans_start = hdr.checked_add(44)?;
+    let idx_start = trans_start.checked_add(timecnt.checked_mul(time_size)?)?;
+    let tt_start = idx_start.checked_add(timecnt)?;
+    let abbr_start = tt_start.checked_add(typecnt.checked_mul(6)?)?;
+    let end = abbr_start
+        .checked_add(charcnt)?
+        .checked_add(leapcnt.checked_mul(time_size + 4)?)?
+        .checked_add(isstdcnt)?
+        .checked_add(isutcnt)?;
+    if end > data.len() {
+        return None;
+    }
+
+    // Latest transition at or before `ts` selects the ttinfo; before the
+    // first transition use the first standard-time ttinfo, else ttinfo 0.
+    let mut chosen: Option<usize> = None;
+    for i in 0..timecnt {
+        let t = if time_size == 8 {
+            be_i64(data, trans_start + i * 8)?
+        } else {
+            be_i32(data, trans_start + i * 4)? as i64
+        };
+        if t <= ts {
+            chosen = Some(*data.get(idx_start + i)? as usize);
+        } else {
+            break;
         }
     }
-    let offset = read_utc_offset()
-        .or(cached.map(|(_, offset)| offset))
-        .unwrap_or(0);
-    *OFFSET_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), offset));
-    offset
+    let type_idx = match chosen {
+        Some(idx) if idx < typecnt => idx,
+        _ => (0..typecnt)
+            .find(|&i| data.get(tt_start + i * 6 + 4) == Some(&0))
+            .unwrap_or(0),
+    };
+    let tt = tt_start + type_idx * 6;
+    let offset = be_i32(data, tt)? as i64;
+    let abbr_ind = *data.get(tt + 5)? as usize;
+    let abbrev = data
+        .get(abbr_start + abbr_ind..abbr_start + charcnt)
+        .map(|bytes| {
+            String::from_utf8_lossy(
+                &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())],
+            )
+            .into_owned()
+        })
+        .unwrap_or_default();
+    Some((offset, abbrev, end))
+}
+
+/// `(offset, abbreviation)` in effect at `ts` in TZif data. Version 2+
+/// files carry a second, 64-bit block after the v1 block; prefer it.
+fn tzif_offset_at(data: &[u8], ts: i64) -> Option<(i64, String)> {
+    let version = *data.get(4)?;
+    let (offset, abbrev, v1_end) = tzif_block(data, 0, ts, 4)?;
+    if version >= b'2' {
+        if let Some((offset, abbrev, _)) = tzif_block(data, v1_end, ts, 8) {
+            return Some((offset, abbrev));
+        }
+    }
+    Some((offset, abbrev))
+}
+
+fn parse_digits(text: &str) -> Option<i64> {
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        text.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Fallback for POSIX `TZ` strings that are not zoneinfo file names, e.g.
+/// `EST5`, `CST-8`, `<+07>-7`. POSIX counts the offset the other way round
+/// (what to add to local time to get UTC), so it is negated here. A DST
+/// suffix (`EST5EDT,...`) is ignored: the standard-time offset is used.
+fn posix_tz_std(name: &str) -> Option<(i64, String)> {
+    let (abbr, rest) = if let Some(rest) = name.strip_prefix('<') {
+        let end = rest.find('>')?;
+        (&rest[..end], &rest[end + 1..])
+    } else {
+        let width: usize = name
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .map(|c| c.len_utf8())
+            .sum();
+        if width == 0 {
+            return None;
+        }
+        (&name[..width], &name[width..])
+    };
+    let (sign, rest) = match rest.strip_prefix('-') {
+        Some(rest) => (-1i64, rest),
+        None => (1i64, rest.strip_prefix('+').unwrap_or(rest)),
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() > 3 {
+        return None;
+    }
+    let hours = parse_digits(parts.first().copied()?)?;
+    let minutes = parts.get(1).map_or(Some(0), |p| parse_digits(p))?;
+    let seconds = parts.get(2).map_or(Some(0), |p| parse_digits(p))?;
+    if hours > 24 || minutes > 59 || seconds > 59 {
+        return None;
+    }
+    Some((
+        -(sign * (hours * 3_600 + minutes * 60 + seconds)),
+        abbr.to_string(),
+    ))
+}
+
+/// Resolve a `TZ` value (zone name, absolute path, or POSIX rule string)
+/// to the offset/abbreviation in effect at `ts`.
+fn offset_for_tz_name(name: &str, ts: i64) -> Option<(i64, String)> {
+    let name = name.strip_prefix(':').unwrap_or(name);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if Path::new(name).is_absolute() {
+        candidates.push(PathBuf::from(name));
+    } else {
+        if let Ok(dir) = env::var("TZDIR") {
+            if !dir.is_empty() {
+                candidates.push(Path::new(&dir).join(name));
+            }
+        }
+        for dir in [
+            "/usr/share/zoneinfo",
+            "/usr/share/zoneinfo.default",
+            "/etc/zoneinfo",
+        ] {
+            candidates.push(Path::new(dir).join(name));
+        }
+    }
+    for candidate in &candidates {
+        if let Ok(data) = fs::read(candidate) {
+            if let Some(found) = tzif_offset_at(&data, ts) {
+                return Some(found);
+            }
+        }
+    }
+    posix_tz_std(name)
+}
+
+/// `(offset, abbreviation)` for the system zone at `ts`, from `TZ` or
+/// `/etc/localtime` TZif data. Pure Rust; no `date(1)` subprocess.
+fn zone_offset_at(ts: i64) -> Option<(i64, String)> {
+    if let Ok(tz) = env::var("TZ") {
+        let tz = tz.trim();
+        if !tz.is_empty() {
+            if let Some(found) = offset_for_tz_name(tz, ts) {
+                return Some(found);
+            }
+        }
+    }
+    let data = fs::read("/etc/localtime").ok()?;
+    tzif_offset_at(&data, ts)
+}
+
+/// Seconds east of UTC and the zone abbreviation (`%Z`), cached for
+/// `OFFSET_REFRESH`. When the zone cannot be determined the last known
+/// answer is kept, and UTC is used only if there never was one.
+fn local_offset_and_abbrev() -> (i64, String) {
+    let cached = {
+        let guard = OFFSET_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|(at, offset, abbrev)| (*at, *offset, abbrev.clone()))
+    };
+    if let Some((at, offset, abbrev)) = &cached {
+        if at.elapsed() < OFFSET_REFRESH {
+            return (*offset, abbrev.clone());
+        }
+    }
+    let (offset, abbrev) = zone_offset_at(unix_seconds() as i64)
+        .or_else(|| cached.map(|(_, offset, abbrev)| (offset, abbrev)))
+        .unwrap_or_else(|| (0, String::new()));
+    *OFFSET_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((Instant::now(), offset, abbrev.clone()));
+    (offset, abbrev)
+}
+
+fn local_offset_secs() -> i64 {
+    local_offset_and_abbrev().0
 }
 
 fn format_clock_and_date() -> (String, String) {
     format_local(unix_seconds() as i64 + local_offset_secs())
 }
 
+/// Calendar/clock fields of a moment already shifted to local time.
+struct CivilParts {
+    year: i32,
+    month: u32,
+    day: u32,
+    /// Monday = 0.
+    weekday: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+}
+
+fn civil_parts(local_secs: i64) -> CivilParts {
+    let days = local_secs.div_euclid(86_400);
+    let tod = local_secs.rem_euclid(86_400);
+    let (year, month, day, weekday) = civil_from_days(days);
+    CivilParts {
+        year,
+        month,
+        day,
+        weekday,
+        hour: ((tod / 3_600) % 24) as u32,
+        minute: ((tod % 3_600) / 60) as u32,
+        second: (tod % 60) as u32,
+    }
+}
+
 /// Format a time given as seconds since the epoch *already shifted to local
 /// time*, as `("HH:MM", "Wed, Nov 25, 2026")`.
 fn format_local(local_secs: i64) -> (String, String) {
-    let days = local_secs.div_euclid(86_400);
-    let tod = local_secs.rem_euclid(86_400);
-    let hour = (tod / 3_600) % 24;
-    let minute = (tod % 3_600) / 60;
-    let (year, month, day, weekday) = civil_from_days(days);
+    let p = civil_parts(local_secs);
 
     const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
 
-    let time_str = format!("{hour:02}:{minute:02}");
+    let time_str = format!("{:02}:{:02}", p.hour, p.minute);
     let date_str = format!(
         "{}, {} {:02}, {}",
-        WEEKDAYS[weekday as usize],
-        MONTHS[month.saturating_sub(1) as usize],
-        day,
-        year
+        WEEKDAYS[p.weekday as usize],
+        MONTHS[p.month.saturating_sub(1) as usize],
+        p.day,
+        p.year
     );
     (time_str, date_str)
 }
@@ -190,22 +400,93 @@ pub fn clock_text(caps_lock: bool) -> String {
     format!("{time_str}{caps}")
 }
 
-/// Formats date/time using `date` if given a strftime format (e.g. `"+%Y-%m-%d"`).
+/// Format the local date/time with a small pure-Rust subset of strftime,
+/// e.g. `"+%Y-%m-%d"` (the leading `+` is accepted and ignored, matching
+/// the old `date(1)` invocation). Supported specifiers: `%Y %m %d %e %H %M
+/// %S %a %A %b %B %h %F %T %R %z %Z %%`. Unknown specifiers are passed
+/// through literally. An empty format yields the bar date string.
 pub fn date_output(fmt: &str) -> String {
-    if !fmt.is_empty() {
-        if let Ok(out) = output_with_timeout(Command::new("date").arg(fmt), DATE_CMD_TIMEOUT) {
-            if out.status.success() {
-                if let Ok(s) = String::from_utf8(out.stdout) {
-                    let trimmed = s.trim_end_matches(&['\r', '\n'][..]).to_owned();
-                    if !trimmed.is_empty() {
-                        return trimmed;
-                    }
-                }
+    let fmt = fmt.strip_prefix('+').unwrap_or(fmt);
+    if fmt.is_empty() {
+        return format_clock_and_date().1;
+    }
+    let (offset, abbrev) = local_offset_and_abbrev();
+    let p = civil_parts(unix_seconds() as i64 + offset);
+
+    const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const WEEKDAYS_FULL: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const MONTHS_FULL: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+
+    let weekday = p.weekday as usize;
+    let month = p.month.saturating_sub(1) as usize;
+    let mut out = String::new();
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let Some(spec) = chars.next() else {
+            out.push('%');
+            break;
+        };
+        match spec {
+            'Y' => out.push_str(&format!("{:04}", p.year)),
+            'm' => out.push_str(&format!("{:02}", p.month)),
+            'd' => out.push_str(&format!("{:02}", p.day)),
+            'e' => out.push_str(&format!("{:2}", p.day)),
+            'H' => out.push_str(&format!("{:02}", p.hour)),
+            'M' => out.push_str(&format!("{:02}", p.minute)),
+            'S' => out.push_str(&format!("{:02}", p.second)),
+            'a' => out.push_str(WEEKDAYS[weekday]),
+            'A' => out.push_str(WEEKDAYS_FULL[weekday]),
+            'b' | 'h' => out.push_str(MONTHS[month]),
+            'B' => out.push_str(MONTHS_FULL[month]),
+            'F' => out.push_str(&format!("{:04}-{:02}-{:02}", p.year, p.month, p.day)),
+            'T' => out.push_str(&format!("{:02}:{:02}:{:02}", p.hour, p.minute, p.second)),
+            'R' => out.push_str(&format!("{:02}:{:02}", p.hour, p.minute)),
+            'z' => {
+                let sign = if offset < 0 { '-' } else { '+' };
+                let abs = offset.abs();
+                out.push_str(&format!(
+                    "{sign}{:02}{:02}",
+                    abs / 3_600,
+                    (abs % 3_600) / 60
+                ));
+            }
+            'Z' => out.push_str(&abbrev),
+            '%' => out.push('%'),
+            other => {
+                out.push('%');
+                out.push(other);
             }
         }
     }
-    let (_, date_str) = format_clock_and_date();
-    date_str
+    out
 }
 
 /// Spawns a background ticker thread that periodically updates root properties
@@ -366,8 +647,146 @@ mod tests {
         assert_eq!(scale_font_px(f32::NAN, 96.0), 12.0);
     }
 
+    /// Build a single-block TZif file: `times` transitions with 8-byte (v2)
+    /// or 4-byte entries selecting ttinfos `(offset, isdst, abbr_index)`.
+    fn make_tzif(
+        version: u8,
+        times: &[i64],
+        indices: &[u8],
+        ttinfos: &[(i32, u8, u8)],
+        chars: &[u8],
+    ) -> Vec<u8> {
+        fn block(
+            out: &mut Vec<u8>,
+            version: u8,
+            times: &[i64],
+            indices: &[u8],
+            ttinfos: &[(i32, u8, u8)],
+            chars: &[u8],
+            size8: bool,
+        ) {
+            out.extend_from_slice(b"TZif");
+            out.push(version);
+            out.resize(out.len() + 15, 0);
+            for count in [
+                0u32,
+                0,
+                0,
+                times.len() as u32,
+                ttinfos.len() as u32,
+                chars.len() as u32,
+            ] {
+                out.extend_from_slice(&count.to_be_bytes());
+            }
+            for &t in times {
+                if size8 {
+                    out.extend_from_slice(&t.to_be_bytes());
+                } else {
+                    out.extend_from_slice(&(t as i32).to_be_bytes());
+                }
+            }
+            out.extend_from_slice(indices);
+            for &(offset, isdst, abbr) in ttinfos {
+                out.extend_from_slice(&offset.to_be_bytes());
+                out.push(isdst);
+                out.push(abbr);
+            }
+            out.extend_from_slice(chars);
+        }
+        let mut out = Vec::new();
+        if version >= b'2' {
+            // v1 block with decoy offsets, then the real v2 block.
+            let decoys: Vec<(i32, u8, u8)> = ttinfos.iter().map(|_| (111, 0, 0)).collect();
+            block(&mut out, b'2', times, indices, &decoys, chars, false);
+            block(&mut out, b'2', times, indices, ttinfos, chars, true);
+        } else {
+            block(&mut out, version, times, indices, ttinfos, chars, false);
+        }
+        out
+    }
+
     #[test]
-    fn parses_utc_offsets_from_date() {
+    fn tzif_v1_selects_offset_and_abbreviation_by_transition() {
+        let data = make_tzif(
+            0,
+            &[1_000, 2_000],
+            &[0, 1],
+            &[(3_600, 0, 0), (7_200, 1, 4)],
+            b"AAA\0BBB\0",
+        );
+        // Before the first transition: first standard-time ttinfo.
+        assert_eq!(tzif_offset_at(&data, 500), Some((3_600, "AAA".to_string())));
+        assert_eq!(
+            tzif_offset_at(&data, 1_500),
+            Some((3_600, "AAA".to_string()))
+        );
+        assert_eq!(
+            tzif_offset_at(&data, 2_500),
+            Some((7_200, "BBB".to_string()))
+        );
+    }
+
+    #[test]
+    fn tzif_v2_prefers_the_64bit_block() {
+        let data = make_tzif(
+            b'2',
+            &[1_000, 2_000],
+            &[1, 0],
+            &[(3_600, 0, 0), (7_200, 1, 4)],
+            b"AAA\0BBB\0",
+        );
+        assert_eq!(
+            tzif_offset_at(&data, 1_500),
+            Some((7_200, "BBB".to_string()))
+        );
+        assert_eq!(
+            tzif_offset_at(&data, 2_500),
+            Some((3_600, "AAA".to_string()))
+        );
+    }
+
+    #[test]
+    fn tzif_rejects_malformed_data() {
+        assert_eq!(tzif_offset_at(&[], 0), None);
+        assert_eq!(tzif_offset_at(b"TZif", 0), None);
+        assert_eq!(tzif_offset_at(b"NOPE....................", 0), None);
+        let mut truncated = make_tzif(0, &[1_000], &[0], &[(3_600, 0, 0)], b"AAA\0");
+        truncated.truncate(10);
+        assert_eq!(tzif_offset_at(&truncated, 0), None);
+    }
+
+    #[test]
+    fn posix_tz_strings_negate_the_offset() {
+        assert_eq!(posix_tz_std("EST5"), Some((-5 * 3_600, "EST".to_string())));
+        assert_eq!(posix_tz_std("CST-8"), Some((8 * 3_600, "CST".to_string())));
+        assert_eq!(posix_tz_std("UTC0"), Some((0, "UTC".to_string())));
+        assert_eq!(
+            posix_tz_std("<+07>-7"),
+            Some((7 * 3_600, "+07".to_string()))
+        );
+        assert_eq!(posix_tz_std("CET-1:30"), Some((5_400, "CET".to_string())));
+        assert_eq!(posix_tz_std("EST"), None);
+        assert_eq!(posix_tz_std(""), None);
+        assert_eq!(posix_tz_std("EST25"), None);
+    }
+
+    #[test]
+    fn date_output_expands_the_supported_specifiers() {
+        let ymd = date_output("+%Y-%m-%d");
+        assert_eq!(ymd.len(), 10, "got {ymd:?}");
+        assert_eq!(ymd.as_bytes()[4], b'-');
+        assert_eq!(ymd.as_bytes()[7], b'-');
+        let hm = date_output("%H:%M");
+        assert_eq!(hm.len(), 5, "got {hm:?}");
+        assert_eq!(hm.as_bytes()[2], b':');
+        assert!(date_output("%F").len() == 10);
+        assert!(date_output("%Y|%%").ends_with('%'));
+        assert!(!date_output("").is_empty());
+        assert!(!date_output("%z").is_empty());
+    }
+
+    #[test]
+    fn parses_utc_offset_text() {
         assert_eq!(parse_utc_offset("+0700\n"), Some(7 * 3_600));
         assert_eq!(parse_utc_offset("-0530"), Some(-(5 * 3_600 + 30 * 60)));
         assert_eq!(parse_utc_offset("+05:45"), Some(5 * 3_600 + 45 * 60));
