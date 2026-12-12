@@ -68,7 +68,7 @@ impl Wm {
         if tiled.first() == Some(&key) && tiled.len() == 1 {
             return;
         }
-        // Upstream `pop()`: move the focused client to the head of the
+        // `pop()`: move the focused client to the head of the
         // tiling order, making it the master window.
         let mon = &mut self.monitors[idx];
         mon.clients.retain(|&k| k != key);
@@ -172,7 +172,7 @@ impl Wm {
                 client.remember_floating_geom();
             }
             // `arrange` skips floating clients, so push the restored geometry
-            // to the X window here (upstream calls `resize()`).
+            // to the X window here.
             self.conn
                 .configure_window(
                     window,
@@ -192,7 +192,7 @@ impl Wm {
         self.arrange(mon_idx);
     }
 
-    /// Port of upstream `setfullscreen()`. Entering fullscreen saves the
+    /// `setfullscreen()`. Entering fullscreen saves the
     /// floating/border state and resizes and raises the client; leaving it
     /// restores that state and rearranges the monitor.
     pub fn set_fullscreen(&mut self, key: usize, enabled: bool) {

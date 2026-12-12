@@ -4,7 +4,7 @@ version = "2.1.1"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
-description = "A safe, pure-Rust port of the kafudz/dwm-rs patch set"
+description = "A safe, pure-Rust dynamic window manager for X11 with a built-in compositor"
 readme = "README.md"
 repository = "https://codeberg.org/kafudz/dwm-rs"
 

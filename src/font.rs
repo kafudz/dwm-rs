@@ -1,9 +1,10 @@
 //! Xft-like text rendering in pure Rust.
 //!
-//! Upstream dwm renders the bar with Xft/FreeType. `x11rb` speaks only the core
-//! X protocol, so this module loads the configured font with `fontdb`,
-//! rasterises glyphs with `fontdue`, and blits the resulting 24-bit image with
-//! `PutImage`. The public surface mirrors the small part of Xft that dwm uses:
+//! Text rendering without Xft: `x11rb` speaks only the core X protocol,
+//! so this module loads the configured font with `fontdb`, rasterises
+//! glyphs with `fontdue`, and blits the resulting 24-bit image with
+//! `PutImage`. The public surface mirrors the small part of Xft that the
+//! bar code needs:
 //! text extents, a font height, and aligned text drawing.
 
 use std::cell::RefCell;
@@ -361,7 +362,7 @@ impl FontSet {
         let fonts = vec![primary];
 
         // Derive the same three numbers Xft exposes: ascent, descent and the
-        // line height used by `drw->fonts->h` in upstream's bar code.
+        // line height used by `drw->fonts->h` in the bar code.
         // Use standard ASCII with ascenders/descenders since Nerd Font glyphs
         // may be stripped in some environments or missing in fallback fonts.
         let sample = "Hxg123jqpy";
@@ -573,7 +574,7 @@ impl FontSet {
     }
 
     /// Draw `text` into a 24-bit ZPixmap buffer, clipped to `width` pixels
-    /// starting at `x`. Returns `x + width`, like upstream's `drw_text()`.
+    /// starting at `x`. Returns `x + width`, like the `drw_text()`.
     pub fn draw_text(
         &self,
         buf: &mut [u32],
@@ -594,7 +595,7 @@ impl FontSet {
         for c in text.chars() {
             let advance = self.advance(c) as i64;
             if cx + advance > right {
-                // Upstream replaces the overflowing tail with an ellipsis.
+                // Replaces the overflowing tail with an ellipsis.
                 for e in "...".chars() {
                     let ea = self.advance(e) as i64;
                     if cx + ea > right {

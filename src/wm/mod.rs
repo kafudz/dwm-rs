@@ -329,7 +329,7 @@ impl Wm {
             .get_text_opt(&conn, root, atoms.system_status)
             .unwrap_or_default();
 
-        // Upstream `setup()` gives the root window a left_ptr cursor; without
+        // `setup()` gives the root window a left_ptr cursor; without
         // one the pointer can be invisible. The core "cursor" font needs no
         // extra crate features or theme files.
         set_root_cursor(&conn, root);
@@ -351,7 +351,7 @@ impl Wm {
                 .event_mask(EventMask::STRUCTURE_NOTIFY),
         )?;
 
-        // Same order and membership as upstream's `netatom[NetLast]` array.
+        // Same order and membership as the `netatom[NetLast]` array.
         let supported = [
             atoms.net_supported,
             atoms.net_wm_name,

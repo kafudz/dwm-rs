@@ -293,7 +293,7 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
                     wm.set_fullscreen(key, enabled);
                 }
             } else if e.type_ == wm.atoms.net_active_window {
-                // Upstream does not steal focus: an activation request for a
+                // Does not steal focus: an activation request for a
                 // non-selected client only marks it urgent.
                 if wm.focused_client() != Some(key) && !wm.clients[key].is_urgent {
                     wm.set_urgent(key, true);
@@ -395,7 +395,7 @@ fn handle_button(
             if !wm.tag_is_drawn(idx, 1u32 << i, occupied) {
                 continue;
             }
-            // Upstream uses TEXTW(), which is the Xft text extent plus lrpad.
+            // Uses TEXTW(), which is the Xft text extent plus lrpad.
             let w = wm.bar.workspace_text_width(label) + lrpad;
             if x >= cursor && x < cursor + w as i32 {
                 region = Click::TagBar;
@@ -505,7 +505,7 @@ fn handle_button(
         return;
     }
     if let Some(key) = wm.client_key(window) {
-        // Upstream `buttonpress()`: focus the clicked client, run any
+        // `buttonpress()`: focus the clicked client, run any
         // modifier+button action while the passive grab is still active, and
         // only then replay the click that the click-to-focus grab froze.
         // Replaying before `movemouse()`/`resizemouse()` releases the grab too
@@ -547,7 +547,7 @@ fn handle_property(wm: &mut Wm, window: Window, atom: Atom, state: Property) {
         let _ = wm.refresh_systray();
         return;
     }
-    // Upstream ignores property deletions for managed clients.
+    // Ignores property deletions for managed clients.
     if state == Property::DELETE {
         return;
     }

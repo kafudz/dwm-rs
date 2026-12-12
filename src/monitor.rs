@@ -43,11 +43,11 @@ pub struct Monitor {
     /// Focus order, most recently focused first.
     pub stack: Vec<usize>,
     pub selected_tags: u32,
-    /// The inactive tag set, i.e. upstream `tagset[seltags ^ 1]`.
+    /// The inactive tag set (the other of the two tag slots).
     pub previous_tags: u32,
-    /// Which of the two tag slots is active (`seltags` upstream).
+    /// Index of the active tag slot (0 or 1).
     pub selected_tagset: usize,
-    /// The two layouts remembered per monitor, as upstream's `lt[2]`.
+    /// The two layouts remembered per monitor (two slots).
     pub layout_slots: [LayoutKind; 2],
     pub selected_layout: usize,
     pub master_count: usize,
@@ -113,7 +113,7 @@ impl Monitor {
     }
 
     /// Which saved slot a tag selection belongs to: `0` for all tags, otherwise
-    /// the lowest selected tag (1-based), like upstream `pertag->curtag`.
+    /// the lowest selected tag (1-based).
     pub fn tag_slot(mask: u32) -> usize {
         let mask = mask & TAGMASK;
         if mask == 0 || mask == TAGMASK {
@@ -148,7 +148,7 @@ impl Monitor {
         self.layout_slots[self.selected_layout.min(1)]
     }
 
-    /// Upstream `setlayout()`: choose a slot, switching slots when the
+    /// `setlayout()`: choose a slot, switching slots when the
     /// requested layout is not already selected.
     pub fn set_layout_kind(&mut self, kind: LayoutKind) {
         self.selected_layout = self.selected_layout.min(1);
@@ -158,7 +158,7 @@ impl Monitor {
         self.layout_slots[self.selected_layout.min(1)] = kind;
     }
 
-    /// Upstream `setlayout(NULL)`: switch to the other remembered layout.
+    /// `setlayout(NULL)`: switch to the other remembered layout.
     pub fn toggle_layout_slot(&mut self) {
         self.selected_layout = (self.selected_layout.min(1)) ^ 1;
     }

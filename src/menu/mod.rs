@@ -227,7 +227,7 @@ impl MenuState {
     fn replace_query(&mut self, chars: Vec<char>, apps: &[DesktopApp], visible_rows: usize) {
         self.cursor = self.cursor.min(chars.len());
         self.query = chars.into_iter().collect();
-        // Trim whitespace for the search needle, matching upstream behavior.
+        // Trim whitespace for the search needle, as the needle is trimmed.
         self.query_lower = self
             .query
             .trim()

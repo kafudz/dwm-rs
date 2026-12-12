@@ -127,7 +127,7 @@ impl Wm {
         self.draw_bar(mon_idx);
     }
 
-    /// Port of upstream `restack()`: keep tiled clients below the bar in focus
+    /// `restack()`: keep tiled clients below the bar in focus
     /// order, and raise a floating selection above everything else.
     pub(crate) fn restack(&mut self, mon_idx: usize) {
         let Some(mon) = self.monitors.get(mon_idx) else {
@@ -189,7 +189,7 @@ impl Wm {
         self.monitors[mon_idx].restack_applied = Some(signature);
     }
 
-    /// Send the synthetic `ConfigureNotify` upstream uses to tell a tiled or
+    /// Send the synthetic `ConfigureNotify` used to tell a tiled or
     /// border-changed client about the geometry dwm assigned it.
     pub(crate) fn send_configure_notify(&self, key: usize) {
         let Some(client) = self.clients.get(key) else {
@@ -213,7 +213,7 @@ impl Wm {
             .ok();
     }
 
-    /// Upstream's `showhide()` moves hidden clients off-screen instead of
+    /// The `showhide()` moves hidden clients off-screen instead of
     /// unmapping them, so tag switches do not generate UnmapNotify events.
     pub(crate) fn show_hide(&mut self, mon_idx: usize) {
         let Some(mon) = self.monitors.get(mon_idx) else {

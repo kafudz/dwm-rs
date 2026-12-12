@@ -151,7 +151,7 @@ pub fn split_evenly(total: u32, n: usize) -> Vec<u32> {
 
 /// Width reserved for the root-window status text.
 ///
-/// Upstream `statuswidth()` is `TEXTW(stext) - lrpad / 2 + 2`; since `TEXTW`
+/// `statuswidth()` is `TEXTW(stext) - lrpad / 2 + 2`; since `TEXTW`
 /// is the text width plus `lrpad`, this is `text_width + lrpad / 2 + 2` for
 /// visible text. An empty status string reserves nothing, so no blank gutter
 /// is left at the bar's right edge.

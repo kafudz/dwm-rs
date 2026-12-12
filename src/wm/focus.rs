@@ -3,7 +3,7 @@
 use super::*;
 
 impl Wm {
-    /// Port of upstream `focus()`. A hidden client falls back to the first
+    /// `focus()`. A hidden client falls back to the first
     /// visible one on its monitor; `never_focus` clients are still selected,
     /// raised and recorded in `_NET_ACTIVE_WINDOW`, but never take X input.
     pub fn focus(&mut self, key: usize) {
@@ -56,7 +56,7 @@ impl Wm {
             }
         }
         if let Some(pk) = previous_key {
-            // Upstream `unfocus()`: the old client goes back to click-to-focus.
+            // `unfocus()`: the old client goes back to click-to-focus.
             self.grab_buttons(pk, false).ok();
         }
 
@@ -88,7 +88,7 @@ impl Wm {
         self.grab_buttons(key, true).ok();
         self.focused = Some(key);
 
-        // Upstream's `setfocus()` always sends WM_TAKE_FOCUS, even to clients
+        // The `setfocus()` always sends WM_TAKE_FOCUS, even to clients
         // that declined keyboard input.
         let event = crate::systray::client_message_bytes(
             window,
@@ -107,7 +107,7 @@ impl Wm {
         self.draw_all_bars();
     }
 
-    /// Upstream `focusstack()`: walk `m->clients` (tiling order), not the
+    /// `focusstack()`: walk `m->clients` (tiling order), not the
     /// focus stack, and skip hidden clients.
     /// Focus the nearest visible window in a cardinal direction from the
     /// currently focused one, by window centre (`Alt`+arrows). No-op at
@@ -203,7 +203,7 @@ impl Wm {
             }
         } else {
             // Last visible client before the selection; if none, the last
-            // visible client at or after it (upstream wraps this way).
+            // visible client at or after it (wrapping around).
             for &k in order.iter().take(pos) {
                 if visible(k) {
                     target = Some(k);
@@ -236,7 +236,7 @@ impl Wm {
         if let Some(k) = next {
             self.focus(k);
         } else {
-            // Upstream `focus(NULL)` deletes the active-window property and
+            // `focus(NULL)` deletes the active-window property and
             // restores the click grab on the client that just lost focus.
             if let Some(k) = self.focused.take().filter(|&k| self.clients.contains(k)) {
                 let window = self.clients.get(k).map(|c| c.window);
@@ -288,7 +288,7 @@ impl Wm {
         let new = (old as i32 + dir).rem_euclid(n) as usize;
         self.monitors[old].detach(key);
         self.clients[key].monitor = new;
-        // Upstream `sendmon()` adopts the destination monitor's active tags.
+        // `sendmon()` adopts the destination monitor's active tags.
         self.clients[key].tags = self.monitors[new].selected_tags;
         self.attach_client(key, new);
         self.update_client_desktop(key);
@@ -300,7 +300,7 @@ impl Wm {
 
     // ---------------------------------------------------------------- tags
 
-    /// Upstream `view()`: switch the active tag slot, writing a new tag set
+    /// `view()`: switch the active tag slot, writing a new tag set
     /// only when the requested mask is non-zero.
     pub fn view(&mut self, mask: u32) {
         let idx = self.focused_monitor;
@@ -340,7 +340,7 @@ impl Wm {
         self.refresh_systray().ok();
     }
 
-    /// Upstream `toggleview()`: mutate only the active slot; a zero result is
+    /// `toggleview()`: mutate only the active slot; a zero result is
     /// ignored so the user can never land on an empty tag set.
     pub fn toggle_view(&mut self, mask: u32) {
         let idx = self.focused_monitor;
@@ -365,7 +365,7 @@ impl Wm {
         let Some(key) = self.focused_client() else {
             return;
         };
-        // Upstream ignores an empty tag mask; applying it would hide the
+        // Ignores an empty tag mask; applying it would hide the
         // client on every tag with no way to bring it back.
         if mask & TAGMASK == 0 {
             return;
@@ -382,7 +382,7 @@ impl Wm {
         let Some(key) = self.focused_client() else {
             return;
         };
-        // Upstream `toggletag()` ignores a result of 0: an untagged client is
+        // `toggletag()` ignores a result of 0: an untagged client is
         // invisible on every tag with no way to bring it back.
         let new = self.clients[key].tags ^ (mask & TAGMASK);
         if new == 0 {

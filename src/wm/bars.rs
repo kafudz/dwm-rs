@@ -115,7 +115,7 @@ impl Wm {
         let Some(mon) = self.monitors.get_mut(idx) else {
             return;
         };
-        // Upstream toggles only `selmon`.
+        // Toggles only `selmon`.
         mon.showbar = !mon.showbar;
         mon.sync_geometry(bar_height, self.config.top_bar);
         self.place_bar_windows().ok();
@@ -147,9 +147,8 @@ impl Wm {
         supports_delete
     }
 
-    /// Width reserved for the tray on one monitor. Upstream's
-    /// `getsystraywidth(m)` returns zero on every monitor the tray does not
-    /// currently belong to.
+    /// Width reserved for the tray on one monitor: zero on every monitor
+    /// the tray does not currently belong to.
     pub(crate) fn systray_width_for(&self, mon_idx: usize) -> u32 {
         let Some(tray) = self.systray.as_ref() else {
             return 0;

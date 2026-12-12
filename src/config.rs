@@ -1,4 +1,5 @@
-//! Compile-time configuration mirroring the upstream `config.def.h`.
+//! Compile-time configuration: keybindings, colours, fonts, rules and
+//! layouts in one place. Edit and rebuild to change behaviour.
 
 use crate::keys::{
     Action, ButtonBinding, Click, Direction, KeyBinding, MenuMode, CONTROL, MODKEY, SHIFT,
@@ -59,11 +60,11 @@ pub struct Config {
     /// Display DPI used for bar geometry. Bar-relative text and spacing scale
     /// separately from `bar_height / BASE_BAR_HEIGHT`.
     pub dpi: f32,
-    /// 0 means "font height + 2", as upstream.
+    /// 0 means "font height + 2".
     pub bar_height: u32,
     /// Gap between the status area and the tag/layout area.
     pub status_gap: u32,
-    /// Fontconfig pattern, parsed like upstream's Xft font string.
+    /// Fontconfig pattern, parsed like the Xft font string.
     pub font: &'static str,
     /// Fontconfig pattern for workspace/tag numbers. Empty inherits `font`.
     pub workspace_font: &'static str,
@@ -196,7 +197,7 @@ const BASE_KEYS: &[KeyBinding] = &[
         key: XF86_AUDIO_MUTE,
         action: Action::Spawn(VOL_MUTE),
     },
-    // Programs and window commands, in upstream `config.h` order. The two
+    // Programs and window commands, in config order. The two
     // Mod+P and Mod+O open the built-in Rust menu; no dmenu binary is needed.
     KeyBinding {
         mods: MODKEY,
@@ -367,7 +368,7 @@ const BASE_KEYS: &[KeyBinding] = &[
     },
 ];
 
-/// Tag keys follow upstream's `TAGKEYS` macro exactly.
+/// Tag keys follow the `TAGKEYS` macro exactly.
 pub const fn tag_keys(tag: usize) -> [KeyBinding; 4] {
     let bit = 1u32 << tag;
     let key = XK_1 + tag as u32;
@@ -603,7 +604,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_matches_upstream_structure() {
+    fn config_structure_matches_defaults() {
         assert_eq!(DEFAULT_CONFIG.layouts.len(), 4);
         assert_eq!(DEFAULT_CONFIG.tags.len(), NUM_TAGS);
         assert_eq!(DEFAULT_CONFIG.border_px, 1);

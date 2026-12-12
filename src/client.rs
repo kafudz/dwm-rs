@@ -30,7 +30,7 @@ impl SizeHints {
     /// Clamp a proposed size to the client's size hints, as dwm's
     /// `applysizehints()` does. `interact` selects the interactive path for
     /// position clamping; increments and aspect ratios are applied in both
-    /// cases, exactly as upstream does. `min_dimension` is the bar height,
+    /// cases. `min_dimension` is the bar height,
     /// which dwm uses as a floor for every client size.
     pub fn apply(&self, r: Rect, _interact: bool, min_dimension: u32) -> Rect {
         let mut w = r.w.max(1).max(min_dimension) as i64;
@@ -104,7 +104,7 @@ pub struct Client {
     pub floating_geom: Rect,
     /// Geometry to restore after leaving fullscreen.
     pub restore_geom: Option<Rect>,
-    /// Current X border width (`c->bw` upstream).
+    /// Current X border width.
     pub border_width: u16,
     /// Floating state and border width before entering fullscreen.
     pub restore_floating: bool,

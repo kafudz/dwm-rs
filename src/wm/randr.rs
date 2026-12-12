@@ -89,9 +89,9 @@ impl Wm {
             return Ok(());
         }
 
-        // Preserve all per-monitor state across hotplug. Upstream's
-        // updategeom() keeps the same Monitor objects; rebuilding them from
-        // scratch here would silently reset tags, layouts and the focus stack.
+        // Preserve all per-monitor state across hotplug: keep the same
+        // Monitor objects; rebuilding them from scratch here would silently
+        // reset tags, layouts and the focus stack.
         let old_monitors = std::mem::take(&mut self.monitors);
         let last = old_monitors.len().saturating_sub(1);
         let mut monitors = Vec::with_capacity(rects.len());

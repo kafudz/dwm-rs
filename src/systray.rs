@@ -469,7 +469,7 @@ impl Systray {
         Ok(())
     }
 
-    /// Port of upstream `updatesystrayiconstate()`.
+    /// `updatesystrayiconstate()`.
     pub fn update_icon_state(
         &mut self,
         conn: &RustConnection,
@@ -536,7 +536,7 @@ impl Systray {
         Ok(())
     }
 
-    /// Port of upstream `resizerequest()`/`updatesystrayicongeom()`: icons are
+    /// `resizerequest()`/`updatesystrayicongeom()`: icons are
     /// selected with `ResizeRedirect`, so their own resize requests never take
     /// effect unless the tray applies them. Returns true when `window` is a
     /// docked icon whose size was updated.
@@ -557,7 +557,7 @@ impl Systray {
         true
     }
 
-    /// Upstream's `unmapnotify()` kludge, made CPU-safe: icons sometimes unmap
+    /// The `unmapnotify()` kludge, made CPU-safe: icons sometimes unmap
     /// themselves without being destroyed, and the tray maps them again. An
     /// app that keeps doing this is deactivated after `UNMAP_STRIKE_LIMIT`
     /// retries inside `UNMAP_STRIKE_WINDOW` instead of spinning forever.
@@ -631,7 +631,7 @@ impl Systray {
             return None;
         }
         Some(match config.systray_pinning {
-            // Upstream's systraypinning is one-based.
+            // The systraypinning is one-based.
             Some(pinned) if pinned > 0 && pinned <= monitors.len() => pinned - 1,
             Some(_) => {
                 if config.systray_pinning_fail_first {

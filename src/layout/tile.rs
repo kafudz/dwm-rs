@@ -14,7 +14,7 @@ pub fn tile_rects(area: Rect, n: usize, nmaster: usize, mfact: f32) -> Vec<Rect>
         return vec![area];
     }
 
-    // Upstream allows nmaster==0: every tiled client lives in the stack.
+    // Allows nmaster==0: every tiled client lives in the stack.
     let m = nmaster.min(n);
     let factor = mfact.clamp(0.05, 0.95);
     let master_w = if m == n {
@@ -84,7 +84,7 @@ mod tests {
         let narrow = tile_rects(area, 2, 1, -10.0);
         assert!(narrow[0].w >= 50);
         // More masters than clients degrades to "all master"; zero masters
-        // is upstream's way of giving every client the stack column.
+        // is the way of giving every client the stack column.
         assert!(tile_rects(area, 2, 99, 0.55).iter().all(|r| r.w == area.w));
         assert!(tile_rects(area, 2, 0, 0.55)
             .iter()

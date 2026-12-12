@@ -1,4 +1,4 @@
-//! Window rules, matching upstream `applyrules()`.
+//! Window rules: WM_CLASS/title matching applied when a window is managed.
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::Window;
@@ -26,7 +26,7 @@ pub struct RuleResult {
 }
 
 pub fn rule_matches(rule: &Rule, class: &str, instance: &str, title: &str) -> bool {
-    // Upstream uses strstr(), not equality.
+    // Uses strstr(), not equality.
     rule.class.is_none_or(|c| class.contains(c))
         && rule.instance.is_none_or(|i| instance.contains(i))
         && rule.title.is_none_or(|t| title.contains(t))
@@ -41,7 +41,7 @@ pub fn apply<C: Connection>(rules: &[Rule], atoms: &Atoms, conn: &C, window: Win
         title
     };
 
-    // Upstream falls back to the literal string "broken" for missing hints.
+    // Falls back to the literal string "broken" for missing hints.
     let instance = if instance.is_empty() {
         "broken"
     } else {

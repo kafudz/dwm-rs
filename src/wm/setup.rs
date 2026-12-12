@@ -90,7 +90,7 @@ impl Wm {
         self.conn
             .ungrab_button(ButtonIndex::ANY, client.window, ModMask::ANY)?;
         if !focused {
-            // Click-to-focus, as upstream `grabbuttons()`: freeze the pointer
+            // Click-to-focus: freeze the pointer
             // on any click in an unfocused client; the button handler focuses
             // it and replays the click to the application.
             self.conn.grab_button(

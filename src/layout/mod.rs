@@ -29,7 +29,7 @@ pub enum LayoutKind {
 pub const WINDOW_GAP_PX: u32 = 12;
 
 impl LayoutKind {
-    /// Symbols from upstream `config.h`, including the Nerd Font glyphs.
+    /// Layout symbols, including the Nerd Font glyphs.
     /// Escapes keep the codepoints intact when the source is copied through
     /// tools that strip literal private-use characters.
     pub const fn symbol(self) -> &'static str {
@@ -41,7 +41,7 @@ impl LayoutKind {
         }
     }
 
-    /// Upstream's floating layout has a null `arrange` callback.
+    /// The floating layout has a null `arrange` callback.
     pub const fn has_arrange(self) -> bool {
         !matches!(self, Self::Floating)
     }
@@ -57,7 +57,7 @@ pub struct LayoutContext<'a> {
 /// Floating and fullscreen clients are deliberately omitted: `Wm::arrange`
 /// handles them separately.
 pub fn arrange(ctx: &LayoutContext<'_>) -> Vec<(usize, Rect)> {
-    // Upstream tiles clients in `m->clients` order (the focus stack is a
+    // Tiles clients in `m->clients` order (the focus stack is a
     // separate list used only by focusstack).
     let visible: Vec<usize> = ctx
         .monitor
@@ -118,7 +118,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn symbols_match_upstream() {
+    fn layout_symbols_match_expected_glyphs() {
         assert_eq!(LayoutKind::Clockwise.symbol(), "\u{e62a}  C");
         assert_eq!(LayoutKind::Floating.symbol(), "\u{f2d2}  F");
         assert_eq!(LayoutKind::Monocle.symbol(), "\u{eb7f}  M");

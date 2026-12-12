@@ -4,7 +4,7 @@
 pub const SHIFT: u16 = 1 << 0;
 pub const LOCK: u16 = 1 << 1; // Caps Lock
 pub const CONTROL: u16 = 1 << 2;
-/// Upstream `config.def.h` uses Mod1 (Alt) as MODKEY.
+/// `config.def.h` uses Mod1 (Alt) as MODKEY.
 pub const MODKEY: u16 = 1 << 3;
 pub const MOD2: u16 = 1 << 4; // Num Lock
 pub const MOD3: u16 = 1 << 5;

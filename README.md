@@ -1,7 +1,8 @@
 # dwm-rs
 
-A small dwm port in safe Rust for X11 (`x11rb`, `fontdue`). Based on
-[kafudz/dwm-rs](https://codeberg.org/kafudz/dwm-rs).
+A dynamic window manager for X11 written in safe Rust (`x11rb`, `fontdue`),
+with a built-in tear-free compositor, status bar and application launcher.
+No C code, no unsafe code.
 
 ## Build
 

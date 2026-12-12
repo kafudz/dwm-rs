@@ -300,7 +300,7 @@ impl Wm {
     }
 
     /// Replace a client's `_NET_WM_STATE` with the given ATOM list, using the
-    /// correct property type. Upstream keeps this list to one state at a time
+    /// correct property type. Keep this list to one state at a time
     /// (`_NET_WM_STATE_FULLSCREEN` or `_NET_WM_STATE_DEMANDS_ATTENTION`).
     pub(crate) fn write_net_wm_state(&self, window: Window, states: &[u32]) {
         if states.is_empty() {
@@ -314,7 +314,7 @@ impl Wm {
         }
     }
 
-    /// Port of upstream `updatewindowtype()`: fullscreen and dialog hints are
+    /// `updatewindowtype()`: fullscreen and dialog hints are
     /// applied when a client is managed or changes `_NET_WM_WINDOW_TYPE`.
     pub(crate) fn update_window_type(&mut self, key: usize) {
         let Some(client) = self.clients.get(key) else {
@@ -339,7 +339,7 @@ impl Wm {
         }
     }
 
-    /// Port of upstream `updatewmhints()`: urgency and keyboard-input hints.
+    /// `updatewmhints()`: urgency and keyboard-input hints.
     pub(crate) fn update_wm_hints(&mut self, key: usize) {
         let Some(client) = self.clients.get(key) else {
             return;
@@ -356,7 +356,7 @@ impl Wm {
         let urgent = flags & URGENCY_HINT != 0;
         let mut clear_focused_urgency = false;
         if is_focused && urgent {
-            // Upstream clears the hint in the property but leaves the
+            // Clears the hint in the property but leaves the
             // in-memory urgency bit alone for the selected client.
             values[0] &= !URGENCY_HINT;
             clear_focused_urgency = true;
@@ -381,7 +381,7 @@ impl Wm {
         }
     }
 
-    /// Port of upstream `seturgent()`: urgency lives in `WM_HINTS`, not in
+    /// `seturgent()`: urgency lives in `WM_HINTS`, not in
     /// `_NET_WM_STATE`. The latter is reserved for the fullscreen property this
     /// fork replaces wholesale.
     pub fn set_urgent(&mut self, key: usize, urgent: bool) {

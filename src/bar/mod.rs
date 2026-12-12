@@ -1,9 +1,9 @@
 //! Bar drawing with Xft-equivalent TrueType rendering in pure Rust.
 //!
-//! Upstream dwm rasterises text with Xft/FreeType. This module loads the same
-//! Fontconfig pattern with `fontdb`, rasterises glyphs with `fontdue`, and
-//! uploads the finished bar as a 24-bit `PutImage`. No C code or unsafe FFI is
-//! involved.
+//! Text is rasterised with `fontdue` (the pure-Rust equivalent of the
+//! Xft/FreeType path): this module loads the configured Fontconfig pattern
+//! with `fontdb`, rasterises glyphs with `fontdue`, and uploads the
+//! finished bar as a 24-bit `PutImage`. No C code or unsafe FFI is involved.
 //!
 //! CPU-stability notes:
 //! * The pixel scratch buffer and the X upload image are reused across
@@ -42,7 +42,7 @@ use crate::present;
 
 /// `WM_CLASS` advertised by every bar window.
 pub const BAR_WM_CLASS: &[u8] = b"dwm-rs\0dwm-rs\0";
-/// Upstream `STATUSGAP` from `dwm.c`.
+/// `STATUSGAP` from `dwm.c`.
 pub const STATUS_GAP: u32 = 7;
 /// Horizontal gap between independently rendered status modules.
 pub const MODULE_GAP: u32 = 5;
@@ -92,7 +92,7 @@ pub struct Bar {
     /// Main font, used for the clock/status text and the bar height.
     pub font: FontSet,
     /// Optional separate font for workspace/tag numbers. `None` means the
-    /// labels share `font`, as in upstream.
+    /// labels share `font`.
     workspace_font: Option<FontSet>,
     /// Optional separate font for the layout icons. `None` inherits `font`.
     layout_font: Option<FontSet>,
@@ -130,7 +130,7 @@ impl Bar {
         )?;
 
         // Workspace numbers can use a different face and/or size. An empty
-        // pattern inherits the main face, which is the upstream behaviour.
+        // pattern inherits the main face.
         let workspace_pattern = if config.workspace_font.is_empty() {
             config.font
         } else {
@@ -162,7 +162,7 @@ impl Bar {
             )?)
         };
 
-        // Upstream uses the configured height verbatim (scaled by DPI); zero
+        // Uses the configured height verbatim (scaled by DPI); zero
         // requests the font-derived height (`lrpad + 2`).
         let height = if config.bar_height > 0 {
             ((config.bar_height as f32) * dpi_scale(dpi))
@@ -215,7 +215,7 @@ impl Bar {
         self.workspace_font.as_ref().unwrap_or(&self.font)
     }
 
-    /// Upstream `lrpad`: the font height used for text padding and `TEXTW()`.
+    /// `lrpad`: the font height used for text padding and `TEXTW()`.
     pub fn lrpad(&self) -> u32 {
         self.font.height
     }
@@ -625,7 +625,7 @@ impl Bar {
             0,
             WindowClass::INPUT_OUTPUT,
             x11rb::COPY_FROM_PARENT,
-            // Like upstream, the bar is override-redirect: it must never be
+            // The bar is override-redirect: it must never be
             // picked up by `scan()` and managed (tiled) as a normal client.
             &CreateWindowAux::new()
                 .background_pixel(bg)
@@ -636,8 +636,7 @@ impl Bar {
                 .override_redirect(1)
                 .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS),
         )?;
-        // Keep the class hint byte-for-byte compatible with upstream's
-        // `dwm`/`dwm` bar windows.
+        // The class hint identifies the bar for rules and external tools.
         conn.change_property(
             PropMode::REPLACE,
             window,
