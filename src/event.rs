@@ -49,10 +49,13 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
         Event::UnmapNotify(e) => {
             if wm
                 .systray
-                .as_mut()
-                .is_some_and(|tray| tray.on_icon_unmap(e.window))
+                .as_ref()
+                .is_some_and(|tray| tray.is_icon(e.window))
             {
-                let _ = wm.refresh_systray();
+                if let Some(tray) = wm.systray.as_mut() {
+                    tray.on_icon_unmap(e.window);
+                }
+                wm.relayout_tray_and_bar();
                 return;
             }
             if let Some(key) = wm.client_key(e.window) {

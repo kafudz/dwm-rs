@@ -355,13 +355,32 @@ impl Systray {
 
         // Deliberately not mapped here: `refresh` maps it at its real
         // geometry, so no 1x1 artifact flashes at (0,0) during startup.
-        Ok(Some(Self {
+        let mut tray = Self {
             window,
             icons: Vec::new(),
             failed: false,
             dirty: true,
             applied: None,
-        }))
+        };
+        // Adopt icons left behind by a previous WM image (exec restart):
+        // when the old tray window died with its connection, its icons were
+        // reparented to the root; reclaim the ones carrying _XEMBED_INFO
+        // before the WM scan would manage them as ordinary windows.
+        if let Some(children) = conn
+            .query_tree(root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|tree| tree.children)
+        {
+            for child in children {
+                if child != window && xembed_flags(atoms, conn, child).is_some() {
+                    if let Err(err) = tray.handle_dock_request(conn, atoms, child, root, config) {
+                        tracing::debug!(window = child, %err, "could not adopt leftover tray icon");
+                    }
+                }
+            }
+        }
+        Ok(Some(tray))
     }
 
     pub fn is_icon(&self, window: Window) -> bool {
@@ -475,12 +494,12 @@ impl Systray {
         conn: &RustConnection,
         atoms: &Atoms,
         window: Window,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(flags) = xembed_flags(atoms, conn, window) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(icon) = self.icons.iter_mut().find(|i| i.window == window) else {
-            return Ok(());
+            return Ok(false);
         };
         let mapped = flags & XEMBED_MAPPED != 0;
         let (code, active) = if mapped && !icon.active {
@@ -488,7 +507,7 @@ impl Systray {
         } else if !mapped && icon.active {
             (XEMBED_WINDOW_DEACTIVATE, false)
         } else {
-            return Ok(());
+            return Ok(false);
         };
         icon.active = active;
         if active {
@@ -504,7 +523,7 @@ impl Systray {
         send_xembed(conn, atoms, window, code, self.window)?;
         self.dirty = true;
         conn.flush()?;
-        Ok(())
+        Ok(true)
     }
 
     /// A docked icon re-mapped itself: respect `_XEMBED_INFO` if present and

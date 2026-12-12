@@ -60,6 +60,14 @@ impl Wm {
         Ok(())
     }
 
+    /// Reposition the tray and redraw the bar from the same layout state,
+    /// so the clock never sits under a stale tray position (or vice versa)
+    /// after the tray width changes.
+    pub(crate) fn relayout_tray_and_bar(&mut self) {
+        let _ = self.refresh_systray();
+        self.draw_all_bars();
+    }
+
     pub fn handle_tray_message(&mut self, window: Window, data: [u32; 5]) -> Result<()> {
         let Some(tray) = self.systray.as_ref() else {
             return Ok(());
@@ -83,24 +91,35 @@ impl Wm {
         if let Some(tray) = self.systray.as_mut() {
             tray.handle_dock_request(&self.conn, &atoms, icon, self.root, self.config)?;
         }
-        self.refresh_systray()
+        self.relayout_tray_and_bar();
+        Ok(())
     }
 
     pub(crate) fn update_systray_icon_state(&mut self, window: Window) {
         let atoms = self.atoms;
+        let mut changed = false;
         if let Some(tray) = self.systray.as_mut() {
-            if let Err(err) = tray.update_icon_state(&self.conn, &atoms, window) {
-                tracing::warn!("failed to update tray icon state: {err}");
+            match tray.update_icon_state(&self.conn, &atoms, window) {
+                Ok(flipped) => changed = flipped,
+                Err(err) => tracing::warn!("failed to update tray icon state: {err}"),
             }
+        }
+        if changed {
+            self.relayout_tray_and_bar();
         }
     }
 
     pub(crate) fn on_systray_icon_map(&mut self, window: Window) {
         let atoms = self.atoms;
+        let mut ok = false;
         if let Some(tray) = self.systray.as_mut() {
-            if let Err(err) = tray.on_icon_map(&self.conn, &atoms, window) {
-                tracing::warn!("failed to activate tray icon: {err}");
+            match tray.on_icon_map(&self.conn, &atoms, window) {
+                Ok(()) => ok = true,
+                Err(err) => tracing::warn!("failed to activate tray icon: {err}"),
             }
+        }
+        if ok {
+            self.relayout_tray_and_bar();
         }
     }
 
