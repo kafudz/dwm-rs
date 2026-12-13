@@ -208,6 +208,8 @@ pub struct Systray {
     /// Last geometry/icon set applied to X, so refresh after a layout or tag
     /// change does not generate another Configure/MapNotify storm.
     applied: Option<AppliedLayout>,
+    /// Icon windows last written to the `_DWM_RS_TRAY_ICONS` root property.
+    published_icons: Vec<Window>,
 }
 
 /// Serialise a 32-bit `ClientMessage` event for `x11rb::send_event`.
@@ -250,7 +252,7 @@ fn set_icon_state(conn: &RustConnection, atoms: &Atoms, icon: Window, active: bo
     )
 }
 
-fn xembed_flags(atoms: &Atoms, conn: &RustConnection, window: Window) -> Option<u32> {
+pub(crate) fn xembed_flags(atoms: &Atoms, conn: &RustConnection, window: Window) -> Option<u32> {
     let values = atoms.get_u32(conn, window, atoms.xembed_info);
     if values.len() >= 2 {
         Some(values[1])
@@ -292,6 +294,7 @@ impl Systray {
             failed: true,
             dirty: false,
             applied: None,
+            published_icons: Vec::new(),
         }
     }
 
@@ -378,11 +381,23 @@ impl Systray {
             failed: false,
             dirty: true,
             applied: None,
+            published_icons: Vec::new(),
         };
         // Adopt icons left behind by a previous WM image (exec restart):
         // when the old tray window died with its connection, its icons were
-        // reparented to the root; reclaim the ones carrying _XEMBED_INFO
-        // before the WM scan would manage them as ordinary windows.
+        // reparented to the root; reclaim them before the WM scan would
+        // manage them as ordinary windows. First the ids the previous
+        // image published (real GtkStatusIcon clients often clear
+        // _XEMBED_INFO when their host window dies, which would hide them
+        // from the property scan below), then any remaining root children
+        // still carrying _XEMBED_INFO.
+        for icon in atoms.get_u32(conn, root, atoms.dwm_rs_tray_icons) {
+            if icon != window {
+                if let Err(err) = tray.handle_dock_request(conn, atoms, icon, root, config) {
+                    tracing::debug!(window = icon, %err, "could not re-adopt saved tray icon");
+                }
+            }
+        }
         if let Some(children) = conn
             .query_tree(root)
             .ok()
@@ -825,6 +840,23 @@ impl Systray {
         conn.flush()?;
         self.dirty = false;
         self.applied = Some(signature);
+        Ok(())
+    }
+
+    /// Record the docked icon windows on the root (`_DWM_RS_TRAY_ICONS`) so
+    /// a restarted WM can re-adopt them even if their apps clear
+    /// `_XEMBED_INFO` when this tray window dies. Writes only on change.
+    pub fn publish_icon_list(
+        &mut self,
+        conn: &RustConnection,
+        atoms: &Atoms,
+        root: Window,
+    ) -> Result<()> {
+        let ids: Vec<Window> = self.icons.iter().map(|i| i.window).collect();
+        if ids != self.published_icons {
+            atoms.set_u32_as(conn, root, atoms.dwm_rs_tray_icons, atoms.cardinal, &ids)?;
+            self.published_icons = ids;
+        }
         Ok(())
     }
 

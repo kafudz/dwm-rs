@@ -210,6 +210,8 @@ pub struct Wm {
     /// Caught event-loop panics within the current window (see `run`).
     panic_count: u32,
     panic_window_start: Instant,
+    /// Last orphan tray-icon adoption scan (see `adopt_orphaned_icons`).
+    tray_orphan_scan_at: Option<Instant>,
     /// Detects Linux suspend/resume without a polling thread.
     resume_detector: crate::power::ResumeDetector,
     /// When a compositor that failed at run time is next rebuilt, and the
@@ -361,6 +363,7 @@ impl Wm {
             running: true,
             panic_count: 0,
             panic_window_start: Instant::now(),
+            tray_orphan_scan_at: None,
             randr,
             resume_detector: crate::power::ResumeDetector::new(),
             compositor_retry: None,

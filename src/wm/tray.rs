@@ -15,6 +15,7 @@ impl Wm {
                 Err(error) => tracing::warn!("could not retry system tray startup: {error}"),
             }
         }
+        self.adopt_orphaned_icons();
         let target = self.systray.as_ref().and_then(|tray| {
             tray.target_monitor_index(&self.monitors, self.focused_monitor, self.config)
         });
@@ -57,7 +58,75 @@ impl Wm {
                 clock_text_right,
             })?;
         }
+        if let Some(tray) = self.systray.as_mut() {
+            crate::util::discard_logged(
+                tray.publish_icon_list(&self.conn, &self.atoms, self.root),
+                "publish tray icon list",
+            );
+        }
         Ok(())
+    }
+
+    /// Re-dock tray icons that ended up orphaned on the root window (their
+    /// tray host died or was recreated and the app did not re-embed).
+    /// Candidates are windows recorded in `_DWM_RS_TRAY_ICONS` or still
+    /// carrying `_XEMBED_INFO`, excluding managed clients and our own
+    /// bar/check windows. Scans are throttled to one per 30 s and skipped
+    /// entirely while every saved icon is already docked.
+    fn adopt_orphaned_icons(&mut self) {
+        let Some(tray) = self.systray.as_ref() else {
+            return;
+        };
+        if tray.failed {
+            return;
+        }
+        if let Some(at) = self.tray_orphan_scan_at {
+            if at.elapsed() < Duration::from_secs(30) {
+                return;
+            }
+        }
+        let saved = self
+            .atoms
+            .get_u32(&self.conn, self.root, self.atoms.dwm_rs_tray_icons);
+        let missing_saved = saved.iter().any(|id| !tray.is_icon(*id));
+        if !missing_saved && !tray.icons.is_empty() {
+            return;
+        }
+        self.tray_orphan_scan_at = Some(Instant::now());
+        let Some(children) = self
+            .conn
+            .query_tree(self.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|tree| tree.children)
+        else {
+            return;
+        };
+        let atoms = self.atoms;
+        let config = self.config;
+        for child in children {
+            if child == self.wm_check || self.client_key(child).is_some() {
+                continue;
+            }
+            if self.monitors.iter().any(|m| m.bar_window == child) {
+                continue;
+            }
+            let Some(tray) = self.systray.as_mut() else {
+                return;
+            };
+            if tray.is_icon(child) || tray.window == child {
+                continue;
+            }
+            if saved.contains(&child)
+                || crate::systray::xembed_flags(&atoms, &self.conn, child).is_some()
+            {
+                if let Err(err) =
+                    tray.handle_dock_request(&self.conn, &atoms, child, self.root, config)
+                {
+                    tracing::debug!(window = child, %err, "could not adopt orphaned tray icon");
+                }
+            }
+        }
     }
 
     /// Reposition the tray and redraw the bar from the same layout state,

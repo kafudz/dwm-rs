@@ -62,6 +62,10 @@ pub struct Atoms {
     pub network_status: Atom,
     /// Root property carrying the latest Polybar-inspired system module text.
     pub system_status: Atom,
+    /// Root property listing docked tray icon windows, so a restarted WM
+    /// can re-adopt icons whose apps clear `_XEMBED_INFO` when their tray
+    /// host window dies.
+    pub dwm_rs_tray_icons: Atom,
 }
 
 impl Atoms {
@@ -112,6 +116,7 @@ impl Atoms {
             clock_tick: intern(conn, b"_DWM_RS_CLOCK_TICK")?,
             network_status: intern(conn, b"_DWM_RS_NETWORK")?,
             system_status: intern(conn, b"_DWM_RS_SYSTEM_STATUS")?,
+            dwm_rs_tray_icons: intern(conn, b"_DWM_RS_TRAY_ICONS")?,
         })
     }
 

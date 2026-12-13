@@ -18,6 +18,7 @@ fn tray(icons: Vec<Icon>) -> Systray {
         failed: false,
         dirty: false,
         applied: None,
+        published_icons: Vec::new(),
     }
 }
 

@@ -361,6 +361,22 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
             }
             wm.draw_all_bars();
         }
+        Event::SelectionClear(e) => {
+            // Our tray window lost _NET_SYSTEM_TRAY_S0: mark the tray
+            // failed so the next refresh re-acquires the selection and
+            // re-adopts the icons instead of leaving a dead tray forever.
+            if e.selection == wm.atoms.net_system_tray_s0
+                && wm
+                    .systray
+                    .as_ref()
+                    .is_some_and(|tray| tray.window == e.owner)
+            {
+                if let Some(tray) = wm.systray.as_mut() {
+                    tray.failed = true;
+                }
+                wm.relayout_tray_and_bar();
+            }
+        }
         Event::MotionNotify(_)
         | Event::ButtonRelease(_)
         | Event::FocusIn(_)
