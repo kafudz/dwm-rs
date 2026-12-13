@@ -37,7 +37,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::bar::write_pixels;
 use crate::config::{DEFAULT_CONFIG, DEFAULT_TERMINAL};
 use crate::font::{Canvas, FontSet, TextPlacement};
-use crate::keys::{KeyMap, MenuMode, CLEANMASK, CONTROL, LOCK, MOD4, SHIFT};
+use crate::keys::{KeyMap, MenuMode, CLEANMASK, CONTROL, MOD4, SHIFT};
 use crate::present;
 use crate::util::Rect;
 
@@ -721,20 +721,7 @@ fn menu_loop(ctx: MenuLoopCtx) -> Result<()> {
             Event::KeyPress(e) => {
                 let key_state = u16::from(e.state);
                 let clean = key_state & CLEANMASK;
-                let caps_letter = key_state & LOCK != 0
-                    && map
-                        .lookup(e.detail, 0)
-                        .and_then(char::from_u32)
-                        .is_some_and(char::is_alphabetic);
-                let level = if key_state & SHIFT != 0 || caps_letter {
-                    1
-                } else {
-                    0
-                };
-                let sym = map
-                    .lookup(e.detail, level)
-                    .or_else(|| map.lookup(e.detail, 0))
-                    .unwrap_or(0);
+                let sym = map.lookup_for_event(e.detail, key_state).unwrap_or(0);
 
                 if clean & CONTROL != 0 {
                     let handled = match sym {

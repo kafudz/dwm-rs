@@ -241,6 +241,21 @@ impl KeyMap {
         self.keysyms.get(idx).copied().filter(|&s| s != 0)
     }
 
+    /// Effective keysym for a key event: shift level 1 when Shift is held
+    /// or Caps Lock is on for an alphabetic key, falling back to level 0.
+    /// Password and search input must use this — level 0 alone types
+    /// uppercase letters and shifted symbols wrong.
+    pub fn lookup_for_event(&self, keycode: u8, state: u16) -> Option<u32> {
+        let caps_letter = state & LOCK != 0
+            && self
+                .lookup(keycode, 0)
+                .and_then(char::from_u32)
+                .is_some_and(char::is_alphabetic);
+        let level = u8::from(state & SHIFT != 0 || caps_letter);
+        self.lookup(keycode, level)
+            .or_else(|| self.lookup(keycode, 0))
+    }
+
     /// All keycodes producing `keysym` at any level. dwm grabs one keycode per
     /// binding and then matches against the keysym selected by the event state.
     pub fn codes_for(&self, keysym: u32) -> Vec<u8> {

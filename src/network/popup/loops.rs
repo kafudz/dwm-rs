@@ -325,16 +325,7 @@ pub(super) fn prompt_loop(
             Event::KeyPress(e) => {
                 let key_state = u16::from(e.state);
                 let clean = key_state & CLEANMASK;
-                let caps_letter = key_state & LOCK != 0
-                    && map
-                        .lookup(e.detail, 0)
-                        .and_then(char::from_u32)
-                        .is_some_and(char::is_alphabetic);
-                let level = u8::from(key_state & SHIFT != 0 || caps_letter);
-                let sym = map
-                    .lookup(e.detail, level)
-                    .or_else(|| map.lookup(e.detail, 0))
-                    .unwrap_or(0);
+                let sym = map.lookup_for_event(e.detail, key_state).unwrap_or(0);
                 if clean & CONTROL != 0 {
                     match sym {
                         ASCII_U | 0x0055 => text.clear(),

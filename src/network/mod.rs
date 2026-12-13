@@ -38,7 +38,7 @@ use crate::calendar::{parse_args, CalendarInvocation};
 use crate::clock::{scale_font_px, scale_px};
 use crate::config::DEFAULT_CONFIG;
 use crate::font::{Canvas, FontSet, TextPlacement, POPUP_ICON_SIZE};
-use crate::keys::{KeyMap, CLEANMASK, CONTROL, LOCK, MOD4, SHIFT};
+use crate::keys::{KeyMap, CLEANMASK, CONTROL, MOD4};
 use crate::menu::{
     exit_when_orphaned, keymap, keysym_to_char, mix, relay_click_to_wm, round_corners,
     PopupSession, WorkspaceWatch,

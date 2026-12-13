@@ -284,6 +284,12 @@ pub fn run() -> Result<()> {
                         failed = true;
                     }
                     _ => {
+                        // Character entry must honour Shift/Caps Lock
+                        // (uppercase letters, shifted symbols); control
+                        // keys above match at level 0.
+                        let sym = map
+                            .lookup_for_event(e.detail, u16::from(e.state))
+                            .unwrap_or(0);
                         if let Some(c) = keysym_to_char(sym) {
                             password.push(c);
                             failed = false;
@@ -366,6 +372,15 @@ mod tests {
         // Exercises the real PAM path end to end: an incorrect password
         // must never verify. (A correct-password attempt cannot be tested
         // without knowing one; the failure path also covers the delay.)
+        //
+        // Opt-in only: every failed attempt counts toward the account's
+        // pam_faillock tally on the machine running the test, so running
+        // this unguarded on a developer machine can lock the developer
+        // out (deny zone is typically 3 strikes). Set
+        // DWMR_RUN_PAM_SELFTEST=1 to run it deliberately.
+        if std::env::var_os("DWMR_RUN_PAM_SELFTEST").is_none() {
+            return;
+        }
         let user = current_username();
         if user.is_empty() {
             return;
