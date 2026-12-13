@@ -260,8 +260,13 @@ fn icon_size_is_exact_integer_scaling() {
     assert_eq!(compute_icon_size(16, 16, 16), (16, 16));
     assert_eq!(compute_icon_size(32, 16, 16), (32, 16));
     assert_eq!(compute_icon_size(16, 32, 16), (8, 16));
-    assert_eq!(compute_icon_size(0, 0, 16), (1, 1));
-    assert_eq!(compute_icon_size(65535, 1, 16), (65535, 1));
+    // Tiny/degenerate sources scale UP to the tray height (GtkStatusIcon
+    // plugs start at 1x1; that must not pin the icon at 1x1 forever).
+    assert_eq!(compute_icon_size(0, 0, 16), (16, 16));
+    assert_eq!(compute_icon_size(1, 1, 14), (14, 14));
+    assert_eq!(compute_icon_size(8, 8, 14), (14, 14));
+    assert_eq!(compute_icon_size(4, 2, 16), (32, 16));
+    assert_eq!(compute_icon_size(65535, 1, 16), (65535, 16));
 }
 
 #[test]

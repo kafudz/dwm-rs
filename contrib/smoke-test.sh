@@ -122,7 +122,7 @@ fi
 # System tray: dock a fake icon, check the tray window sizes up with the
 # icon inside it, then undock by killing the client.
 if [ -n "$TRAY_CLIENT" ] && [ -x "$TRAY_CLIENT" ]; then
-    "$TRAY_CLIENT" >/tmp/smoke-tray.log 2>&1 &
+    TRAY_CLIENT_SIZE=1 "$TRAY_CLIENT" >/tmp/smoke-tray.log 2>&1 &
     TRAY_PID=$!
     sleep 2
     kill -0 "$TRAY_PID" 2>/dev/null || fail "tray client exited early (see /tmp/smoke-tray.log)"

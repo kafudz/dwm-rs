@@ -24,7 +24,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::atom::Atoms;
 use crate::config::Config;
 use crate::monitor::Monitor;
-use crate::util::Rect;
+use crate::util::{clamp_u16, Rect};
 
 pub const SYSTEM_TRAY_REQUEST_DOCK: u32 = 0;
 pub const XEMBED_EMBEDDED_NOTIFY: u32 = 0;
@@ -263,10 +263,15 @@ pub(crate) fn xembed_flags(atoms: &Atoms, conn: &RustConnection, window: Window)
 
 /// Scale an icon to fit `max_size` height, preserving aspect ratio.
 /// Pure integer math in `u64`: no floating point, no overflow, deterministic.
+/// Scale an icon to exactly `max_size` pixels high (preserving aspect),
+/// whether that means shrinking a large source or growing a tiny one.
+/// Growing matters: GtkStatusIcon plugs (e.g. LocalSend's) start life at
+/// 1x1 and send resize requests for that size; capping at the initial
+/// geometry would pin such icons at 1x1 — a dot in the bar.
 fn compute_icon_size(geom_w: u16, geom_h: u16, max_size: u32) -> (u32, u32) {
     let gw = u64::from(geom_w).max(1);
     let gh = u64::from(geom_h).max(1);
-    let h = max_size.max(1).min(gh as u32);
+    let h = max_size.max(1);
     let w = ((u64::from(h) * gw + gh / 2) / gh).clamp(1, u64::from(u16::MAX)) as u32;
     (w, h)
 }
@@ -755,6 +760,19 @@ impl Systray {
         // or the status cluster. Keep the anchor in the signature so changes
         // trigger a layout refresh.
         let placement_controls_left = controls_left;
+        // Normalize icon sizes to the tray height before measuring: icons
+        // docked (or resize-requested) at a degenerate size like 1x1 are
+        // scaled up here instead of staying a dot until they re-dock.
+        let limit = tray_icon_limit(config);
+        for icon in &mut self.icons {
+            let (w, h) = compute_icon_size(
+                clamp_u16(icon.width as i64),
+                clamp_u16(icon.height as i64),
+                limit,
+            );
+            icon.width = w;
+            icon.height = h;
+        }
         let total = self.width(config).min(mon.w.max(1)).max(1);
         let x = tray_x(
             mon,

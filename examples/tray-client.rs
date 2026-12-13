@@ -44,14 +44,21 @@ fn main() {
         .atom;
 
     let icon = conn.generate_id().expect("generate icon id");
+    // TRAY_CLIENT_SIZE lets the smoke test simulate GtkStatusIcon plugs,
+    // which start life at 1x1 (LocalSend's icon became a dot under a
+    // tray that never upscales).
+    let size: u16 = std::env::var("TRAY_CLIENT_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24);
     conn.create_window(
         x11rb::COPY_DEPTH_FROM_PARENT,
         icon,
         root,
         0,
         0,
-        24,
-        24,
+        size,
+        size,
         0,
         WindowClass::INPUT_OUTPUT,
         x11rb::COPY_FROM_PARENT,
