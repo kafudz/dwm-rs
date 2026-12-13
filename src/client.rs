@@ -1,5 +1,6 @@
 //! Managed-client state. No X11 calls live here; this is policy data.
 
+#![allow(clippy::cast_possible_truncation)]
 use x11rb::protocol::xproto::Window;
 
 use crate::util::Rect;

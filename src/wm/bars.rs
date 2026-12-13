@@ -1,5 +1,6 @@
 //! Bar rendering inputs, status/clock updates and span hit-testing shared with the renderer. Split from `wm.rs`; same `Wm` inherent impl.
 
+#![allow(clippy::cast_possible_truncation)]
 use super::*;
 
 impl Wm {

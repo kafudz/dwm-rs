@@ -4,6 +4,14 @@ A dynamic window manager for X11 written in safe Rust (`x11rb`, `fontdue`),
 with a built-in tear-free compositor, status bar and application launcher.
 No C code, no unsafe code.
 
+## Platform
+
+Linux only. dwm-rs uses `pidfd_open` (kernel ≥ 5.3) via `rustix` for
+child reaping and scans `/proc` to adopt inherited children, and speaks
+X11 directly, so it needs a running X server (Xorg or compatible) — no
+Wayland. CI and the PKGBUILD are Arch-oriented, but the crate builds on
+any distribution with Rust ≥ 1.82 (`rust-version` in `Cargo.toml`).
+
 ## Build
 
 ```sh

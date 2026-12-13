@@ -11,6 +11,7 @@
 //! month; the `<` and `>` header buttons do the same, and clicking the title
 //! returns to today.
 
+#![allow(clippy::cast_possible_truncation)]
 use crate::util::{clamp_i16, clamp_u16};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

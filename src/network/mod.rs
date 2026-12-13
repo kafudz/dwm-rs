@@ -9,6 +9,7 @@
 //! (status, Wi-Fi, connection editor, Bluetooth), `--volume` and `--system`
 //! (brightness, battery and the power and session buttons).
 
+#![allow(clippy::cast_possible_truncation)]
 use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -745,8 +746,8 @@ fn connect_with_password(ssid: &str, password: &[u8]) -> Result<()> {
             }
         })?;
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(password);
-        let _ = stdin.write_all(b"\n");
+        crate::util::discard_logged(stdin.write_all(password), "write Wi-Fi password to nmcli");
+        crate::util::discard_logged(stdin.write_all(b"\n"), "terminate Wi-Fi password write");
     }
     let deadline = Instant::now() + PASSWORD_CONNECT_TIMEOUT;
     let status = loop {
@@ -754,11 +755,11 @@ fn connect_with_password(ssid: &str, password: &[u8]) -> Result<()> {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
-                let _ = stop_child(&mut child);
+                crate::util::discard_logged(stop_child(&mut child), "stop nmcli helper child");
                 return Err(anyhow!("connecting to {ssid} timed out"));
             }
             Err(err) => {
-                let _ = stop_child(&mut child);
+                crate::util::discard_logged(stop_child(&mut child), "stop nmcli helper child");
                 return Err(anyhow!("could not wait for nmcli: {err}"));
             }
         }

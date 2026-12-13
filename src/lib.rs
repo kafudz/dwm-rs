@@ -8,12 +8,12 @@
 //! keybindings, colours, fonts, rules and layouts all live there.
 
 #![deny(unsafe_code)]
-// Narrowing casts audited with clippy::cast_possible_truncation: u16/i16
-// targets go through util::clamp_u16/clamp_i16; the remaining casts
-// (usize/u64/float → int) operate on lengths and coordinates bounded by
-// construction (X11 u16 geometry fields, clamped layout math, const
-// lengths), so they cannot truncate in practice.
-#![allow(clippy::cast_possible_truncation)]
+// clippy::cast_possible_truncation is allowed per module, not crate-wide:
+// u16/i16 targets go through util::clamp_u16/clamp_i16; the remaining
+// casts (usize/u64/float → int) operate on lengths and coordinates
+// bounded by construction (X11 u16 geometry fields, clamped layout
+// math, const lengths), so they cannot truncate in practice. Modules
+// without the allow stay fully checked.
 
 pub mod atom;
 pub mod bar;

@@ -14,6 +14,7 @@
 //!   bar is repainted from `Expose` events, and skipping those would leave a
 //!   damaged region blank forever.
 
+#![allow(clippy::cast_possible_truncation)]
 use crate::util::{clamp_i16, clamp_u16};
 use std::cell::RefCell;
 

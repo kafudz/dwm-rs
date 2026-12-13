@@ -5,6 +5,7 @@
 //! shell command) with a bounded runtime. All sampling happens on the ticker
 //! worker, not in the X11 event loop. No unsafe Rust is used.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::fs;
 use std::io::Read;
 use std::os::unix::process::CommandExt;

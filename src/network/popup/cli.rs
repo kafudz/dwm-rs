@@ -1,6 +1,7 @@
 //! Popup process entry: CLI parsing and the top-level popup session
 //! (window setup, snapshot polling and the first `popup_loop` call).
 
+#![allow(clippy::cast_possible_truncation)]
 use super::loops::*;
 use super::*;
 use crate::util::clamp_u16;

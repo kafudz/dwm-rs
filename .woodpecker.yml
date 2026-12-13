@@ -46,6 +46,24 @@ steps:
       - pacman -Syu --noconfirm --needed rust fontconfig ttf-dejavu
       - cargo test --locked --all-targets
 
+  msrv:
+    # The arch_image steps build with the latest stable Rust; this step
+    # pins the declared minimum (rust-version = "1.82") so it cannot drift.
+    image: docker.io/library/rust:1.82-slim
+    environment: *cargo_env
+    depends_on: [test]
+    commands:
+      - cargo check --locked --all-targets
+
+  audit:
+    image: *arch_image
+    environment: *cargo_env
+    depends_on: [test]
+    commands:
+      - pacman -Syu --noconfirm --needed rust
+      - cargo install cargo-audit --locked
+      - cargo audit
+
   smoke:
     image: *arch_image
     environment: *cargo_env

@@ -1,6 +1,7 @@
 //! Compile-time configuration: keybindings, colours, fonts, rules and
 //! layouts in one place. Edit and rebuild to change behaviour.
 
+#![allow(clippy::cast_possible_truncation)]
 use crate::keys::{
     Action, ButtonBinding, Click, Direction, KeyBinding, MenuMode, CONTROL, MODKEY, SHIFT,
     XF86_AUDIO_LOWER_VOLUME, XF86_AUDIO_MUTE, XF86_AUDIO_RAISE_VOLUME, XF86_MON_BRIGHTNESS_DOWN,

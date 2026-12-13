@@ -1,5 +1,6 @@
 //! X11 event dispatch. All policy lives on `Wm`; this module only routes.
 
+#![allow(clippy::cast_possible_truncation)]
 use crate::util::clamp_u16;
 use x11rb::protocol::xproto::{Allow, Atom, ConfigureWindowAux, ConnectionExt, Property, Window};
 use x11rb::protocol::Event;
@@ -42,7 +43,7 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
                 tray.handle_resize_request(e.window, e.width, e.height, config)
             });
             if resized {
-                let _ = wm.refresh_systray();
+                crate::util::discard_logged(wm.refresh_systray(), "systray refresh");
                 wm.draw_all_bars();
             }
         }
@@ -75,7 +76,7 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
             wm.unmanage(e.window);
             if was_icon {
                 // Give the icon's slot back to the bar.
-                let _ = wm.refresh_systray();
+                crate::util::discard_logged(wm.refresh_systray(), "systray refresh");
                 wm.draw_all_bars();
             }
         }
@@ -283,7 +284,10 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
                 return;
             }
             if e.type_ == wm.atoms.net_system_tray_opcode {
-                let _ = wm.handle_tray_message(e.window, data);
+                crate::util::discard_logged(
+                    wm.handle_tray_message(e.window, data),
+                    "tray dock message",
+                );
                 return;
             }
             let Some(key) = wm.client_key(e.window) else {
@@ -325,7 +329,7 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
             }
             if let Some(tray) = wm.systray.as_ref() {
                 if tray.window == e.window {
-                    let _ = wm.refresh_systray();
+                    crate::util::discard_logged(wm.refresh_systray(), "systray refresh");
                 }
             }
         }
@@ -336,7 +340,7 @@ pub fn dispatch_policy(wm: &mut Wm, event: Event) {
                 .is_some_and(|tray| tray.is_icon(e.window))
             {
                 wm.on_systray_icon_map(e.window);
-                let _ = wm.refresh_systray();
+                crate::util::discard_logged(wm.refresh_systray(), "systray refresh");
             }
         }
         Event::ConfigureNotify(e) => {
@@ -547,7 +551,7 @@ fn handle_property(wm: &mut Wm, window: Window, atom: Atom, state: Property) {
         .is_some_and(|tray| tray.is_icon(window) && atom == wm.atoms.xembed_info)
     {
         wm.update_systray_icon_state(window);
-        let _ = wm.refresh_systray();
+        crate::util::discard_logged(wm.refresh_systray(), "systray refresh");
         return;
     }
     // Ignores property deletions for managed clients.

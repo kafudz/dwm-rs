@@ -1,5 +1,6 @@
 //! Layout selection, floating/fullscreen toggles and the scratchpad. Split from `wm.rs`; same `Wm` inherent impl.
 
+#![allow(clippy::cast_possible_truncation)]
 use super::*;
 
 impl Wm {

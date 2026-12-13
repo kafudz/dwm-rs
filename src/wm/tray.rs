@@ -64,7 +64,7 @@ impl Wm {
     /// so the clock never sits under a stale tray position (or vice versa)
     /// after the tray width changes.
     pub(crate) fn relayout_tray_and_bar(&mut self) {
-        let _ = self.refresh_systray();
+        crate::util::discard_logged(self.refresh_systray(), "systray refresh");
         self.draw_all_bars();
     }
 

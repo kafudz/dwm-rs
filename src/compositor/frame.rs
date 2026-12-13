@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Everything `submit_frame` needs about the frame being presented.
+struct FrameSubmit<'a> {
+    buffer_idx: usize,
+    wait_fence: Fence,
+    rects: &'a [Rectangle],
+    region: Area,
+    flip_probe: bool,
+    missing_surface: bool,
+}
+
 impl Compositor {
     /// Render and present a frame if one is pending and a buffer is free.
     pub fn present_if_dirty(&mut self, conn: &RustConnection) {
@@ -52,20 +62,8 @@ impl Compositor {
             return Ok(());
         }
 
-        if let Some((width, height)) = self.pending_size {
-            if width != self.width || height != self.height {
-                // Never free or resize a pixmap the server may still be
-                // scanning or copying from.
-                if self.buffers.iter().any(|buffer| buffer.in_use) {
-                    self.dirty = true;
-                    return Ok(());
-                }
-                self.width = width;
-                self.height = height;
-                self.create_buffers(conn)?;
-                self.damage_everything();
-            }
-            self.pending_size = None;
+        if !self.apply_pending_resize(conn)? {
+            return Ok(());
         }
 
         // In copy mode, periodically probe whether page flips work again
@@ -79,9 +77,111 @@ impl Compositor {
             self.copy_frames,
         );
 
-        // Copy mode keeps one persistent image and updates it incrementally, so
-        // it must wait for that single buffer; flip mode alternates two.
-        let buffer_idx = if self.copy_mode && !flip_probe {
+        let Some(buffer_idx) = self.free_buffer_index(flip_probe) else {
+            return Ok(());
+        };
+
+        let Some((region, rects)) = self.frame_damage(flip_probe) else {
+            return Ok(());
+        };
+
+        let children = if self.sync_needed {
+            self.sync_needed = false;
+            self.sync_tree(conn)?
+        } else {
+            self.children.clone()
+        };
+
+        // Client-render barrier for this frame (see `await_clients`).
+        let wait_fence = self.buffers[buffer_idx].fence;
+        self.await_clients(conn, wait_fence)?;
+
+        let buffer_picture = self.buffers[buffer_idx].picture;
+        // Clip to the exact rectangles: a small update costs a small amount of
+        // drawing AND a small copy, which is what lets the copy finish inside
+        // the vertical blank instead of tearing.
+        conn.render_set_picture_clip_rectangles(buffer_picture, 0, 0, &rects)?;
+
+        self.paint_background(conn, buffer_picture, &rects)?;
+
+        let (missing_surface, geometry_repaired) =
+            self.paint_windows(conn, &children, region, buffer_picture)?;
+
+        // A freshly named pixmap can expose the server's new size before the
+        // corresponding ConfigureNotify has been consumed. Never present a
+        // frame clipped with the old geometry: rebuild the damage region and
+        // compose again using the reconciled dimensions.
+        if geometry_repaired {
+            self.damage_everything();
+            self.dirty = true;
+            return Ok(());
+        }
+
+        // A window whose surface could not be named would leave the freshly
+        // painted background visible inside its rectangle. Presenting that is
+        // exactly the "wallpaper through the window" artifact, so abandon the
+        // frame and retry instead. Bounded: a window that really is gone must
+        // not block presentation forever.
+        if missing_surface && self.hole_retries < MAX_HOLE_RETRIES {
+            self.hole_retries = self.hole_retries.saturating_add(1);
+            self.sync_needed = true;
+            self.dirty = true;
+            self.add_damage(region);
+            return Ok(());
+        }
+
+        if missing_surface {
+            // Retries are exhausted: this frame goes out with a hole.
+            if self.health.note_hole_frame() {
+                self.fail(conn, "window surfaces keep failing to name");
+                return Ok(());
+            }
+        } else {
+            self.health.note_clean_frame();
+        }
+
+        self.order_output(conn, buffer_idx, wait_fence)?;
+
+        self.submit_frame(
+            conn,
+            FrameSubmit {
+                buffer_idx,
+                wait_fence,
+                rects: &rects,
+                region,
+                flip_probe,
+                missing_surface,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Apply a queued screen resize. Returns `false` when a buffer is
+    /// still in use and the caller must defer the frame.
+    fn apply_pending_resize(&mut self, conn: &RustConnection) -> Result<bool> {
+        if let Some((width, height)) = self.pending_size {
+            if width != self.width || height != self.height {
+                // Never free or resize a pixmap the server may still be
+                // scanning or copying from.
+                if self.buffers.iter().any(|buffer| buffer.in_use) {
+                    self.dirty = true;
+                    return Ok(false);
+                }
+                self.width = width;
+                self.height = height;
+                self.create_buffers(conn)?;
+                self.damage_everything();
+            }
+            self.pending_size = None;
+        }
+        Ok(true)
+    }
+
+    /// Pick a free output buffer. Copy mode keeps one persistent image and
+    /// updates it incrementally, so it must wait for that single buffer;
+    /// flip mode alternates two.
+    fn free_buffer_index(&mut self, flip_probe: bool) -> Option<usize> {
+        if self.copy_mode && !flip_probe {
             match self.copy_buffer {
                 Some(index) => (!self.buffers[index].in_use).then_some(index),
                 None => {
@@ -92,63 +192,62 @@ impl Compositor {
             }
         } else {
             self.buffers.iter().position(|buffer| !buffer.in_use)
-        };
-        let Some(buffer_idx) = buffer_idx else {
-            return Ok(());
-        };
+        }
+    }
 
+    /// The area to repaint this frame: the accumulated damage in copy mode,
+    /// the full screen for a flip (or a copy-mode probe). `None` means the
+    /// damage was entirely off-screen and no frame is needed.
+    fn frame_damage(&mut self, flip_probe: bool) -> Option<(Area, Vec<Rectangle>)> {
         let full = Area::new(0, 0, u32::from(self.width), u32::from(self.height));
-        let (region, rects) = if self.copy_mode && !flip_probe {
+        if self.copy_mode && !flip_probe {
             match self.take_damage() {
                 FrameDamage::OffScreen => {
                     self.dirty = false;
-                    return Ok(());
+                    None
                 }
-                FrameDamage::Region(area, rects) => (area, rects),
-                FrameDamage::Full => (full, vec![full.rectangle()]),
+                FrameDamage::Region(area, rects) => Some((area, rects)),
+                FrameDamage::Full => Some((full, vec![full.rectangle()])),
             }
         } else {
             self.damage_area = None;
             self.damage_rects.clear();
             self.damage_overflow = false;
-            (full, vec![full.rectangle()])
-        };
+            Some((full, vec![full.rectangle()]))
+        }
+    }
 
-        let children = if self.sync_needed {
-            self.sync_needed = false;
-            self.sync_tree(conn)?
-        } else {
-            self.children.clone()
-        };
-
-        // A screen-scoped Sync fence is the client-to-compositor barrier.
-        // TriggerFence becomes signaled only after previously dispatched
-        // rendering requests affecting this X screen have completed, including
-        // requests from other clients. AwaitFence prevents the server from
-        // processing the Render requests below until that work is complete.
-        //
-        // The fence starts triggered (and is left triggered by the previous
-        // output phase), so ResetFence is valid here. AwaitFence is essential:
-        // TriggerFence alone only queues a future state transition and does not
-        // make following requests wait for that transition.
-        let wait_fence = self.buffers[buffer_idx].fence;
+    /// Wait until client rendering dispatched before this frame has landed.
+    /// A screen-scoped Sync fence is the client-to-compositor barrier:
+    /// TriggerFence becomes signaled only after previously dispatched
+    /// rendering requests affecting this X screen have completed, including
+    /// requests from other clients. AwaitFence prevents the server from
+    /// processing the Render requests that follow until that work is
+    /// complete. The fence starts triggered (and is left triggered by the
+    /// previous output phase), so ResetFence is valid here; AwaitFence is
+    /// essential because TriggerFence alone only queues a future state
+    /// transition and does not make following requests wait for it.
+    fn await_clients(&self, conn: &RustConnection, wait_fence: Fence) -> Result<()> {
         if wait_fence != x11rb::NONE {
             conn.sync_reset_fence(wait_fence)?;
             conn.sync_trigger_fence(wait_fence)?;
             conn.sync_await_fence(&[wait_fence])?;
         }
+        Ok(())
+    }
 
-        let buffer_picture = self.buffers[buffer_idx].picture;
-        // Clip to the exact rectangles: a small update costs a small amount of
-        // drawing AND a small copy, which is what lets the copy finish inside
-        // the vertical blank instead of tearing.
-        conn.render_set_picture_clip_rectangles(buffer_picture, 0, 0, &rects)?;
-
+    /// Paint the desktop background (or opaque black) into the clip region.
+    fn paint_background(
+        &self,
+        conn: &RustConnection,
+        buffer_picture: Picture,
+        rects: &[Rectangle],
+    ) -> Result<()> {
         match &self.root_background {
             Some(background) => {
                 // Source and destination offsets match per rectangle so the
                 // wallpaper stays aligned across partial updates.
-                for rect in &rects {
+                for rect in rects {
                     conn.render_composite(
                         PictOp::SRC,
                         background.picture,
@@ -175,14 +274,28 @@ impl Compositor {
                         blue: 0,
                         alpha: u16::MAX,
                     },
-                    &rects,
+                    rects,
                 )?;
             }
         }
+        Ok(())
+    }
 
+    /// Composite every visible window intersecting the frame region.
+    /// Returns `(missing_surface, geometry_repaired)`: a window whose
+    /// surface could not be named, and a window whose pixmap size disagreed
+    /// with the cached geometry (the frame must be abandoned and retried
+    /// with the reconciled dimensions).
+    fn paint_windows(
+        &mut self,
+        conn: &RustConnection,
+        children: &[Window],
+        region: Area,
+        buffer_picture: Picture,
+    ) -> Result<(bool, bool)> {
         let mut missing_surface = false;
         let mut geometry_repaired = false;
-        for &window in &children {
+        for &window in children {
             if window == self.overlay || window == self.selection_window {
                 continue;
             }
@@ -238,51 +351,23 @@ impl Compositor {
                 height,
             )?;
         }
+        Ok((missing_surface, geometry_repaired))
+    }
 
-        // A freshly named pixmap can expose the server's new size before the
-        // corresponding ConfigureNotify has been consumed. Never present a
-        // frame clipped with the old geometry: rebuild the damage region and
-        // compose again using the reconciled dimensions.
-        if geometry_repaired {
-            self.damage_everything();
-            self.dirty = true;
-            return Ok(());
-        }
-
-        // A window whose surface could not be named would leave the freshly
-        // painted background visible inside its rectangle. Presenting that is
-        // exactly the "wallpaper through the window" artifact, so abandon the
-        // frame and retry instead. Bounded: a window that really is gone must
-        // not block presentation forever.
-        if missing_surface && self.hole_retries < MAX_HOLE_RETRIES {
-            self.hole_retries = self.hole_retries.saturating_add(1);
-            self.sync_needed = true;
-            self.dirty = true;
-            self.add_damage(region);
-            return Ok(());
-        }
-
-        if missing_surface {
-            // Retries are exhausted: this frame goes out with a hole.
-            if self.health.note_hole_frame() {
-                self.fail(conn, "window surfaces keep failing to name");
-                return Ok(());
-            }
-        } else {
-            self.health.note_clean_frame();
-        }
-
-        // The client-render barrier above has completed. Now order our own
-        // queued Render operations before Present consumes this output pixmap.
-        // The Present wait-fence handles that second phase without requiring a
-        // CPU readback. On servers without Sync fences, a 1x1 readback remains
-        // the fallback for ordering our own output rendering.
+    /// Order this frame's Render operations before Present consumes the
+    /// output pixmap: reuse the fence (now triggered), or fall back to a
+    /// 1x1 readback on servers without Sync fences. A failed barrier is a
+    /// compositor error, not a safe fallback, so it never proceeds silently.
+    fn order_output(
+        &self,
+        conn: &RustConnection,
+        buffer_idx: usize,
+        wait_fence: Fence,
+    ) -> Result<()> {
         if wait_fence != x11rb::NONE {
             conn.sync_reset_fence(wait_fence)?;
             conn.sync_trigger_fence(wait_fence)?;
         } else {
-            // Do not silently present an unordered frame if readback fails.
-            // A failed barrier is a compositor error, not a safe fallback.
             let _reply = conn
                 .get_image(
                     ImageFormat::Z_PIXMAP,
@@ -295,7 +380,20 @@ impl Compositor {
                 )?
                 .reply()?;
         }
+        Ok(())
+    }
 
+    /// Submit the finished buffer with Present (page flip, or a partial
+    /// copy update in copy mode) and record the pending-frame bookkeeping.
+    fn submit_frame(&mut self, conn: &RustConnection, submit: FrameSubmit) -> Result<()> {
+        let FrameSubmit {
+            buffer_idx,
+            wait_fence,
+            rects,
+            region,
+            flip_probe,
+            missing_surface,
+        } = submit;
         self.serial = self.serial.wrapping_add(1).max(1);
 
         // `target_msc = 0` and `divisor = 0` ask Present for the next vertical
@@ -309,7 +407,7 @@ impl Compositor {
         };
         let covers_full = region.covers(self.width, self.height);
         let update = if self.copy_mode && !flip_probe {
-            self.make_update_region(conn, &rects, covers_full)
+            self.make_update_region(conn, rects, covers_full)
         } else {
             x11rb::NONE
         };

@@ -1,5 +1,6 @@
 //! Geometry and tag helpers shared by layouts and the window manager.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::time::Duration;
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
@@ -23,6 +24,18 @@ pub(crate) fn wait_for_x_input(conn: &RustConnection, timeout: Duration) -> rust
         // callers re-check their own state and X events.
         Err(rustix::io::Errno::INTR) => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+/// Log-and-drop a `Result` whose failure must not abort the caller but
+/// must not vanish silently either (tray refresh, focus/list property
+/// writes, stopping a helper child). Teardown discards — flush, kill,
+/// free on a possibly dead connection or reaped child — deliberately
+/// stay `let _ =` at their sites: the next loop iteration surfaces a
+/// dead connection as a hard error.
+pub(crate) fn discard_logged<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) {
+    if let Err(error) = result {
+        tracing::debug!(operation = what, %error, "discarding failed operation");
     }
 }
 
@@ -118,11 +131,6 @@ pub const fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
     }
 }
 
-/// Split `total` into `n` parts that differ by at most 1 and sum to `total`.
-/// Handy for layouts that need to avoid rounding drift.
-///
-/// The distribution is computed in `u64` so it stays lossless even for
-/// `n > u32::MAX` (the old `n.min(u32::MAX)` cast broke the sum invariant).
 /// Clamp an integer to the `u16` range. X11 geometry fields are `u16`
 /// while layout math runs in wider types; clamping at the cast site keeps
 /// oversized values saturating instead of wrapping.
@@ -137,6 +145,11 @@ pub(crate) fn clamp_i16(value: i64) -> i16 {
     value.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
 }
 
+/// Split `total` into `n` parts that differ by at most 1 and sum to `total`.
+/// Handy for layouts that need to avoid rounding drift.
+///
+/// The distribution is computed in `u64` so it stays lossless even for
+/// `n > u32::MAX` (the old `n.min(u32::MAX)` cast broke the sum invariant).
 pub fn split_evenly(total: u32, n: usize) -> Vec<u32> {
     if n == 0 {
         return Vec::new();
@@ -278,6 +291,13 @@ mod tests {
         assert_eq!(super::clamp_i16(-70_000), i16::MIN);
         assert_eq!(super::clamp_i16(-12), -12);
         assert_eq!(super::clamp_i16(40_000), i16::MAX);
+    }
+
+    #[test]
+    fn discard_logged_swallows_ok_and_err_without_panicking() {
+        discard_logged(Ok::<(), &str>(()), "test op");
+        discard_logged(Err::<(), &str>("boom"), "test op");
+        discard_logged(Ok::<u32, &str>(42), "test op");
     }
 
     #[test]

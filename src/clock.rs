@@ -1,5 +1,6 @@
 //! Clock formatting, status icons, background ticker, and DPI scaling helpers.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -568,15 +569,18 @@ pub fn spawn_ticker(
                 }
                 if let Some(text) = latest_system_text {
                     if last_system_text.as_ref() != Some(&text) {
-                        let _ = ProtoConnectionExt::change_property(
-                            &conn,
-                            PropMode::REPLACE,
-                            root,
-                            system_status,
-                            utf8_string,
-                            8,
-                            text.len() as u32,
-                            text.as_bytes(),
+                        crate::util::discard_logged(
+                            ProtoConnectionExt::change_property(
+                                &conn,
+                                PropMode::REPLACE,
+                                root,
+                                system_status,
+                                utf8_string,
+                                8,
+                                text.len() as u32,
+                                text.as_bytes(),
+                            ),
+                            "publish status property",
                         );
                         last_system_text = Some(text);
                     }
@@ -591,15 +595,18 @@ pub fn spawn_ticker(
                 }
                 if let Some(net) = latest_network_text {
                     if last_network_text.as_ref() != Some(&net) {
-                        let _ = ProtoConnectionExt::change_property(
-                            &conn,
-                            PropMode::REPLACE,
-                            root,
-                            network_status,
-                            utf8_string,
-                            8,
-                            net.len() as u32,
-                            net.as_bytes(),
+                        crate::util::discard_logged(
+                            ProtoConnectionExt::change_property(
+                                &conn,
+                                PropMode::REPLACE,
+                                root,
+                                network_status,
+                                utf8_string,
+                                8,
+                                net.len() as u32,
+                                net.as_bytes(),
+                            ),
+                            "publish status property",
                         );
                         last_network_text = Some(net);
                     }
@@ -611,13 +618,16 @@ pub fn spawn_ticker(
                 let minute = unix_seconds() / 60;
                 if last_minute != Some(minute) {
                     last_minute = Some(minute);
-                    let _ = WrapperConnectionExt::change_property32(
-                        &conn,
-                        PropMode::REPLACE,
-                        root,
-                        clock_tick,
-                        utf8_string,
-                        &[tick_counter],
+                    crate::util::discard_logged(
+                        WrapperConnectionExt::change_property32(
+                            &conn,
+                            PropMode::REPLACE,
+                            root,
+                            clock_tick,
+                            utf8_string,
+                            &[tick_counter],
+                        ),
+                        "publish clock tick",
                     );
                 }
                 if conn.flush().is_err() {

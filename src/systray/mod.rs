@@ -10,6 +10,7 @@
 //!   deactivated after a bounded number of retries, so a misbehaving app
 //!   cannot pin the WM at 100% CPU.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::time::{Duration, Instant};
 
 use anyhow::Result;

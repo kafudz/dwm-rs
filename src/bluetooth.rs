@@ -583,7 +583,7 @@ pub fn pair_and_connect(addr: &str) -> Result<()> {
     });
     let result = drive_pairing(&mut stdin, &rx, addr);
     // Ask for a clean exit, then make sure the session cannot linger.
-    let _ = send(&mut stdin, "quit");
+    crate::util::discard_logged(send(&mut stdin, "quit"), "tell bluetooth agent to quit");
     drop(stdin);
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {

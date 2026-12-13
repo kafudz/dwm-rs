@@ -1,5 +1,6 @@
 //! Popup event loops: network/system popups and the Wi-Fi password prompt.
 
+#![allow(clippy::cast_possible_truncation)]
 use super::*;
 use crate::util::clamp_u16;
 

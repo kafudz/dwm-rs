@@ -3,24 +3,130 @@
 use super::*;
 use crate::util::clamp_u16;
 
+/// State shared by the move and resize drags, captured before the grab.
+struct DragSession {
+    key: usize,
+    win: Window,
+    start: Rect,
+    px: i32,
+    py: i32,
+    floating: bool,
+}
+
 impl Wm {
     pub(crate) fn move_mouse(&mut self) {
-        let Some(key) = self.focused_client() else {
+        let Some(session) = self.begin_drag() else {
             return;
         };
+        self.drag_loop(
+            &session,
+            (session.start.x, session.start.y),
+            |wm, s, e| {
+                let Some(c) = wm.clients.get_mut(s.key) else {
+                    return false;
+                };
+                let x = s.start.x + (e.root_x as i32 - s.px);
+                let y = s.start.y + (e.root_y as i32 - s.py);
+                if x != c.geom.x || y != c.geom.y {
+                    c.geom.x = x;
+                    c.geom.y = y;
+                    if s.floating {
+                        c.remember_floating_geom();
+                    }
+                }
+                true
+            },
+            |wm, s| wm.clients.get(s.key).map(|c| (c.geom.x, c.geom.y)),
+            |wm, s, desired| {
+                wm.conn
+                    .configure_window(s.win, &ConfigureWindowAux::new().x(desired.0).y(desired.1))
+                    .ok();
+                if let Some(compositor) = wm.compositor.as_mut() {
+                    compositor.move_window(s.win, desired.0, desired.1);
+                }
+            },
+        );
+        self.finish_drag(&session);
+    }
+
+    pub(crate) fn resize_mouse(&mut self) {
+        let Some(session) = self.begin_drag() else {
+            return;
+        };
+        let hints = self.clients[session.key].hints;
+        // Keep the real X border for the whole drag. BitForget gravity is
+        // re-armed before every size change, so the server never retains
+        // the old backing pixmap (border included) in the resized one.
+        let border = self.clients[session.key].border_width;
+        self.drag_loop(
+            &session,
+            (session.start.w as i32, session.start.h as i32),
+            |wm, s, e| {
+                let Some(c) = wm.clients.get_mut(s.key) else {
+                    return false;
+                };
+                let w = (s.start.w as i32 + (e.root_x as i32 - s.px)).max(1) as u32;
+                let h = (s.start.h as i32 + (e.root_y as i32 - s.py)).max(1) as u32;
+                let proposed = Rect::new(s.start.x, s.start.y, w, h);
+                let rect = if wm.config.resize_hints {
+                    hints.apply(proposed, true, wm.bar.height)
+                } else {
+                    proposed
+                };
+                if rect.w != c.geom.w || rect.h != c.geom.h {
+                    c.geom.w = rect.w;
+                    c.geom.h = rect.h;
+                    if s.floating {
+                        c.remember_floating_geom();
+                    }
+                }
+                true
+            },
+            |wm, s| {
+                wm.clients
+                    .get(s.key)
+                    .map(|c| (c.geom.w as i32, c.geom.h as i32))
+            },
+            |wm, s, desired| {
+                wm.prepare_client_resize(s.win);
+                wm.conn
+                    .configure_window(
+                        s.win,
+                        &ConfigureWindowAux::new()
+                            .width(desired.0.max(0) as u32)
+                            .height(desired.1.max(0) as u32),
+                    )
+                    .ok();
+                if let Some(compositor) = wm.compositor.as_mut() {
+                    compositor.resize_window(
+                        &wm.conn,
+                        s.win,
+                        clamp_u16(desired.0.max(0) as i64),
+                        clamp_u16(desired.1.max(0) as i64),
+                        border,
+                    );
+                }
+            },
+        );
+        self.finish_drag(&session);
+    }
+
+    /// Common drag prologue: focused client, pointer position, fullscreen
+    /// exit, floating determination, and the pointer grab. `None` (no
+    /// client, no pointer reply, failed grab) must not enter the loop: a
+    /// failed grab means no ButtonRelease would ever arrive and the WM
+    /// would hang.
+    fn begin_drag(&mut self) -> Option<DragSession> {
+        let key = self.focused_client()?;
         let (win, mut start, mon_idx) = {
             let c = &self.clients[key];
             (c.window, c.geom, c.monitor)
         };
-        let Some(ptr) = self
+        let ptr = self
             .conn
             .query_pointer(self.root)
             .ok()
-            .and_then(|c| c.reply().ok())
-        else {
-            return;
-        };
-        let (px, py) = (ptr.root_x as i32, ptr.root_y as i32);
+            .and_then(|c| c.reply().ok())?;
         if self.clients[key].is_fullscreen {
             self.set_fullscreen(key, false);
             if let Some(c) = self.clients.get(key) {
@@ -29,9 +135,6 @@ impl Wm {
         }
         let floating = self.clients[key].is_floating
             || self.monitors[mon_idx].layout() == LayoutKind::Floating;
-
-        // A failed grab (e.g. `AlreadyGrabbed`) must not enter the nested loop:
-        // no ButtonRelease would ever arrive and the WM would hang.
         let grabbed = self
             .conn
             .grab_pointer(
@@ -48,19 +151,39 @@ impl Wm {
             .and_then(|c| c.reply().ok())
             .is_some_and(|r| r.status == GrabStatus::SUCCESS);
         if !grabbed {
-            return;
+            return None;
         }
+        Some(DragSession {
+            key,
+            win,
+            start,
+            px: ptr.root_x as i32,
+            py: ptr.root_y as i32,
+            floating,
+        })
+    }
 
+    /// Shared drag loop: coalesce queued motion events, let `update`
+    /// rewrite the client geometry, then pace real X window changes
+    /// (compositor Present completions, or the refresh-rate cap without
+    /// one). `desired_of` reads the current target geometry and `apply`
+    /// pushes it to the server; the final position is applied on release
+    /// even if a frame was still in flight.
+    fn drag_loop<U, D, A>(
+        &mut self,
+        session: &DragSession,
+        initial_applied: (i32, i32),
+        mut update: U,
+        desired_of: D,
+        mut apply: A,
+    ) where
+        U: FnMut(&mut Wm, &DragSession, &x11rb::protocol::xproto::MotionNotifyEvent) -> bool,
+        D: Fn(&Wm, &DragSession) -> Option<(i32, i32)>,
+        A: FnMut(&mut Wm, &DragSession, (i32, i32)),
+    {
         let frame_interval = Some(mouse_frame_interval(self.config.refresh_rate));
         let mut last_frame = Instant::now();
-
-        // Smooth dragging: coalesce queued motion events and let Present's
-        // completion notification pace geometry updates. Applying the window
-        // move immediately after a frame completes keeps the next request a
-        // full refresh away from the vblank; a wall-clock sleep can instead
-        // land the request just before it, where the server may fall back to
-        // an unsynchronized copy. The final position is applied on release.
-        let mut applied = (start.x, start.y);
+        let mut applied = initial_applied;
         let mut released = false;
         while !released {
             let Ok(first) = self.conn.wait_for_event() else {
@@ -84,22 +207,12 @@ impl Wm {
                 next = self.conn.poll_for_event().ok().flatten();
             }
             if let Some(e) = motion {
-                let Some(c) = self.clients.get_mut(key) else {
+                if !update(self, session, &e) {
                     break;
-                };
-                let x = start.x + (e.root_x as i32 - px);
-                let y = start.y + (e.root_y as i32 - py);
-                if x != c.geom.x || y != c.geom.y {
-                    c.geom.x = x;
-                    c.geom.y = y;
-                    if floating {
-                        c.remember_floating_geom();
-                    }
                 }
             }
-            let desired = match self.clients.get(key) {
-                Some(client) => (client.geom.x, client.geom.y),
-                None => break,
+            let Some(desired) = desired_of(self, session) else {
+                break;
             };
             // Wait for the compositor to accept another frame before moving
             // the real window. With a compositor, Present completion is the
@@ -109,12 +222,7 @@ impl Wm {
             let ready =
                 !compositor_active || self.compositor.as_ref().is_some_and(Compositor::ready);
             if ready && desired != applied {
-                self.conn
-                    .configure_window(win, &ConfigureWindowAux::new().x(desired.0).y(desired.1))
-                    .ok();
-                if let Some(compositor) = self.compositor.as_mut() {
-                    compositor.move_window(win, desired.0, desired.1);
-                }
+                apply(self, session, desired);
                 applied = desired;
             }
             self.present_compositor();
@@ -124,193 +232,19 @@ impl Wm {
             }
         }
 
-        // Apply the final position even if a frame was still in flight when
+        // Apply the final geometry even if a frame was still in flight when
         // the button was released.
-        if let Some(client) = self.clients.get(key) {
-            let desired = (client.geom.x, client.geom.y);
+        if let Some(desired) = desired_of(self, session) {
             if desired != applied {
-                self.conn
-                    .configure_window(win, &ConfigureWindowAux::new().x(desired.0).y(desired.1))
-                    .ok();
-                if let Some(compositor) = self.compositor.as_mut() {
-                    compositor.move_window(win, desired.0, desired.1);
-                }
+                apply(self, session, desired);
             }
         }
-        self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-        // ICCCM: tell the client its final geometry (the resize path already
-        // does this; the move path must too).
-        self.send_configure_notify(key);
-        self.present_compositor();
-        let _ = self.conn.flush();
     }
 
-    pub(crate) fn resize_mouse(&mut self) {
-        let Some(key) = self.focused_client() else {
-            return;
-        };
-        let (win, mut start, mon_idx) = {
-            let c = &self.clients[key];
-            (c.window, c.geom, c.monitor)
-        };
-        let Some(ptr) = self
-            .conn
-            .query_pointer(self.root)
-            .ok()
-            .and_then(|c| c.reply().ok())
-        else {
-            return;
-        };
-        let (px, py) = (ptr.root_x as i32, ptr.root_y as i32);
-        if self.clients[key].is_fullscreen {
-            self.set_fullscreen(key, false);
-            if let Some(c) = self.clients.get(key) {
-                start = c.geom;
-            }
-        }
-        let floating = self.clients[key].is_floating
-            || self.monitors[mon_idx].layout() == LayoutKind::Floating;
-        let hints = self.clients[key].hints;
-
-        // A failed grab must not enter the nested loop: no ButtonRelease would
-        // ever arrive and the WM would hang.
-        let grabbed = self
-            .conn
-            .grab_pointer(
-                false,
-                win,
-                EventMask::BUTTON_MOTION | EventMask::BUTTON_RELEASE,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-                self.root,
-                x11rb::NONE,
-                x11rb::CURRENT_TIME,
-            )
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .is_some_and(|r| r.status == GrabStatus::SUCCESS);
-        if !grabbed {
-            return;
-        }
-
-        let frame_interval = Some(mouse_frame_interval(self.config.refresh_rate));
-        let mut last_frame = Instant::now();
-
-        // Smooth resizing: coalesce queued motion events and let Present's
-        // completion notification pace geometry updates. The final size is
-        // applied on release, even if a frame was still in flight.
-        let mut applied = (start.w, start.h);
-        let mut released = false;
-        // Keep the real X border for the whole drag. BitForget gravity is
-        // re-armed before every size change, so the server never retains
-        // the old backing pixmap (border included) in the resized one.
-        let border = self
-            .clients
-            .get(key)
-            .map_or(self.config.border_px, |c| c.border_width);
-        while !released {
-            let Ok(first) = self.conn.wait_for_event() else {
-                break;
-            };
-            let mut motion = None;
-            let mut next = Some(first);
-            while let Some(evt) = next.take() {
-                self.check_for_resume();
-                if let Some(compositor) = self.compositor.as_mut() {
-                    compositor.observe(&self.conn, &evt);
-                }
-                match evt {
-                    x11rb::protocol::Event::MotionNotify(e) => motion = Some(e),
-                    x11rb::protocol::Event::ButtonRelease(_) => released = true,
-                    other => self.deferred_events.push_back(other),
-                }
-                if released {
-                    break;
-                }
-                next = self.conn.poll_for_event().ok().flatten();
-            }
-            if let Some(e) = motion {
-                let Some(c) = self.clients.get_mut(key) else {
-                    break;
-                };
-                let w = (start.w as i32 + (e.root_x as i32 - px)).max(1) as u32;
-                let h = (start.h as i32 + (e.root_y as i32 - py)).max(1) as u32;
-                let proposed = Rect::new(start.x, start.y, w, h);
-                let rect = if self.config.resize_hints {
-                    hints.apply(proposed, true, self.bar.height)
-                } else {
-                    proposed
-                };
-                if rect.w != c.geom.w || rect.h != c.geom.h {
-                    c.geom.w = rect.w;
-                    c.geom.h = rect.h;
-                    if floating {
-                        c.remember_floating_geom();
-                    }
-                }
-            }
-            let desired = match self.clients.get(key) {
-                Some(client) => (client.geom.w, client.geom.h),
-                None => break,
-            };
-            let compositor_active = self.compositor.as_ref().is_some_and(Compositor::is_active);
-            let ready =
-                !compositor_active || self.compositor.as_ref().is_some_and(Compositor::ready);
-            if ready && desired != applied {
-                if desired.0 != applied.0 || desired.1 != applied.1 {
-                    self.prepare_client_resize(win);
-                }
-                self.conn
-                    .configure_window(
-                        win,
-                        &ConfigureWindowAux::new().width(desired.0).height(desired.1),
-                    )
-                    .ok();
-                if let Some(compositor) = self.compositor.as_mut() {
-                    compositor.resize_window(
-                        &self.conn,
-                        win,
-                        clamp_u16(desired.0 as i64),
-                        clamp_u16(desired.1 as i64),
-                        border,
-                    );
-                }
-                applied = desired;
-            }
-            self.present_compositor();
-            let _ = self.conn.flush();
-            if !released && !compositor_active {
-                pace_mouse_frame(frame_interval, &mut last_frame);
-            }
-        }
-
-        // Apply the final size even if a frame was still in flight when the
-        // button was released.
-        if let Some(client) = self.clients.get(key) {
-            let desired = (client.geom.w, client.geom.h);
-            if desired != applied {
-                if desired.0 != applied.0 || desired.1 != applied.1 {
-                    self.prepare_client_resize(win);
-                }
-                self.conn
-                    .configure_window(
-                        win,
-                        &ConfigureWindowAux::new().width(desired.0).height(desired.1),
-                    )
-                    .ok();
-                if let Some(compositor) = self.compositor.as_mut() {
-                    compositor.resize_window(
-                        &self.conn,
-                        win,
-                        clamp_u16(desired.0 as i64),
-                        clamp_u16(desired.1 as i64),
-                        border,
-                    );
-                }
-            }
-        }
+    fn finish_drag(&mut self, session: &DragSession) {
         self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-        self.send_configure_notify(key);
+        // ICCCM: tell the client its final geometry.
+        self.send_configure_notify(session.key);
         self.present_compositor();
         let _ = self.conn.flush();
     }

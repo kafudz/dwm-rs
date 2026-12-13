@@ -7,6 +7,7 @@
 //! bar code needs:
 //! text extents, a font height, and aligned text drawing.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;

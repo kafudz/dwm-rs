@@ -1,5 +1,6 @@
 //! Popup rendering: metrics, hit-testing and pixmap drawing.
 
+#![allow(clippy::cast_possible_truncation)]
 use super::*;
 use crate::util::{clamp_i16, clamp_u16};
 

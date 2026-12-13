@@ -1,5 +1,6 @@
 //! System metric sampling: /proc and command-backed module values.
 
+#![allow(clippy::cast_possible_truncation)]
 use super::*;
 
 #[derive(Default)]

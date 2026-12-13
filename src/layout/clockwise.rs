@@ -16,6 +16,7 @@
 //! Further windows keep the pattern: the right column fills top to bottom,
 //! then the left column fills bottom to top, so the columns stay balanced.
 
+#![allow(clippy::cast_possible_truncation)]
 use crate::util::{clamp_u32, split_evenly, Rect};
 
 /// Lower and upper bound for the column ratio, shared with `set_mfact`.

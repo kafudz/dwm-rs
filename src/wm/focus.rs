@@ -1,5 +1,6 @@
 //! Focus, directional focus, workspace cycling and tag operations. Split from `wm.rs`; same `Wm` inherent impl.
 
+#![allow(clippy::cast_possible_truncation)]
 use super::*;
 
 impl Wm {
@@ -102,8 +103,8 @@ impl Wm {
         if was_urgent {
             self.set_urgent(key, false);
         }
-        let _ = self.update_focus();
-        let _ = self.update_client_list();
+        crate::util::discard_logged(self.update_focus(), "_NET_ACTIVE_WINDOW update");
+        crate::util::discard_logged(self.update_client_list(), "_NET_CLIENT_LIST update");
         self.draw_all_bars();
     }
 
@@ -260,7 +261,7 @@ impl Wm {
             self.atoms
                 .delete(&self.conn, self.root, self.atoms.net_active_window)
                 .ok();
-            let _ = self.update_focus();
+            crate::util::discard_logged(self.update_focus(), "_NET_ACTIVE_WINDOW update");
             self.draw_all_bars();
         }
     }
@@ -273,7 +274,7 @@ impl Wm {
         self.focused_monitor = (self.focused_monitor as i32 + dir).rem_euclid(n) as usize;
         self.focus_visible();
         self.draw_all_bars();
-        let _ = self.update_focus();
+        crate::util::discard_logged(self.update_focus(), "_NET_ACTIVE_WINDOW update");
     }
 
     pub fn tag_mon(&mut self, dir: i32) {

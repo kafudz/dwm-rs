@@ -1,5 +1,6 @@
 //! Atom interning and typed property access on top of `x11rb`.
 
+#![allow(clippy::cast_possible_truncation)]
 use anyhow::Result;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, PropMode, Window};

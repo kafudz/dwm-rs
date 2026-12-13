@@ -1,5 +1,6 @@
 //! Per-monitor state: geometry, tag selection, layouts and focus stack.
 
+#![allow(clippy::cast_possible_truncation)]
 use x11rb::protocol::xproto::Window;
 
 use crate::layout::LayoutKind;

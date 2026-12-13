@@ -1,5 +1,6 @@
 //! Window-manager lifecycle and commands.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -206,6 +207,9 @@ pub struct Wm {
     pub systray: Option<Systray>,
     pub wm_check: Window,
     pub running: bool,
+    /// Caught event-loop panics within the current window (see `run`).
+    panic_count: u32,
+    panic_window_start: Instant,
     /// Detects Linux suspend/resume without a polling thread.
     resume_detector: crate::power::ResumeDetector,
     /// When a compositor that failed at run time is next rebuilt, and the
@@ -301,21 +305,7 @@ impl Wm {
             screen.height_in_pixels as u32,
         );
 
-        // WM selection handshake: claiming SUBSTRUCTURE_REDIRECT fails if
-        // another WM already owns it.
-        conn.change_window_attributes(
-            root,
-            &ChangeWindowAttributesAux::new().event_mask(
-                EventMask::SUBSTRUCTURE_REDIRECT
-                    | EventMask::SUBSTRUCTURE_NOTIFY
-                    | EventMask::BUTTON_PRESS
-                    | EventMask::ENTER_WINDOW
-                    | EventMask::STRUCTURE_NOTIFY
-                    | EventMask::PROPERTY_CHANGE,
-            ),
-        )?
-        .check()
-        .map_err(|_| anyhow!("another window manager is already running"))?;
+        Self::claim_root(&conn, root)?;
 
         let atoms = Atoms::new(&conn)?;
         // Keep the last published icon sequence visible immediately on a WM
@@ -334,98 +324,22 @@ impl Wm {
         // extra crate features or theme files.
         set_root_cursor(&conn, root);
 
-        let wm_check = conn.generate_id()?;
-        conn.create_window(
-            x11rb::COPY_DEPTH_FROM_PARENT,
-            wm_check,
-            root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            x11rb::protocol::xproto::WindowClass::INPUT_OUTPUT,
-            x11rb::COPY_FROM_PARENT,
-            &x11rb::protocol::xproto::CreateWindowAux::new()
-                .override_redirect(1)
-                .event_mask(EventMask::STRUCTURE_NOTIFY),
-        )?;
+        let wm_check = Self::create_wm_check_window(&conn, root)?;
 
-        // Same order and membership as the `netatom[NetLast]` array.
-        let supported = [
-            atoms.net_supported,
-            atoms.net_wm_name,
-            atoms.net_wm_state,
-            atoms.net_supporting_wm_check,
-            atoms.net_system_tray_s0,
-            atoms.net_system_tray_opcode,
-            atoms.net_system_tray_orientation,
-            atoms.net_wm_state_fullscreen,
-            atoms.net_active_window,
-            atoms.net_wm_window_type,
-            atoms.net_wm_window_type_dialog,
-            atoms.net_client_list,
-        ];
-        atoms.set_atom(&conn, root, atoms.net_supported, &supported)?;
-        atoms.set_u32(
-            &conn,
-            root,
-            atoms.net_number_of_desktops,
-            &[config.tags.len() as u32],
-        )?;
-        atoms.set_u32(&conn, root, atoms.net_current_desktop, &[0])?;
-
-        let mut names = Vec::new();
-        for tag in config.tags {
-            names.extend_from_slice(tag.as_bytes());
-            names.push(0);
-        }
-        atoms.set_text(
-            &conn,
-            root,
-            atoms.net_desktop_names,
-            atoms.utf8_string,
-            &names,
-        )?;
-
-        for win in [root, wm_check] {
-            atoms.set_window(&conn, win, atoms.net_supporting_wm_check, &[wm_check])?;
-        }
-        atoms.set_utf8(&conn, wm_check, atoms.net_wm_name, "dwm-rs")?;
-
+        Self::publish_root_properties(&conn, root, &atoms, config, wm_check)?;
         let bar = Bar::create(&conn, screen_num, config)?;
 
-        let keymap = conn
-            .get_keyboard_mapping(
-                conn.setup().min_keycode,
-                conn.setup().max_keycode - conn.setup().min_keycode + 1,
-            )?
-            .reply()?;
-        let keymap = KeyMap::new(
-            conn.setup().min_keycode,
-            keymap.keysyms_per_keycode,
-            keymap.keysyms.clone(),
-        );
+        let keymap = Self::load_keymap(&conn)?;
 
         // Initialise XKB before querying its state so the first bar draw is
         // already correct, then subscribe to later lock-modifier changes.
         let _ = watch_caps_lock(&conn);
         let caps_lock = caps_lock_active(&conn).unwrap_or(false);
 
-        // Probe once at startup. RandR is optional: a missing or broken
-        // extension must never keep the WM from starting.
-        let randr = conn
-            .query_extension(b"RANDR")
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .is_some_and(|reply| reply.present);
+        let randr = Self::query_randr(&conn);
 
         let bar_win = conn.generate_id()?;
-        let mut monitor = Monitor::new(0, screen_rect, bar_win);
-        monitor.master_count = config.master_count;
-        monitor.master_factor = config.master_factor;
-        monitor.showbar = config.show_bar;
-        monitor.init_per_tag();
+        let monitor = Self::initial_monitor(config, screen_rect, bar_win);
 
         let mut wm = Self {
             conn,
@@ -445,6 +359,8 @@ impl Wm {
             systray: None,
             wm_check,
             running: true,
+            panic_count: 0,
+            panic_window_start: Instant::now(),
             randr,
             resume_detector: crate::power::ResumeDetector::new(),
             compositor_retry: None,
@@ -465,48 +381,7 @@ impl Wm {
             system_text: initial_system_text,
         };
 
-        let _clock_ticker = crate::clock::spawn_ticker(
-            root,
-            wm.atoms.clock_tick,
-            wm.atoms.network_status,
-            wm.atoms.system_status,
-            wm.atoms.utf8_string,
-        )?;
-
-        wm.create_bar_windows()?;
-        wm.grab_keys()?;
-        if wm.randr {
-            let _ = wm.conn.randr_select_input(
-                root,
-                RandrNotifyMask::SCREEN_CHANGE
-                    | RandrNotifyMask::CRTC_CHANGE
-                    | RandrNotifyMask::OUTPUT_CHANGE,
-            );
-        }
-        // Read what the previous process recorded before `update_geometry`
-        // overwrites it with the defaults.
-        let saved_tags = wm
-            .atoms
-            .get_u32(&wm.conn, wm.root, wm.atoms.dwm_selected_tags);
-        wm.update_geometry()?;
-        wm.systray = Systray::start(&wm.conn, &wm.atoms, wm.root, config)?;
-        wm.restore_selected_tags(&saved_tags);
-        wm.restoring = true;
-        wm.scan()?;
-        wm.restoring = false;
-        wm.update_client_list()?;
-        wm.update_focus()?;
-        wm.update_status();
-        wm.conn.flush()?;
-
-        wm.start_compositor();
-        if wm.compositor.is_some() {
-            // The bar was painted before redirection. Repaint it into the
-            // redirected storage and show the first complete frame.
-            wm.draw_all_bars();
-            wm.present_compositor();
-            wm.conn.flush()?;
-        }
+        wm.finish_startup(root, config)?;
         Ok(wm)
     }
 
@@ -525,6 +400,26 @@ impl Wm {
                         panic = %crate::util::panic_message(&*payload),
                         "caught panic in event loop step; continuing"
                     );
+                    // A panic can leave WM state half-updated, so repeated
+                    // panics in quick succession are not ridden out: restart
+                    // in place (same path as Alt+Shift+R) and let the fresh
+                    // process re-adopt the windows. A failed exec surfaces
+                    // as a normal error instead.
+                    let now = Instant::now();
+                    if now.duration_since(self.panic_window_start) > Duration::from_secs(60) {
+                        self.panic_window_start = now;
+                        self.panic_count = 0;
+                    }
+                    self.panic_count += 1;
+                    if self.panic_count >= 3 {
+                        tracing::error!(
+                            "caught {} panics within a minute; restarting in place",
+                            self.panic_count
+                        );
+                        self.panic_count = 0;
+                        self.panic_window_start = now;
+                        return self.restart();
+                    }
                     let _ = self.conn.flush();
                 }
             }

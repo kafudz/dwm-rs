@@ -27,7 +27,10 @@ impl Wm {
         mon.stack.insert(0, key);
     }
 
-    pub fn manage(&mut self, window: Window) -> Result<usize> {
+    /// Reject windows the WM must never manage (override-redirect, input-only,
+    /// duplicates, its own check/bar/tray windows) and read the geometry of
+    /// the rest.
+    fn check_manageable(&self, window: Window) -> Result<Rect> {
         let attrs = self.conn.get_window_attributes(window)?.reply()?;
         if attrs.override_redirect
             || attrs.class == x11rb::protocol::xproto::WindowClass::INPUT_ONLY
@@ -39,106 +42,109 @@ impl Wm {
         {
             return Err(anyhow!("window is not manageable"));
         }
-
         let geom = self.conn.get_geometry(window)?.reply()?;
-        let mut rect = Rect::new(
+        Ok(Rect::new(
             geom.x as i32,
             geom.y as i32,
             geom.width as u32,
             geom.height as u32,
-        );
+        ))
+    }
 
-        let (instance, class) = self.atoms.get_wm_class(&self.conn, window);
-        let result = rules::apply(self.config.rules, &self.atoms, &self.conn, window);
-
+    /// Choose the monitor and tags for a new client: transient windows
+    /// inherit from their parent; after a restart the recorded
+    /// `_NET_WM_DESKTOP` wins over rules; otherwise rules, then the
+    /// monitor's current selection. Also returns the transient-for window.
+    fn placement_for(
+        &self,
+        window: Window,
+        rect: &Rect,
+        result: &rules::RuleResult,
+    ) -> (usize, u32, Option<Window>) {
         // Transient windows inherit the tag and monitor of their parent.
         let trans = self
             .atoms
             .get_first_u32(&self.conn, window, self.atoms.wm_transient_for);
-        let (mon_idx, tags) = if let Some(parent) = trans.and_then(|w| self.client_key(w)) {
+        if let Some(parent) = trans.and_then(|w| self.client_key(w)) {
             let parent = &self.clients[parent];
-            (parent.monitor, parent.tags)
+            return (parent.monitor, parent.tags, trans);
+        }
+        let last = self.monitors.len().saturating_sub(1);
+        let default_monitor = if self.restoring {
+            let (cx, cy) = (rect.x + rect.w as i32 / 2, rect.y + rect.h as i32 / 2);
+            self.monitors
+                .iter()
+                .position(|m| m.full_geometry.contains(cx, cy))
+                .unwrap_or(self.focused_monitor)
         } else {
-            let last = self.monitors.len().saturating_sub(1);
-            let default_monitor = if self.restoring {
-                let (cx, cy) = (rect.x + rect.w as i32 / 2, rect.y + rect.h as i32 / 2);
-                self.monitors
-                    .iter()
-                    .position(|m| m.full_geometry.contains(cx, cy))
-                    .unwrap_or(self.focused_monitor)
-            } else {
-                self.focused_monitor
-            };
-            let mon_idx = result.monitor.unwrap_or(default_monitor).min(last);
-            let rule_tags = result.tags & TAGMASK;
-            // After a restart the workspace dwm recorded in `_NET_WM_DESKTOP`
-            // wins over the rules, so a window moved by hand stays where it is.
-            let saved_tags = if self.restoring {
-                self.atoms
-                    .get_first_u32(&self.conn, window, self.atoms.net_wm_desktop)
-                    .filter(|&d| (d as usize) < NUM_TAGS)
-                    .map(|d| 1u32 << d)
-            } else {
-                None
-            };
-            let tags = match saved_tags {
-                Some(saved) => saved,
-                None if rule_tags != 0 => rule_tags,
-                None => self.monitors.get(mon_idx).map_or(1, |m| m.selected_tags),
-            };
-            (mon_idx, tags)
+            self.focused_monitor
         };
+        let mon_idx = result.monitor.unwrap_or(default_monitor).min(last);
+        let rule_tags = result.tags & TAGMASK;
+        // After a restart the workspace dwm recorded in `_NET_WM_DESKTOP`
+        // wins over the rules, so a window moved by hand stays where it is.
+        let saved_tags = if self.restoring {
+            self.atoms
+                .get_first_u32(&self.conn, window, self.atoms.net_wm_desktop)
+                .filter(|&d| (d as usize) < NUM_TAGS)
+                .map(|d| 1u32 << d)
+        } else {
+            None
+        };
+        let tags = match saved_tags {
+            Some(saved) => saved,
+            None if rule_tags != 0 => rule_tags,
+            None => self.monitors.get(mon_idx).map_or(1, |m| m.selected_tags),
+        };
+        (mon_idx, tags, trans)
+    }
 
+    fn window_type_flags(&self, window: Window) -> (bool, bool) {
         let window_types = self
             .atoms
             .get_u32(&self.conn, window, self.atoms.net_wm_window_type);
-        let is_dock = window_types.contains(&self.atoms.net_wm_window_type_dock);
-        let is_dialog = window_types.contains(&self.atoms.net_wm_window_type_dialog);
+        (
+            window_types.contains(&self.atoms.net_wm_window_type_dock),
+            window_types.contains(&self.atoms.net_wm_window_type_dialog),
+        )
+    }
 
-        if mon_idx < self.monitors.len() {
-            let mon = &self.monitors[mon_idx];
-            let area = mon.geometry;
-            if rect.x + rect.w as i32 > area.x + area.w as i32 {
-                rect.x = (area.x + area.w as i32 - rect.w as i32).max(area.x);
-            }
-            if rect.y + rect.h as i32 > area.y + area.h as i32 {
-                rect.y = (area.y + area.h as i32 - rect.h as i32).max(area.y);
-            }
-            // A window left hidden off-screen by a crashed dwm would stay
-            // unreachable; pull it back to the monitor's left edge.
-            if self.restoring && rect.x + rect.w as i32 <= area.x {
-                rect.x = area.x;
-            }
+    /// Pull a window that hangs off the monitor's right/bottom edge (or was
+    /// left hidden off-screen by a crashed predecessor) back into view.
+    fn clamp_rect_to_monitor(&self, mon_idx: usize, rect: &mut Rect) {
+        if mon_idx >= self.monitors.len() {
+            return;
         }
+        let area = self.monitors[mon_idx].geometry;
+        if rect.x + rect.w as i32 > area.x + area.w as i32 {
+            rect.x = (area.x + area.w as i32 - rect.w as i32).max(area.x);
+        }
+        if rect.y + rect.h as i32 > area.y + area.h as i32 {
+            rect.y = (area.y + area.h as i32 - rect.h as i32).max(area.y);
+        }
+        // A window left hidden off-screen by a crashed dwm would stay
+        // unreachable; pull it back to the monitor's left edge.
+        if self.restoring && rect.x + rect.w as i32 <= area.x {
+            rect.x = area.x;
+        }
+    }
 
-        let key = self
-            .clients
-            .insert(Client::new(window, mon_idx, tags, rect));
-        self.client_index.insert(window, key);
-
-        let client = &mut self.clients[key];
-        client.is_floating = result.floating || trans.is_some() || is_dock || is_dialog;
-        client.dismiss_on_outside_click = self
-            .config
-            .dismiss_classes
-            .iter()
-            .any(|name| *name == class || *name == instance);
-        client.never_focus = is_dock;
-        client.hints = read_size_hints(&self.atoms, &self.conn, window);
-        client.is_fixed = client.hints.is_fixed();
-        client.title = self
+    fn read_client_title(&self, window: Window) -> String {
+        let title = self
             .atoms
             .get_text(&self.conn, window, self.atoms.net_wm_name);
-        if client.title.is_empty() {
-            client.title = self.atoms.get_text(&self.conn, window, self.atoms.wm_name);
+        if title.is_empty() {
+            self.atoms.get_text(&self.conn, window, self.atoms.wm_name)
+        } else {
+            title
         }
-        let is_fixed = client.is_fixed;
-        let title_is_scratchpad = client.title == crate::config::SCRATCHPAD_TITLE;
-        client.is_floating |= is_fixed;
-        // The first window titled `SCRATCHPAD_TITLE` becomes the scratchpad:
-        // always floating, visible on the current tagset when freshly
-        // spawned and hidden after a restart until toggled. There is only
-        // one; a second window with that title stays a normal client.
+    }
+
+    /// The first window titled `SCRATCHPAD_TITLE` becomes the scratchpad:
+    /// always floating, visible on the current tagset when freshly spawned
+    /// and hidden after a restart until toggled. There is only one; a
+    /// second window with that title stays a normal client.
+    fn claim_scratchpad(&mut self, key: usize, mon_idx: usize, title_is_scratchpad: bool) {
         if title_is_scratchpad && !self.clients.iter().any(|(_, c)| c.is_scratchpad) {
             let client = &mut self.clients[key];
             client.is_scratchpad = true;
@@ -149,7 +155,11 @@ impl Wm {
                 self.monitors.get(mon_idx).map_or(1, |m| m.selected_tags)
             };
         }
+    }
 
+    /// Select the events a managed client reports, set its border width and
+    /// colour, and grab its buttons.
+    fn select_events_and_border(&mut self, window: Window, key: usize) {
         // The client is tracked from this point on. Later X requests report
         // errors instead of returning early, because a half-managed entry in
         // the slab (and its reverse index) would otherwise leak forever.
@@ -220,6 +230,76 @@ impl Wm {
         if let Err(err) = self.grab_buttons(key, false) {
             tracing::warn!("failed to grab buttons on {window:#x}: {err}");
         }
+    }
+
+    /// Centre a freshly spawned floating window on its monitor. Restored
+    /// windows keep the geometry they were parked with.
+    fn center_new_floating(&mut self, window: Window, key: usize, mon_idx: usize) {
+        if mon_idx >= self.monitors.len() {
+            return;
+        }
+        let area = self.monitors[mon_idx].geometry;
+        let client = &mut self.clients[key];
+        if client.is_floating && !client.is_fullscreen && !self.restoring {
+            client.geom.x = (area.x + (area.w as i32 - client.geom.w as i32) / 2).max(area.x);
+            client.geom.y = (area.y + (area.h as i32 - client.geom.h as i32) / 2).max(area.y);
+            let (x, y) = (client.geom.x, client.geom.y);
+            self.conn
+                .configure_window(window, &ConfigureWindowAux::new().x(x).y(y))
+                .ok();
+        }
+    }
+
+    fn map_client(&mut self, window: Window, key: usize) {
+        // Tiling will overwrite `geom`; keep the mapped size for floating mode.
+        self.clients[key].remember_floating_geom();
+        match self.conn.map_window(window) {
+            Ok(_) => self.clients[key].is_mapped = true,
+            Err(err) => tracing::warn!("failed to map {window:#x}: {err}"),
+        }
+        self.atoms
+            .set_u32_as(
+                &self.conn,
+                window,
+                self.atoms.wm_state,
+                self.atoms.wm_state,
+                &[1, 0],
+            )
+            .ok();
+    }
+
+    pub fn manage(&mut self, window: Window) -> Result<usize> {
+        let mut rect = self.check_manageable(window)?;
+
+        let (instance, class) = self.atoms.get_wm_class(&self.conn, window);
+        let result = rules::apply(self.config.rules, &self.atoms, &self.conn, window);
+
+        let (mon_idx, tags, trans) = self.placement_for(window, &rect, &result);
+        let (is_dock, is_dialog) = self.window_type_flags(window);
+        self.clamp_rect_to_monitor(mon_idx, &mut rect);
+
+        let key = self
+            .clients
+            .insert(Client::new(window, mon_idx, tags, rect));
+        self.client_index.insert(window, key);
+
+        let title = self.read_client_title(window);
+        let client = &mut self.clients[key];
+        client.is_floating = result.floating || trans.is_some() || is_dock || is_dialog;
+        client.dismiss_on_outside_click = self
+            .config
+            .dismiss_classes
+            .iter()
+            .any(|name| *name == class || *name == instance);
+        client.never_focus = is_dock;
+        client.hints = read_size_hints(&self.atoms, &self.conn, window);
+        client.is_fixed = client.hints.is_fixed();
+        client.title = title;
+        client.is_floating |= client.is_fixed;
+        let title_is_scratchpad = self.clients[key].title == crate::config::SCRATCHPAD_TITLE;
+        self.claim_scratchpad(key, mon_idx, title_is_scratchpad);
+
+        self.select_events_and_border(window, key);
 
         if mon_idx < self.monitors.len() {
             self.attach_client(key, mon_idx);
@@ -235,42 +315,14 @@ impl Wm {
         }
         self.update_client_desktop(key);
 
-        if mon_idx < self.monitors.len() {
-            let area = self.monitors[mon_idx].geometry;
-            let client = &mut self.clients[key];
-            if client.is_floating && !client.is_fullscreen && !self.restoring {
-                client.geom.x = (area.x + (area.w as i32 - client.geom.w as i32) / 2).max(area.x);
-                client.geom.y = (area.y + (area.h as i32 - client.geom.h as i32) / 2).max(area.y);
-                self.conn
-                    .configure_window(
-                        window,
-                        &ConfigureWindowAux::new().x(client.geom.x).y(client.geom.y),
-                    )
-                    .ok();
-            }
-        }
+        self.center_new_floating(window, key, mon_idx);
 
-        // Tiling will overwrite `geom`; keep the mapped size for floating mode.
-        self.clients[key].remember_floating_geom();
-
-        match self.conn.map_window(window) {
-            Ok(_) => self.clients[key].is_mapped = true,
-            Err(err) => tracing::warn!("failed to map {window:#x}: {err}"),
-        }
-        self.atoms
-            .set_u32_as(
-                &self.conn,
-                window,
-                self.atoms.wm_state,
-                self.atoms.wm_state,
-                &[1, 0],
-            )
-            .ok();
+        self.map_client(window, key);
 
         self.arrange(mon_idx);
         self.focus(key);
         self.sync_popup_grab();
-        let _ = self.update_client_list();
+        crate::util::discard_logged(self.update_client_list(), "_NET_CLIENT_LIST update");
         Ok(key)
     }
 
@@ -295,8 +347,8 @@ impl Wm {
             self.focus_visible();
         }
         self.sync_popup_grab();
-        let _ = self.update_client_list();
-        let _ = self.update_focus();
+        crate::util::discard_logged(self.update_client_list(), "_NET_CLIENT_LIST update");
+        crate::util::discard_logged(self.update_focus(), "_NET_ACTIVE_WINDOW update");
     }
 
     /// Replace a client's `_NET_WM_STATE` with the given ATOM list, using the
