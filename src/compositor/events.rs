@@ -51,6 +51,15 @@ impl Compositor {
                             self.probe_serial = None;
                             if e.mode == present_proto::CompleteMode::FLIP {
                                 self.exit_copy_mode();
+                            } else {
+                                // The probe painted a full frame (clearing
+                                // all accumulated damage) into whichever buffer
+                                // was free — not necessarily the persistent
+                                // copy buffer. Completing as a copy leaves that
+                                // buffer stale for everything the probe frame
+                                // consumed, so resync it with a full repaint
+                                // instead of letting those areas trail forever.
+                                self.damage_everything();
                             }
                         }
                         let downgraded = matches!(
