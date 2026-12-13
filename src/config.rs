@@ -93,6 +93,10 @@ pub struct Config {
     pub brightness_cmd: &'static str,
     pub bluetooth_cmd: &'static str,
     pub rfkill_cmd: &'static str,
+    /// Screen locker program for the system popup's Lock action. Empty (the
+    /// default) means the built-in dwm-rs locker (`dwm-rs --lock`, PAM
+    /// verified) — set a program name such as `"i3lock"` to use an
+    /// external locker instead.
     pub lock_cmd: &'static str,
     pub loginctl_cmd: &'static str,
     pub systemctl_cmd: &'static str,
@@ -473,7 +477,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     brightness_cmd: "brightnessctl",
     bluetooth_cmd: "bluetoothctl",
     rfkill_cmd: "rfkill",
-    lock_cmd: "i3lock",
+    lock_cmd: "",
     loginctl_cmd: "loginctl",
     systemctl_cmd: "systemctl",
     notify_cmd: "notify-send",

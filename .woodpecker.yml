@@ -33,7 +33,7 @@ steps:
     environment: *cargo_env
     depends_on: [fmt]
     commands:
-      - pacman -Syu --noconfirm --needed rust clippy
+      - pacman -Syu --noconfirm --needed rust clippy pam clang
       - cargo clippy --locked --all-targets -- -D warnings
 
   test:
@@ -43,7 +43,7 @@ steps:
     commands:
       # bar.rs font tests call FontSet::load(...).expect(...). The bare Arch
       # image ships no fonts; DejaVu + fontconfig give fontdb a resolvable face.
-      - pacman -Syu --noconfirm --needed rust fontconfig ttf-dejavu
+      - pacman -Syu --noconfirm --needed rust fontconfig ttf-dejavu pam clang
       - cargo test --locked --all-targets
 
   msrv:
@@ -69,7 +69,7 @@ steps:
     environment: *cargo_env
     depends_on: [test]
     commands:
-      - pacman -Syu --noconfirm --needed rust xorg-server-xvfb xdotool x11-utils xterm
+      - pacman -Syu --noconfirm --needed rust xorg-server-xvfb xdotool x11-utils xterm pam clang
       - cargo build --locked --release
       - cargo build --example tray-client
       - ./contrib/smoke-test.sh ./target/release/dwm-rs ./target/debug/examples/tray-client
@@ -79,5 +79,5 @@ steps:
     environment: *cargo_env
     depends_on: [smoke]
     commands:
-      - pacman -Syu --noconfirm --needed rust
+      - pacman -Syu --noconfirm --needed rust pam clang
       - cargo build --locked --release

@@ -573,15 +573,38 @@ impl Power {
     }
 }
 
+/// Path to this executable for spawning the native locker. After a
+/// package upgrade the running process may point at a replaced file
+/// (`/proc/self/exe` ends in " (deleted)"); strip that suffix so the
+/// installed path is exec'd instead (same trick as the WM restart path).
+fn native_lock_exe() -> std::path::PathBuf {
+    let exe =
+        std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("/proc/self/exe"));
+    match exe.to_string_lossy().strip_suffix(" (deleted)") {
+        Some(path) => std::path::PathBuf::from(path),
+        None => exe,
+    }
+}
+
 fn run_power(action: Power) -> Result<()> {
     if action == Power::Lock {
-        return Command::new(DEFAULT_CONFIG.lock_cmd)
+        // Empty lock_cmd: the built-in locker (`dwm-rs --lock`). A named
+        // program replaces it (e.g. "i3lock"). Stderr stays inherited so a
+        // locker that fails to start (missing binary, broken shim) leaves
+        // a visible trace in the session log instead of failing silently.
+        let mut cmd = if DEFAULT_CONFIG.lock_cmd.is_empty() {
+            let mut cmd = Command::new(native_lock_exe());
+            cmd.arg("--lock");
+            cmd
+        } else {
+            Command::new(DEFAULT_CONFIG.lock_cmd)
+        };
+        return cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .spawn()
             .map(reap_in_background)
-            .map_err(|err| anyhow!("could not start {}: {err}", DEFAULT_CONFIG.lock_cmd));
+            .map_err(|err| anyhow!("could not start locker: {err}"));
     }
 
     let mut cmd = match action {

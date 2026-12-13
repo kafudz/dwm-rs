@@ -9,8 +9,8 @@ url="https://codeberg.org/kafudz/dwm-rs"
 license=('MIT')
 
 # Pure Rust X11 protocol implementation (x11rb) means no libX11 runtime dependency.
-depends=('glibc' 'gcc-libs')
-makedepends=('cargo' 'git' 'rust')
+depends=('glibc' 'gcc-libs' 'pam')
+makedepends=('cargo' 'git' 'rust' 'clang')
 
 # CRITICAL: Arch clean chroots have no fonts. fontdb will panic in tests without this.
 checkdepends=('ttf-dejavu' 'fontconfig')
@@ -22,7 +22,7 @@ optdepends=(
   'libpulse: volume status and controls (pactl)'
   'brightnessctl: brightness keys and system popup'
   'bluez-utils: Bluetooth status icon and popup (bluetoothctl)'
-  'i3lock: screen lock action in the system popup'
+  'i3lock: external screen locker alternative (the built-in PAM locker is the default)'
   'libnotify: desktop notifications (notify-send)'
 )
 provides=("$_pkgname")

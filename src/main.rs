@@ -13,6 +13,11 @@ fn main() -> Result<()> {
         println!("dwm-rs {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // The system popup's Lock action spawns this same executable as the
+    // native screen locker.
+    if args.first().map(String::as_str) == Some("--lock") {
+        return dwm_rs::locker::run();
+    }
 
     // The WM launches this same executable as a short-lived menu child. It
     // stays pure Rust and needs no external dmenu binary.

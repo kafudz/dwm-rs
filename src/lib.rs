@@ -28,6 +28,7 @@ pub mod event;
 pub mod font;
 pub mod keys;
 pub mod layout;
+pub mod locker;
 pub mod menu;
 pub mod modules;
 pub mod monitor;

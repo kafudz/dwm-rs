@@ -28,7 +28,9 @@ XVFB_PID=$!
 WM_PID=""
 CLIENT_PID=""
 TRAY_PID=""
+LOCK_PID=""
 cleanup() {
+    [ -n "$LOCK_PID" ] && kill "$LOCK_PID" 2>/dev/null
     [ -n "$TRAY_PID" ] && kill "$TRAY_PID" 2>/dev/null
     [ -n "$CLIENT_PID" ] && kill "$CLIENT_PID" 2>/dev/null
     [ -n "$WM_PID" ] && kill "$WM_PID" 2>/dev/null
@@ -138,6 +140,21 @@ if [ -n "$TRAY_CLIENT" ] && [ -x "$TRAY_CLIENT" ]; then
     sleep 2
     kill -0 "$WM_PID" 2>/dev/null || fail "WM died after tray icon exit"
 fi
+
+# Native locker: grabs input and shows its prompt; a wrong password
+# (PAM-verified) must leave it locked.
+"$BIN" --lock >/tmp/smoke-lock.log 2>&1 &
+LOCK_PID=$!
+sleep 2
+kill -0 "$LOCK_PID" 2>/dev/null || fail "native locker exited at startup (see /tmp/smoke-lock.log)"
+xdotool type --delay 50 'wrongpass'
+xdotool key Return
+sleep 6
+kill -0 "$LOCK_PID" 2>/dev/null || fail "native locker exited after wrong password"
+kill "$LOCK_PID" 2>/dev/null
+LOCK_PID=""
+sleep 1
+kill -0 "$WM_PID" 2>/dev/null || fail "WM died after locker test"
 
 # Clean quit via the configured binding.
 xdotool key --clearmodifiers alt+shift+q
