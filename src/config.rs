@@ -482,7 +482,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     bluetooth_cmd: "bluetoothctl",
     rfkill_cmd: "rfkill",
     lock_cmd: "",
-    lock_wallpaper: "~/.config/i3lock/background.png",
+    lock_wallpaper: "~/.config/dwm-rs/locker.png",
     loginctl_cmd: "loginctl",
     systemctl_cmd: "systemctl",
     notify_cmd: "notify-send",

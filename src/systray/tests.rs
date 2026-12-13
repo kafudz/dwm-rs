@@ -266,7 +266,9 @@ fn icon_size_is_exact_integer_scaling() {
     assert_eq!(compute_icon_size(1, 1, 14), (14, 14));
     assert_eq!(compute_icon_size(8, 8, 14), (14, 14));
     assert_eq!(compute_icon_size(4, 2, 16), (32, 16));
-    assert_eq!(compute_icon_size(65535, 1, 16), (65535, 16));
+    // Degenerate wide sources are capped at 8× the tray height instead of
+    // reserving a screen-wide slot.
+    assert_eq!(compute_icon_size(65535, 1, 16), (128, 16));
 }
 
 #[test]

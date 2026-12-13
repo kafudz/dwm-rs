@@ -272,7 +272,10 @@ fn compute_icon_size(geom_w: u16, geom_h: u16, max_size: u32) -> (u32, u32) {
     let gw = u64::from(geom_w).max(1);
     let gh = u64::from(geom_h).max(1);
     let h = max_size.max(1);
-    let w = ((u64::from(h) * gw + gh / 2) / gh).clamp(1, u64::from(u16::MAX)) as u32;
+    // Cap the width at 8× the height: degenerate sources (e.g. 65535×1)
+    // must not reserve a screen-wide slot in the bar.
+    let max_w = u64::from(h).saturating_mul(8).min(u64::from(u16::MAX));
+    let w = ((u64::from(h) * gw + gh / 2) / gh).clamp(1, max_w) as u32;
     (w, h)
 }
 

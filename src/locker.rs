@@ -15,7 +15,8 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ConnectionExt, CreateWindowAux, EventMask, GrabMode, GrabStatus, WindowClass,
+    ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask,
+    GrabMode, GrabStatus, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -33,20 +34,24 @@ const XK_RETURN: u32 = 0xff0d;
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_BACKSPACE: u32 = 0xff08;
 
-const MAX_PASSWORD_CHARS: usize = 128;
+/// Generous cap (passphrases are far shorter); input beyond it is
+/// silently not appended, but the dots display shows the true length
+/// received so far up to clipping at the box edge.
+const MAX_PASSWORD_CHARS: usize = 1024;
 const INVALID_COLOR: u32 = 0x00d0_5050;
 const GRAB_ATTEMPTS: u32 = 50;
 
-/// PAM services tried in order. `dwm-rs` relies on the standard fallback
-/// to `/etc/pam.d/other` when no service file is installed; `login` exists
-/// on every distribution and covers systems whose `other` stack denies.
-const PAM_SERVICES: [&str; 2] = ["dwm-rs", "login"];
+/// Dedicated PAM service for the locker, used when
+/// `/etc/pam.d/dwm-rs` exists (see `pam_verify`).
+const PAM_SERVICE_DEDICATED: &str = "dwm-rs";
+/// Fallback PAM service when no dedicated service file is installed.
+const PAM_SERVICE_FALLBACK: &str = "login";
 
-/// Password being typed. Kept in a plain buffer cleared after every
-/// attempt; the locker process is short-lived and its memory is not
-/// swapped-protected beyond what the kernel already does for PAM clients.
+/// Password being typed, in a `Zeroizing` buffer wiped on clear and on
+/// drop. (The copy PAM's conversation handler makes internally is the
+/// pam crate's own business; ours never outlives an attempt.)
 #[derive(Default)]
-struct PasswordBuffer(String);
+struct PasswordBuffer(zeroize::Zeroizing<String>);
 
 impl PasswordBuffer {
     fn push(&mut self, c: char) {
@@ -60,6 +65,8 @@ impl PasswordBuffer {
     }
 
     fn clear(&mut self) {
+        use zeroize::Zeroize;
+        self.0.zeroize();
         self.0.clear();
     }
 
@@ -76,44 +83,50 @@ impl PasswordBuffer {
     }
 }
 
-/// Current username from `$USER`, falling back to the passwd entry for
-/// our uid. Empty when neither works — the caller refuses to lock then,
-/// since a locker that can never verify would strand the user.
+/// Current username via `getpwuid` (correct for NSS/SSSD/LDAP users,
+/// unlike `$USER` or a hand-parsed `/etc/passwd`), falling back to
+/// `$USER` if the lookup fails. Empty when neither works — the caller
+/// refuses to lock then, since a locker that can never verify would
+/// strand the user.
 fn current_username() -> String {
-    if let Ok(user) = std::env::var("USER") {
-        if !user.is_empty() {
-            return user;
-        }
-    }
-    let uid = rustix::process::getuid().as_raw();
-    let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
-        return String::new();
-    };
-    for line in passwd.lines() {
-        let mut fields = line.split(':');
-        let (Some(name), Some(uid_field)) = (fields.next(), fields.nth(1)) else {
-            continue;
-        };
-        if uid_field.parse::<u32>() == Ok(uid) {
-            return name.to_owned();
-        }
-    }
-    String::new()
-}
-
-/// Verify a password through PAM. Each attempt goes through every
-/// configured service until one accepts; failures take PAM's own delay,
-/// which throttles guessing for free.
-fn pam_verify(user: &str, password: &str) -> bool {
-    for service in PAM_SERVICES {
-        if let Ok(mut client) = pam::Client::with_password(service) {
-            client.conversation_mut().set_credentials(user, password);
-            if client.authenticate().is_ok() {
-                return true;
+    if let Some(user) = users::get_user_by_uid(users::get_current_uid()) {
+        if let Some(name) = user.name().to_str() {
+            if !name.is_empty() {
+                return name.to_owned();
             }
         }
     }
-    false
+    std::env::var("USER").unwrap_or_default()
+}
+
+/// One PAM authentication attempt. `None` means the service could not
+/// even be initialised (as opposed to a rejected password).
+fn pam_authenticate(service: &str, user: &str, password: &str) -> Option<bool> {
+    let mut client = pam::Client::with_password(service).ok()?;
+    client.conversation_mut().set_credentials(user, password);
+    Some(client.authenticate().is_ok())
+}
+
+/// Verify a password through PAM. Exactly one service is tried per
+/// attempt: trying a second would double both the failure delay and
+/// the `pam_faillock` strike count. The dedicated `dwm-rs` service is
+/// used when its service file exists; otherwise `login` — never the
+/// implicit `other` stack, which is deny-by-default on some systems
+/// and could be permissive on others (fail closed either way).
+fn pam_verify(user: &str, password: &str) -> bool {
+    let dedicated = std::path::Path::new("/etc/pam.d/dwm-rs").exists();
+    let primary = if dedicated {
+        PAM_SERVICE_DEDICATED
+    } else {
+        PAM_SERVICE_FALLBACK
+    };
+    match pam_authenticate(primary, user, password) {
+        Some(ok) => ok,
+        None if dedicated => {
+            pam_authenticate(PAM_SERVICE_FALLBACK, user, password).unwrap_or(false)
+        }
+        None => false,
+    }
 }
 
 fn expand_home_with(path: &str, home: Option<&str>) -> std::path::PathBuf {
@@ -138,13 +151,15 @@ fn decode_png(bytes: &[u8]) -> Option<(Vec<u32>, u32, u32)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    // Reject absurd dimensions from the header BEFORE allocating the
+    // frame buffer sized by them.
+    let (w, h) = (reader.info().width, reader.info().height);
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 32_000_000 {
+        return None;
+    }
     let mut buf = vec![0u8; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     buf.truncate(info.buffer_size());
-    let (w, h) = (info.width, info.height);
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 64_000_000 {
-        return None;
-    }
     let pixels: Vec<u32> = match info.color_type {
         png::ColorType::Rgba => buf
             .chunks_exact(4)
@@ -251,6 +266,16 @@ fn date_line() -> String {
         .join(" ")
 }
 
+/// Put the lock window back on top (another override-redirect client
+/// mapping above it must not bury the password prompt).
+fn raise_lock_window(conn: &RustConnection, window: Window) {
+    conn.configure_window(
+        window,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+    )
+    .ok();
+}
+
 pub fn run() -> Result<()> {
     let user = current_username();
     if user.is_empty() {
@@ -342,7 +367,14 @@ pub fn run() -> Result<()> {
         &CreateWindowAux::new()
             .background_pixel(bg)
             .override_redirect(1)
-            .event_mask(EventMask::KEY_PRESS | EventMask::EXPOSURE),
+            .event_mask(EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY),
+    )?;
+    // Watch for other clients mapping above us so the lock window can be
+    // re-raised (STRUCTURE_NOTIFY on the lock window itself is what makes
+    // the UnmapNotify defense below observable at all).
+    conn.change_window_attributes(
+        root,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
     )?;
     conn.map_window(window)?;
     conn.flush()?;
@@ -365,8 +397,7 @@ pub fn run() -> Result<()> {
                 password: &PasswordBuffer,
                 failed: bool,
                 clock: &str,
-                date: &str|
-     -> Result<()> {
+                date: &str| {
         match &wallpaper {
             Some(wallpaper) => pixels.copy_from_slice(wallpaper),
             None => pixels.fill(bg),
@@ -480,7 +511,11 @@ pub fn run() -> Result<()> {
             );
         }
         write_pixels(image, pixels.as_slice());
-        present::put_image(conn, window, gc, screen.root_depth, image)
+        // A failed draw must never unlock the session: log and continue.
+        // The event loop exits only when the connection itself is gone.
+        if let Err(error) = present::put_image(conn, window, gc, screen.root_depth, image) {
+            tracing::warn!("locker draw failed (continuing): {error:#}");
+        }
     };
     draw(
         &conn,
@@ -490,7 +525,7 @@ pub fn run() -> Result<()> {
         failed,
         &shown_clock,
         &shown_date,
-    )?;
+    );
 
     loop {
         let event = match conn.poll_for_event() {
@@ -511,12 +546,22 @@ pub fn run() -> Result<()> {
                         failed,
                         &shown_clock,
                         &shown_date,
-                    )?;
+                    );
+                    raise_lock_window(&conn, window);
                 }
                 continue;
             }
-            Err(_) => continue,
+            Err(error) => {
+                // Connection-level failure: the X session is gone, so
+                // exiting cannot unlock anything still alive. Never spin.
+                return Err(error.into());
+            }
         };
+        match &event {
+            Event::MapNotify(e) if e.window != window => raise_lock_window(&conn, window),
+            Event::CreateNotify(e) if e.window != window => raise_lock_window(&conn, window),
+            _ => {}
+        }
         match event {
             Event::KeyPress(e) => {
                 let sym = map.lookup(e.detail, 0).unwrap_or(0);
@@ -556,7 +601,7 @@ pub fn run() -> Result<()> {
                     failed,
                     &shown_clock,
                     &shown_date,
-                )?;
+                );
             }
             Event::Expose(_) => {
                 draw(
@@ -567,7 +612,7 @@ pub fn run() -> Result<()> {
                     failed,
                     &shown_clock,
                     &shown_date,
-                )?;
+                );
             }
             Event::MappingNotify(_) => {
                 if let Ok(new_map) = keymap(&conn) {
@@ -586,7 +631,7 @@ pub fn run() -> Result<()> {
                     failed,
                     &shown_clock,
                     &shown_date,
-                )?;
+                );
             }
             _ => {}
         }

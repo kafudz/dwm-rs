@@ -53,6 +53,9 @@ steps:
     environment: *cargo_env
     depends_on: [test]
     commands:
+      # pam-sys (via the pam crate) runs bindgen: needs libclang and the
+      # PAM headers, which the slim image does not ship.
+      - apt-get update && apt-get install -y libpam0g-dev libclang-dev
       - cargo check --locked --all-targets
 
   audit:
