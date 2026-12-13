@@ -98,6 +98,10 @@ pub struct Config {
     /// verified) — set a program name such as `"i3lock"` to use an
     /// external locker instead.
     pub lock_cmd: &'static str,
+    /// Wallpaper image (PNG) behind the built-in lock screen, cover-scaled
+    /// and dimmed. A leading `~/` expands to `$HOME`. Empty, missing, or
+    /// undecodable files fall back to the plain bar background colour.
+    pub lock_wallpaper: &'static str,
     pub loginctl_cmd: &'static str,
     pub systemctl_cmd: &'static str,
     pub notify_cmd: &'static str,
@@ -478,6 +482,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     bluetooth_cmd: "bluetoothctl",
     rfkill_cmd: "rfkill",
     lock_cmd: "",
+    lock_wallpaper: "~/.config/i3lock/background.png",
     loginctl_cmd: "loginctl",
     systemctl_cmd: "systemctl",
     notify_cmd: "notify-send",

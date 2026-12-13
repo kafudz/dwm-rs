@@ -21,11 +21,12 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use crate::bar::write_pixels;
+use crate::clock::{clock_text, date_output};
 use crate::config::DEFAULT_CONFIG;
 use crate::font::{Canvas, FontSet, TextPlacement};
 use crate::menu::{keymap, keysym_to_char};
 use crate::present;
-use crate::util::clamp_u16;
+use crate::util::{clamp_u16, wait_for_x_input};
 
 const XK_ESCAPE: u32 = 0xff1b;
 const XK_RETURN: u32 = 0xff0d;
@@ -115,6 +116,141 @@ fn pam_verify(user: &str, password: &str) -> bool {
     false
 }
 
+fn expand_home_with(path: &str, home: Option<&str>) -> std::path::PathBuf {
+    if let Some(home) = home {
+        if let Some(rest) = path.strip_prefix("~/") {
+            return std::path::PathBuf::from(home).join(rest);
+        }
+        if path == "~" {
+            return std::path::PathBuf::from(home);
+        }
+    }
+    std::path::PathBuf::from(path)
+}
+
+fn expand_home(path: &str) -> std::path::PathBuf {
+    expand_home_with(path, std::env::var("HOME").ok().as_deref())
+}
+
+/// Decode a PNG into packed `0xRRGGBB` pixels. Palette/grey/16-bit inputs
+/// are normalized by the decoder's EXPAND/STRIP_16 transforms.
+fn decode_png(bytes: &[u8]) -> Option<(Vec<u32>, u32, u32)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    let (w, h) = (info.width, info.height);
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 64_000_000 {
+        return None;
+    }
+    let pixels: Vec<u32> = match info.color_type {
+        png::ColorType::Rgba => buf
+            .chunks_exact(4)
+            .map(|c| (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32)
+            .collect(),
+        png::ColorType::Rgb => buf
+            .chunks_exact(3)
+            .map(|c| (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32)
+            .collect(),
+        png::ColorType::Grayscale => buf.iter().map(|&g| (g as u32) * 0x0001_0101).collect(),
+        png::ColorType::GrayscaleAlpha => buf
+            .chunks_exact(2)
+            .map(|c| (c[0] as u32) * 0x0001_0101)
+            .collect(),
+        png::ColorType::Indexed => return None,
+    };
+    if pixels.len() as u64 != u64::from(w) * u64::from(h) {
+        return None;
+    }
+    Some((pixels, w, h))
+}
+
+/// Cover-fit nearest-neighbour scale to `dw`×`dh`, cropping the overflow.
+fn scale_cover(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Vec::new();
+    }
+    let (scaled_w, scaled_h) = if u64::from(dw) * u64::from(sh) >= u64::from(dh) * u64::from(sw) {
+        (
+            u64::from(dw),
+            ((u64::from(sh) * u64::from(dw)).div_ceil(u64::from(sw))).max(1),
+        )
+    } else {
+        (
+            ((u64::from(sw) * u64::from(dh)).div_ceil(u64::from(sh))).max(1),
+            u64::from(dh),
+        )
+    };
+    let crop_x = (scaled_w - u64::from(dw)) / 2;
+    let crop_y = (scaled_h - u64::from(dh)) / 2;
+    let mut out = Vec::with_capacity(dw as usize * dh as usize);
+    for y in 0..u64::from(dh) {
+        let sy = (((y + crop_y) * u64::from(sh)) / scaled_h).min(u64::from(sh - 1));
+        for x in 0..u64::from(dw) {
+            let sx = (((x + crop_x) * u64::from(sw)) / scaled_w).min(u64::from(sw - 1));
+            out.push(src[sy as usize * sw as usize + sx as usize]);
+        }
+    }
+    out
+}
+
+fn dim_pixel(pixel: u32, keep_percent: u32) -> u32 {
+    let keep = keep_percent.min(100);
+    let channel = |c: u32| (c * keep / 100) & 0xff;
+    (channel((pixel >> 16) & 0xff) << 16)
+        | (channel((pixel >> 8) & 0xff) << 8)
+        | channel(pixel & 0xff)
+}
+
+fn dim_region(
+    pixels: &mut [u32],
+    width: u32,
+    height: u32,
+    area: crate::util::Rect,
+    keep_percent: u32,
+) {
+    let crate::util::Rect { x, y, w, h } = area;
+    let x0 = x.max(0) as u32;
+    let y0 = y.max(0) as u32;
+    let x1 = (x.saturating_add(w as i32).max(0) as u32).min(width);
+    let y1 = (y.saturating_add(h as i32).max(0) as u32).min(height);
+    for row in y0..y1 {
+        let start = row as usize * width as usize + x0 as usize;
+        let end = row as usize * width as usize + x1 as usize;
+        for px in &mut pixels[start..end] {
+            *px = dim_pixel(*px, keep_percent);
+        }
+    }
+}
+
+/// Load the configured lock wallpaper: decode, cover-scale to the screen,
+/// and dim it so the UI text stays readable. `None` (empty path, missing
+/// or undecodable file) falls back to the plain background colour.
+fn load_wallpaper(path: &str, dw: u32, dh: u32) -> Option<Vec<u32>> {
+    if path.is_empty() {
+        return None;
+    }
+    let bytes = std::fs::read(expand_home(path)).ok()?;
+    if bytes.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    let (src, sw, sh) = decode_png(&bytes)?;
+    let scaled = scale_cover(&src, sw, sh, dw, dh);
+    if scaled.len() as u64 != u64::from(dw) * u64::from(dh) {
+        return None;
+    }
+    Some(scaled.into_iter().map(|p| dim_pixel(p, 65)).collect())
+}
+
+fn date_line() -> String {
+    date_output("%A, %B %e")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn run() -> Result<()> {
     let user = current_username();
     if user.is_empty() {
@@ -135,6 +271,7 @@ pub fn run() -> Result<()> {
     let height = u32::from(screen.height_in_pixels);
     let colors = DEFAULT_CONFIG.colors;
     let bg = colors.norm_bg & 0x00ff_ffff;
+    let wallpaper = load_wallpaper(DEFAULT_CONFIG.lock_wallpaper, width, height);
 
     // Grab first, prompt second: if another client (e.g. the system popup
     // still releasing its grabs) holds the keyboard, retry briefly. Never
@@ -183,6 +320,11 @@ pub fn run() -> Result<()> {
     }
 
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(16.0))?;
+    // The big clock face is best-effort: fall back to the main size (which
+    // just loaded successfully, so this cannot fail in practice).
+    let big_font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(54.0)).unwrap_or_else(|_| {
+        FontSet::load_sized(DEFAULT_CONFIG.font, Some(16.0)).expect("main font size loaded above")
+    });
     let gc = conn.generate_id()?;
     conn.create_gc(gc, root, &x11rb::protocol::xproto::CreateGCAux::new())?;
     let window = conn.generate_id()?;
@@ -208,6 +350,8 @@ pub fn run() -> Result<()> {
     let mut map = keymap(&conn)?;
     let mut password = PasswordBuffer::default();
     let mut failed = false;
+    let mut shown_clock = clock_text(false);
+    let mut shown_date = date_line();
     let mut image = Some(x11rb::image::Image::allocate_native(
         clamp_u16(width as i64),
         clamp_u16(height as i64),
@@ -219,19 +363,41 @@ pub fn run() -> Result<()> {
                 image: &mut x11rb::image::Image,
                 pixels: &mut Vec<u32>,
                 password: &PasswordBuffer,
-                failed: bool|
+                failed: bool,
+                clock: &str,
+                date: &str|
      -> Result<()> {
-        FontSet::fill_rect(Canvas::new(pixels, width, height), 0, 0, width, height, bg);
-        let line_h = (font.height + 8) as i32;
+        match &wallpaper {
+            Some(wallpaper) => pixels.copy_from_slice(wallpaper),
+            None => pixels.fill(bg),
+        }
+        let center_x = (width as i32) / 2;
         let center_y = (height as i32) / 2;
-        let draw_line = |pixels: &mut Vec<u32>, dy: i32, text: &str, fg: u32| {
+        let box_w = 360.min(width.saturating_sub(32)).max(1) as i32;
+        let box_h = 44;
+        let box_x = center_x - box_w / 2;
+        let box_y = center_y - box_h / 2;
+        // Soft dark panel behind the whole centre stack so the text stays
+        // readable over any wallpaper.
+        let panel_w = box_w + 72;
+        let panel_x = center_x - panel_w / 2;
+        let panel_y = (center_y - 215).max(0);
+        let panel_h = 345.min(height as i32);
+        dim_region(
+            pixels,
+            width,
+            height,
+            crate::util::Rect::new(panel_x, panel_y, panel_w as u32, panel_h as u32),
+            30,
+        );
+        let draw_centered = |pixels: &mut Vec<u32>, font: &FontSet, y: i32, text: &str, fg: u32| {
             let tw = font.text_width(text);
-            let x = ((width as i32 - tw as i32) / 2).max(0);
+            let x = (center_x - tw as i32 / 2).max(0);
             font.draw_text_at(
                 Canvas::new(pixels, width, height),
                 TextPlacement {
                     x,
-                    y: center_y + dy,
+                    y,
                     width: tw + 2,
                     lpad: 0,
                 },
@@ -239,15 +405,79 @@ pub fn run() -> Result<()> {
                 fg,
             );
         };
-        draw_line(pixels, -line_h * 2, "Locked", colors.sel_fg);
+        draw_centered(pixels, &font, center_y - 185, "LOCKED", colors.norm_border);
+        draw_centered(pixels, &big_font, center_y - 150, clock, colors.sel_fg);
+        draw_centered(pixels, &font, center_y - 82, date, colors.norm_fg);
+        // Long square password field: accent border, dark inset.
+        FontSet::fill_rect(
+            Canvas::new(pixels, width, height),
+            box_x,
+            box_y,
+            box_w as u32,
+            box_h as u32,
+            colors.sel_border,
+        );
+        FontSet::fill_rect(
+            Canvas::new(pixels, width, height),
+            box_x + 2,
+            box_y + 2,
+            (box_w - 4).max(0) as u32,
+            (box_h - 4) as u32,
+            dim_pixel(bg, 45),
+        );
+        let text_y = box_y + (box_h - font.height as i32) / 2;
         if password.is_empty() {
-            draw_line(pixels, -line_h, "Password:", colors.norm_fg);
+            font.draw_text_at(
+                Canvas::new(pixels, width, height),
+                TextPlacement {
+                    x: box_x + 14,
+                    y: text_y,
+                    width: (box_w - 28).max(0) as u32,
+                    lpad: 0,
+                },
+                "Password",
+                colors.norm_border,
+            );
         } else {
             let dots = "•".repeat(password.len_chars());
-            draw_line(pixels, -line_h, &dots, colors.norm_fg);
+            let dots_w = font.text_width(&dots);
+            font.draw_text_at(
+                Canvas::new(pixels, width, height),
+                TextPlacement {
+                    x: box_x + 14,
+                    y: text_y,
+                    width: dots_w + 2,
+                    lpad: 0,
+                },
+                &dots,
+                colors.norm_fg,
+            );
+            // Caret just after the last dot.
+            FontSet::fill_rect(
+                Canvas::new(pixels, width, height),
+                box_x + 14 + dots_w as i32 + 4,
+                text_y + 2,
+                2,
+                (font.height - 4).max(1),
+                colors.sel_fg,
+            );
         }
         if failed {
-            draw_line(pixels, line_h, "Invalid password", INVALID_COLOR);
+            draw_centered(
+                pixels,
+                &font,
+                box_y + box_h + 12,
+                "Invalid password",
+                INVALID_COLOR,
+            );
+        } else {
+            draw_centered(
+                pixels,
+                &font,
+                box_y + box_h + 12,
+                "Enter to unlock · Esc to clear",
+                colors.norm_border,
+            );
         }
         write_pixels(image, pixels.as_slice());
         present::put_image(conn, window, gc, screen.root_depth, image)
@@ -258,11 +488,33 @@ pub fn run() -> Result<()> {
         &mut pixels,
         &password,
         failed,
+        &shown_clock,
+        &shown_date,
     )?;
 
     loop {
-        let event = match conn.wait_for_event() {
-            Ok(event) => event,
+        let event = match conn.poll_for_event() {
+            Ok(Some(event)) => event,
+            Ok(None) => {
+                // Idle wake-up once a second: repaint when the minute
+                // flips so the clock stays live without busy polling.
+                wait_for_x_input(&conn, Duration::from_secs(1)).ok();
+                let now = clock_text(false);
+                if now != shown_clock {
+                    shown_clock = now;
+                    shown_date = date_line();
+                    draw(
+                        &conn,
+                        image.as_mut().expect("locker image allocated"),
+                        &mut pixels,
+                        &password,
+                        failed,
+                        &shown_clock,
+                        &shown_date,
+                    )?;
+                }
+                continue;
+            }
             Err(_) => continue,
         };
         match event {
@@ -302,6 +554,8 @@ pub fn run() -> Result<()> {
                     &mut pixels,
                     &password,
                     failed,
+                    &shown_clock,
+                    &shown_date,
                 )?;
             }
             Event::Expose(_) => {
@@ -311,6 +565,8 @@ pub fn run() -> Result<()> {
                     &mut pixels,
                     &password,
                     failed,
+                    &shown_clock,
+                    &shown_date,
                 )?;
             }
             Event::MappingNotify(_) => {
@@ -328,6 +584,8 @@ pub fn run() -> Result<()> {
                     &mut pixels,
                     &password,
                     failed,
+                    &shown_clock,
+                    &shown_date,
                 )?;
             }
             _ => {}
@@ -344,6 +602,65 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expand_home_uses_the_given_home() {
+        assert_eq!(
+            expand_home_with("~/pics/a.png", Some("/home/tester")),
+            std::path::PathBuf::from("/home/tester/pics/a.png")
+        );
+        assert_eq!(
+            expand_home_with("~", Some("/home/tester")),
+            std::path::PathBuf::from("/home/tester")
+        );
+        assert_eq!(
+            expand_home_with("/abs/a.png", Some("/home/tester")),
+            std::path::PathBuf::from("/abs/a.png")
+        );
+        assert_eq!(
+            expand_home_with("~/a.png", None),
+            std::path::PathBuf::from("~/a.png")
+        );
+    }
+
+    #[test]
+    fn scale_cover_upscales_and_crops() {
+        // 2x2 -> 4x4: each source pixel becomes a 2x2 block.
+        let src = [1, 2, 3, 4];
+        assert_eq!(
+            scale_cover(&src, 2, 2, 4, 4),
+            vec![1, 1, 2, 2, 1, 1, 2, 2, 3, 3, 4, 4, 3, 3, 4, 4]
+        );
+        // 4x1 -> 2x2 cover: scaled to 8x2, centre crop takes middle pixels.
+        let src = [10, 20, 30, 40];
+        assert_eq!(scale_cover(&src, 4, 1, 2, 2), vec![20, 30, 20, 30]);
+        assert!(scale_cover(&src, 0, 1, 2, 2).is_empty());
+    }
+
+    #[test]
+    fn dim_pixel_scales_each_channel() {
+        assert_eq!(dim_pixel(0x00ff_ffff, 100), 0x00ff_ffff);
+        assert_eq!(dim_pixel(0x00ff_ffff, 50), 0x007f_7f7f);
+        assert_eq!(dim_pixel(0x0010_2030, 0), 0);
+    }
+
+    #[test]
+    fn png_roundtrip_decodes_to_rgb_pixels() {
+        let mut encoded: Vec<u8> = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut encoded, 2, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            writer
+                .write_image_data(&[255, 0, 0, 0, 255, 0])
+                .expect("png data");
+        }
+        let (pixels, w, h) = decode_png(&encoded).expect("decode");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(pixels, vec![0x00ff_0000, 0x0000_ff00]);
+        assert!(decode_png(b"not a png").is_none());
+    }
 
     #[test]
     fn password_buffer_edits_by_char_and_caps_length() {

@@ -22,6 +22,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # `composite`/`damage`/`render`/`shape` implement the built-in compositor.
 x11rb = { version = "0.13", features = ["image", "randr", "composite", "damage", "xfixes", "dri3", "present", "render", "shape", "sync", "xkb"] }
 pam = "0.8.0"
+png = "0.18.1"
 
 [profile.release]
 lto = true
