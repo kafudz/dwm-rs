@@ -98,8 +98,18 @@ impl Wm {
         }
         self.compositor_attempts = self.compositor_attempts.saturating_add(1);
         if self.compositor_attempts > COMPOSITOR_MAX_ATTEMPTS {
-            tracing::warn!("compositor failed repeatedly; staying on direct rendering");
-            self.compositor_retry = None;
+            // Never latch off permanently: a post-resume Xorg composite
+            // state that rejects manual redirection clears only on its
+            // own schedule (next suspend cycle, X restart), and giving up
+            // would strand the session on direct rendering until the WM
+            // itself is restarted. Reset the budget and keep retrying at
+            // the capped backoff; direct rendering covers the interim.
+            tracing::warn!(
+                "compositor unavailable after repeated attempts; retrying indefinitely at reduced rate"
+            );
+            self.compositor_attempts = 0;
+            self.compositor_backoff = COMPOSITOR_RETRY_MAX;
+            self.compositor_retry = Some(Instant::now() + self.compositor_backoff);
             return;
         }
         self.compositor_retry = Some(Instant::now() + self.compositor_backoff);
