@@ -89,7 +89,7 @@ impl PasswordBuffer {
 /// refuses to lock then, since a locker that can never verify would
 /// strand the user.
 fn current_username() -> String {
-    if let Some(user) = users::get_user_by_uid(users::get_current_uid()) {
+    if let Some(user) = uzers::get_user_by_uid(uzers::get_current_uid()) {
         if let Some(name) = user.name().to_str() {
             if !name.is_empty() {
                 return name.to_owned();
@@ -107,19 +107,24 @@ fn pam_authenticate(service: &str, user: &str, password: &str) -> Option<bool> {
     Some(client.authenticate().is_ok())
 }
 
-/// Verify a password through PAM. Exactly one service is tried per
-/// attempt: trying a second would double both the failure delay and
-/// the `pam_faillock` strike count. The dedicated `dwm-rs` service is
-/// used when its service file exists; otherwise `login` — never the
-/// implicit `other` stack, which is deny-by-default on some systems
-/// and could be permissive on others (fail closed either way).
-fn pam_verify(user: &str, password: &str) -> bool {
-    let dedicated = std::path::Path::new("/etc/pam.d/dwm-rs").exists();
-    let primary = if dedicated {
+/// Which PAM service is primary: the dedicated `dwm-rs` service when
+/// its service file is installed, otherwise `login` (never the implicit
+/// `other` stack, which is deny-by-default on some systems and could be
+/// permissive on others — fail closed either way).
+fn pam_primary_service(dedicated_exists: bool) -> &'static str {
+    if dedicated_exists {
         PAM_SERVICE_DEDICATED
     } else {
         PAM_SERVICE_FALLBACK
-    };
+    }
+}
+
+/// Verify a password through PAM. Exactly one service is tried per
+/// attempt: trying a second would double both the failure delay and
+/// the `pam_faillock` strike count.
+fn pam_verify(user: &str, password: &str) -> bool {
+    let dedicated = std::path::Path::new("/etc/pam.d/dwm-rs").exists();
+    let primary = pam_primary_service(dedicated);
     match pam_authenticate(primary, user, password) {
         Some(ok) => ok,
         None if dedicated => {
@@ -277,6 +282,11 @@ fn raise_lock_window(conn: &RustConnection, window: Window) {
 }
 
 pub fn run() -> Result<()> {
+    // Best-effort OOM protection (slock does the same): as an unprivileged
+    // process lowering oom_score_adj usually fails with EPERM and is
+    // ignored; when it succeeds the kernel kills anything else first.
+    let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
+
     let user = current_username();
     if user.is_empty() {
         return Err(anyhow!(
@@ -296,7 +306,6 @@ pub fn run() -> Result<()> {
     let height = u32::from(screen.height_in_pixels);
     let colors = DEFAULT_CONFIG.colors;
     let bg = colors.norm_bg & 0x00ff_ffff;
-    let wallpaper = load_wallpaper(DEFAULT_CONFIG.lock_wallpaper, width, height);
 
     // Grab first, prompt second: if another client (e.g. the system popup
     // still releasing its grabs) holds the keyboard, retry briefly. Never
@@ -379,17 +388,21 @@ pub fn run() -> Result<()> {
     conn.map_window(window)?;
     conn.flush()?;
 
+    // Decode/scale the wallpaper only after the grabs and the solid lock
+    // window are in place, so input is already locked while this runs.
+    let wallpaper = load_wallpaper(DEFAULT_CONFIG.lock_wallpaper, width, height);
+
     let mut map = keymap(&conn)?;
     let mut password = PasswordBuffer::default();
     let mut failed = false;
     let mut shown_clock = clock_text(false);
     let mut shown_date = date_line();
-    let mut image = Some(x11rb::image::Image::allocate_native(
+    let mut image = x11rb::image::Image::allocate_native(
         clamp_u16(width as i64),
         clamp_u16(height as i64),
         screen.root_depth,
         conn.setup(),
-    )?);
+    )?;
     let mut pixels = vec![bg; width as usize * height as usize];
     let draw = |conn: &RustConnection,
                 image: &mut x11rb::image::Image,
@@ -519,7 +532,7 @@ pub fn run() -> Result<()> {
     };
     draw(
         &conn,
-        image.as_mut().expect("locker image allocated"),
+        &mut image,
         &mut pixels,
         &password,
         failed,
@@ -527,6 +540,7 @@ pub fn run() -> Result<()> {
         &shown_date,
     );
 
+    let mut unlocked = false;
     loop {
         let event = match conn.poll_for_event() {
             Ok(Some(event)) => event,
@@ -540,7 +554,7 @@ pub fn run() -> Result<()> {
                     shown_date = date_line();
                     draw(
                         &conn,
-                        image.as_mut().expect("locker image allocated"),
+                        &mut image,
                         &mut pixels,
                         &password,
                         failed,
@@ -557,83 +571,93 @@ pub fn run() -> Result<()> {
                 return Err(error.into());
             }
         };
-        match &event {
-            Event::MapNotify(e) if e.window != window => raise_lock_window(&conn, window),
-            Event::CreateNotify(e) if e.window != window => raise_lock_window(&conn, window),
-            _ => {}
-        }
-        match event {
-            Event::KeyPress(e) => {
-                let sym = map.lookup(e.detail, 0).unwrap_or(0);
-                match sym {
-                    XK_ESCAPE => {
-                        password.clear();
-                        failed = false;
-                    }
-                    XK_BACKSPACE => {
-                        password.pop();
-                    }
-                    XK_RETURN | XK_KP_ENTER => {
-                        if pam_verify(&user, password.as_str()) {
-                            break;
-                        }
-                        password.clear();
-                        failed = true;
-                    }
-                    _ => {
-                        // Character entry must honour Shift/Caps Lock
-                        // (uppercase letters, shifted symbols); control
-                        // keys above match at level 0.
-                        let sym = map
-                            .lookup_for_event(e.detail, u16::from(e.state))
-                            .unwrap_or(0);
-                        if let Some(c) = keysym_to_char(sym) {
-                            password.push(c);
+        let handled = crate::util::catch_panic(|| {
+            match &event {
+                Event::MapNotify(e) if e.window != window => raise_lock_window(&conn, window),
+                Event::CreateNotify(e) if e.window != window => raise_lock_window(&conn, window),
+                _ => {}
+            }
+            match event {
+                Event::KeyPress(e) => {
+                    let sym = map.lookup(e.detail, 0).unwrap_or(0);
+                    match sym {
+                        XK_ESCAPE => {
+                            password.clear();
                             failed = false;
                         }
+                        XK_BACKSPACE => {
+                            password.pop();
+                        }
+                        XK_RETURN | XK_KP_ENTER => {
+                            if pam_verify(&user, password.as_str()) {
+                                unlocked = true;
+                            }
+                            password.clear();
+                            failed = true;
+                        }
+                        _ => {
+                            // Character entry must honour Shift/Caps Lock
+                            // (uppercase letters, shifted symbols); control
+                            // keys above match at level 0.
+                            let sym = map
+                                .lookup_for_event(e.detail, u16::from(e.state))
+                                .unwrap_or(0);
+                            if let Some(c) = keysym_to_char(sym) {
+                                password.push(c);
+                                failed = false;
+                            }
+                        }
+                    }
+                    draw(
+                        &conn,
+                        &mut image,
+                        &mut pixels,
+                        &password,
+                        failed,
+                        &shown_clock,
+                        &shown_date,
+                    );
+                }
+                Event::Expose(_) => {
+                    draw(
+                        &conn,
+                        &mut image,
+                        &mut pixels,
+                        &password,
+                        failed,
+                        &shown_clock,
+                        &shown_date,
+                    );
+                }
+                Event::MappingNotify(_) => {
+                    if let Ok(new_map) = keymap(&conn) {
+                        map = new_map;
                     }
                 }
-                draw(
-                    &conn,
-                    image.as_mut().expect("locker image allocated"),
-                    &mut pixels,
-                    &password,
-                    failed,
-                    &shown_clock,
-                    &shown_date,
-                );
-            }
-            Event::Expose(_) => {
-                draw(
-                    &conn,
-                    image.as_mut().expect("locker image allocated"),
-                    &mut pixels,
-                    &password,
-                    failed,
-                    &shown_clock,
-                    &shown_date,
-                );
-            }
-            Event::MappingNotify(_) => {
-                if let Ok(new_map) = keymap(&conn) {
-                    map = new_map;
+                Event::UnmapNotify(e) if e.window == window => {
+                    // Nothing may unmap the lock window from under us; if it
+                    // happens anyway, put it back before touching anything else.
+                    conn.map_window(window).ok();
+                    draw(
+                        &conn,
+                        &mut image,
+                        &mut pixels,
+                        &password,
+                        failed,
+                        &shown_clock,
+                        &shown_date,
+                    );
                 }
+                _ => {}
             }
-            Event::UnmapNotify(e) if e.window == window => {
-                // Nothing may unmap the lock window from under us; if it
-                // happens anyway, put it back before touching anything else.
-                conn.map_window(window).ok();
-                draw(
-                    &conn,
-                    image.as_mut().expect("locker image allocated"),
-                    &mut pixels,
-                    &password,
-                    failed,
-                    &shown_clock,
-                    &shown_date,
-                );
-            }
-            _ => {}
+        });
+        if let Err(payload) = handled {
+            // A panic in one event must not unlock the session: log it
+            // and stay locked (the grabs are still held by this process).
+            tracing::error!(panic = %crate::util::panic_message(&*payload), "caught panic in locker event handling; continuing locked");
+        }
+        if unlocked {
+            break;
         }
     }
 
@@ -727,6 +751,27 @@ mod tests {
     #[test]
     fn username_resolution_finds_someone() {
         assert!(!current_username().is_empty());
+    }
+
+    #[test]
+    fn pam_service_prefers_dedicated_when_installed() {
+        assert_eq!(pam_primary_service(true), PAM_SERVICE_DEDICATED);
+        assert_eq!(pam_primary_service(false), PAM_SERVICE_FALLBACK);
+    }
+
+    #[test]
+    fn pam_accepts_correct_password_when_provided() {
+        // The successful-unlock path, opt-in like the rejection test:
+        // set DWMR_LOCKER_SELFTEST_USER/PASSWORD for a=(throwaway)
+        // account with a known password (CI creates one; see
+        // .woodpecker.yml). Skipped silently without them.
+        let (Ok(user), Ok(password)) = (
+            std::env::var("DWMR_LOCKER_SELFTEST_USER"),
+            std::env::var("DWMR_LOCKER_SELFTEST_PASSWORD"),
+        ) else {
+            return;
+        };
+        assert!(pam_verify(&user, &password), "correct password must verify");
     }
 
     #[test]

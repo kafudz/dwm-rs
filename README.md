@@ -2,7 +2,8 @@
 
 A dynamic window manager for X11 written in safe Rust (`x11rb`, `fontdue`),
 with a built-in tear-free compositor, status bar and application launcher.
-No C code, no unsafe code.
+Our own code contains no `unsafe`; the only C library linked is libpam
+(via the `pam` crate) for screen-locker authentication.
 
 ## Platform
 
@@ -30,7 +31,8 @@ runs `~/.xinitrc` when present and falls back to starting `dwm-rs` directly.
 Required: an X11 server (Xorg or compatible) and system fonts (`fontdb`
 scans them; a Nerd Font such as JetBrainsMono Nerd Font is recommended for
 the bar icons). There is no Xlib/libX11 dependency — the X protocol is
-pure Rust via `x11rb`. Building needs `cargo`/`rustc` only.
+pure Rust via `x11rb`. Building needs `cargo`/`rustc` plus `clang` and
+the libpam headers for the locker's PAM bindings (see Build below).
 
 Everything below is optional. A missing tool only disables its own
 feature (a popup section or status icon); the window manager keeps

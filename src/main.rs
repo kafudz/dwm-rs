@@ -9,6 +9,16 @@ use tracing_subscriber::EnvFilter;
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
 
+    // Initialise logging before every mode (including --lock and the
+    // popup children) and send it to stderr: the locker runs with
+    // stdout discarded, so its warnings must not go to stdout.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("dwm_rs=warn")),
+        )
+        .init();
+
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("dwm-rs {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -20,7 +30,7 @@ fn main() -> Result<()> {
     }
 
     // The WM launches this same executable as a short-lived menu child. It
-    // stays pure Rust and needs no external dmenu binary.
+    // stays in-crate and needs no external dmenu binary.
     if let Some(invocation) = menu::parse_cli(&args) {
         return menu::run(invocation?);
     }
@@ -36,12 +46,6 @@ fn main() -> Result<()> {
     if !args.is_empty() {
         eprintln!("ignoring unknown dwm-rs arguments: {}", args.join(" "));
     }
-
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("dwm_rs=warn")),
-        )
-        .init();
 
     // Start the shared pidfd-based reaper and register direct children left
     // behind by an in-place restart. Do this before launching anything else.

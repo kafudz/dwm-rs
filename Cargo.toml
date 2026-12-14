@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
-description = "A safe, pure-Rust dynamic window manager for X11 with a built-in compositor"
+description = "A dynamic window manager for X11 written in safe Rust (no unsafe in our code) with a built-in compositor; links libpam for the screen locker"
 readme = "README.md"
 repository = "https://codeberg.org/kafudz/dwm-rs"
 
@@ -26,7 +26,7 @@ x11rb = { version = "0.13", features = ["image", "randr", "composite", "damage",
 pam = "0.8.0"
 png = "0.18.1"
 zeroize = "1.8.2"
-users = "0.11.0"
+uzers = "0.12.2"
 
 [profile.release]
 lto = true

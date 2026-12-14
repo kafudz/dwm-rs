@@ -45,6 +45,13 @@ steps:
       # image ships no fonts; DejaVu + fontconfig give fontdb a resolvable face.
       - pacman -Syu --noconfirm --needed rust fontconfig ttf-dejavu pam clang
       - cargo test --locked --all-targets
+      # Locker successful-unlock path: a throwaway user with a known
+      # password exercises pam_verify's accept path (the rejection path
+      # is opt-in only, since failed attempts burn faillock strikes on
+      # developer machines — containers are disposable, laptops aren't).
+      - useradd -m lockertest && printf 'lockertest:correct horse battery staple\n' | chpasswd
+      - DWMR_LOCKER_SELFTEST_USER=lockertest DWMR_LOCKER_SELFTEST_PASSWORD='correct horse battery staple' cargo test --locked pam_accepts_correct_password
+      - userdel -r lockertest
 
   msrv:
     # The arch_image steps build with the latest stable Rust; this step
@@ -65,7 +72,12 @@ steps:
     commands:
       - pacman -Syu --noconfirm --needed rust
       - cargo install cargo-audit --locked
-      - cargo audit
+      # The users advisories below arrive only transitively via the pam
+      # crate's client feature (our direct use migrated to uzers); the
+      # unsound-read path is in users' passwd parsing, which pam's
+      # conversation-based authenticate does not exercise. Revisit if pam
+      # drops the users dependency.
+      - cargo audit --ignore RUSTSEC-2025-0040 --ignore RUSTSEC-2023-0059 --ignore RUSTSEC-2023-0040
 
   smoke:
     image: *arch_image

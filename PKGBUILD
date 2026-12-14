@@ -3,7 +3,7 @@ _pkgname=dwm-rs
 pkgname=$_pkgname-git
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Safe, pure-Rust dynamic window manager with a built-in status bar"
+pkgdesc="Dynamic window manager for X11 with a built-in status bar and screen locker"
 arch=('x86_64' 'aarch64')
 url="https://codeberg.org/kafudz/dwm-rs"
 license=('MIT')
@@ -92,4 +92,9 @@ package() {
   # (same setup as startx), otherwise dwm-rs directly.
   install -Dm755 contrib/$_pkgname-session "$pkgdir/usr/bin/$_pkgname-session"
   install -Dm644 contrib/$_pkgname.desktop "$pkgdir/usr/share/xsessions/$_pkgname.desktop"
+
+  # PAM service for the built-in screen locker (auth via system-auth).
+  install -Dm644 contrib/pam.d/$_pkgname "$pkgdir/etc/pam.d/$_pkgname"
 }
+
+backup=('etc/pam.d/dwm-rs')
