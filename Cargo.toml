@@ -6,7 +6,7 @@ rust-version = "1.82"
 license = "MIT"
 description = "A dynamic window manager for X11 written in safe Rust (no unsafe in our code) with a built-in compositor; links libpam for the screen locker"
 readme = "README.md"
-repository = "https://codeberg.org/kafudz/dwm-rs"
+repository = "https://gitlab.com/kafudz/dwm-rs"
 
 [dependencies]
 anyhow = "1"
