@@ -1,11 +1,11 @@
-# Maintainer: koi (GitLab: kafudz)
+# Maintainer: koi (GitHub: kafudz)
 _pkgname=dwm-rs
 pkgname=$_pkgname-git
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Dynamic window manager for X11 with a built-in status bar and screen locker"
 arch=('x86_64' 'aarch64')
-url="https://gitlab.com/kafudz/dwm-rs"
+url="https://github.com/kafudz/dwm-rs"
 license=('MIT')
 
 # Pure Rust X11 protocol implementation (x11rb) means no libX11 runtime dependency.
@@ -34,7 +34,7 @@ conflicts=("$_pkgname")
 options=('!strip' '!lto' '!debug')
 
 # Override to build from a local clone (committed state only), e.g.:
-#   _repo=file:///home/koi/Gitlab/dwm-rs makepkg -sri
+#   _repo=file:///home/koi/Github/dwm-rs makepkg -sri
 _repo=${_repo:-$url.git}
 # VCS package: tracks main and regenerates pkgver from git history in
 # pkgver() below, so checksums are SKIP (a moving branch has no fixed hash).
