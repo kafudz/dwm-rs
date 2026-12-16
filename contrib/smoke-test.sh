@@ -142,20 +142,33 @@ if [ -n "$TRAY_CLIENT" ] && [ -x "$TRAY_CLIENT" ]; then
 fi
 
 # Native locker: grabs input and shows its prompt, accepts typed input.
-# Enter is deliberately NOT pressed: submitting a wrong password would
-# burn a pam_faillock strike on machines where this script runs against
-# the developer's real account (CI containers are disposable, laptops
-# are not). The PAM accept/reject path is covered by the opt-in unit
-# test in src/locker.rs.
+# With DWMR_SMOKE_LOCK_USER/PASSWORD set (CI creates a throwaway user),
+# exercise a real unlock: type the known password, press Enter, and
+# require the locker process to exit. Without them, never submit:
+# a wrong password would burn a pam_faillock strike on machines where
+# this script runs against the developer's real account (CI containers
+# are disposable, laptops aren't). The PAM accept/reject path is also
+# covered by the opt-in unit tests in src/locker.rs.
 "$BIN" --lock >/tmp/smoke-lock.log 2>&1 &
 LOCK_PID=$!
 sleep 2
 kill -0 "$LOCK_PID" 2>/dev/null || fail "native locker exited at startup (see /tmp/smoke-lock.log)"
-xdotool type --delay 50 'wrongpass'
-sleep 1
-kill -0 "$LOCK_PID" 2>/dev/null || fail "native locker exited while typing"
-kill "$LOCK_PID" 2>/dev/null
-LOCK_PID=""
+if [ -n "${DWMR_SMOKE_LOCK_PASSWORD:-}" ]; then
+    xdotool type --delay 50 "$DWMR_SMOKE_LOCK_PASSWORD"
+    sleep 0.5
+    xdotool key Return
+    sleep 4
+    if kill -0 "$LOCK_PID" 2>/dev/null; then
+        fail "native locker did not unlock with the correct password (see /tmp/smoke-lock.log)"
+    fi
+    LOCK_PID=""
+else
+    xdotool type --delay 50 'wrongpass'
+    sleep 1
+    kill -0 "$LOCK_PID" 2>/dev/null || fail "native locker exited while typing"
+    kill "$LOCK_PID" 2>/dev/null
+    LOCK_PID=""
+fi
 sleep 1
 kill -0 "$WM_PID" 2>/dev/null || fail "WM died after locker test"
 

@@ -284,20 +284,25 @@ fn raise_lock_window(conn: &RustConnection, window: Window) {
     .ok();
 }
 
+/// Try to acquire just the keyboard grab. Done before mapping so no
+/// keystroke can reach the app underneath while grabs are pending.
+fn try_grab_keyboard(conn: &RustConnection, root: Window) -> bool {
+    conn.grab_keyboard(
+        false,
+        root,
+        x11rb::CURRENT_TIME,
+        GrabMode::ASYNC,
+        GrabMode::ASYNC,
+    )
+    .ok()
+    .and_then(|c| c.reply().ok())
+    .is_some_and(|r| r.status == GrabStatus::SUCCESS)
+}
+
 /// Try to acquire both grabs. On partial success (keyboard only) the
 /// keyboard grab is released again so a retry starts clean.
 fn try_grabs(conn: &RustConnection, root: Window) -> bool {
-    let keyboard = conn
-        .grab_keyboard(
-            false,
-            root,
-            x11rb::CURRENT_TIME,
-            GrabMode::ASYNC,
-            GrabMode::ASYNC,
-        )
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .is_some_and(|r| r.status == GrabStatus::SUCCESS);
+    let keyboard = try_grab_keyboard(conn, root);
     let pointer = keyboard
         && conn
             .grab_pointer(
@@ -347,12 +352,13 @@ pub fn run() -> Result<()> {
     let colors = DEFAULT_CONFIG.colors;
     let bg = colors.norm_bg & 0x00ff_ffff;
 
-    let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(16.0))?;
-    // The big clock face is best-effort: fall back to the main size (which
-    // just loaded successfully, so this cannot fail in practice).
-    let big_font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(54.0)).unwrap_or_else(|_| {
-        FontSet::load_sized(DEFAULT_CONFIG.font, Some(16.0)).expect("main font size loaded above")
-    });
+    // Fonts are best-effort: if none load (e.g. no fonts installed), the
+    // locker still covers the screen with the solid background instead
+    // of exiting unlocked.
+    let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(16.0)).ok();
+    let big_font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(54.0))
+        .ok()
+        .or_else(|| FontSet::load_sized(DEFAULT_CONFIG.font, Some(16.0)).ok());
     let gc = conn.generate_id()?;
     conn.create_gc(gc, root, &x11rb::protocol::xproto::CreateGCAux::new())?;
     let window = conn.generate_id()?;
@@ -382,17 +388,25 @@ pub fn run() -> Result<()> {
     conn.map_window(window)?;
     conn.flush()?;
 
-    // The solid lock window is already covering the desktop. Now retry
-    // the grabs (another client, e.g. the system popup, may still be
-    // releasing its own): the window stays mapped and inert meanwhile,
-    // and no password input is accepted until both grabs succeed.
-    let mut grabbed = false;
+    // Keyboard first, before the window is shown: retry briefly (another
+    // client, e.g. the system popup, may still be releasing its grab) so
+    // no keystroke can leak to the app underneath the cover. The solid
+    // window is already mapped by now; until the pointer grab also
+    // succeeds, no password input is accepted.
+    let mut keyboard_grabbed = false;
     for _ in 0..GRAB_ATTEMPTS {
-        if try_grabs(&conn, root) {
-            grabbed = true;
+        if try_grab_keyboard(&conn, root) {
+            keyboard_grabbed = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+    // try_grabs re-acquires the keyboard grab (idempotent for the owner)
+    // and adds the pointer grab; release a partial keyboard-only grab so
+    // retries below start clean.
+    let mut grabbed = try_grabs(&conn, root);
+    if !grabbed && keyboard_grabbed {
+        let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
     }
     if !grabbed {
         // Fail closed: keep the covering window mapped and keep retrying
@@ -404,7 +418,10 @@ pub fn run() -> Result<()> {
     // Decode/scale the wallpaper behind the already-mapped lock window.
     let wallpaper = load_wallpaper(DEFAULT_CONFIG.lock_wallpaper, width, height);
 
-    let mut map = keymap(&conn)?;
+    // Keymap and image allocation are best-effort too: on failure the
+    // solid cover stays up and typing is inert (no map, no chars) rather
+    // than exiting unlocked. The keymap is retried on MappingNotify.
+    let mut map = keymap(&conn).ok();
     let mut password = PasswordBuffer::default();
     let mut failed = false;
     let mut flash_border = false;
@@ -415,10 +432,11 @@ pub fn run() -> Result<()> {
         clamp_u16(height as i64),
         screen.root_depth,
         conn.setup(),
-    )?;
+    )
+    .ok();
     let mut pixels = vec![bg; width as usize * height as usize];
     let draw = |conn: &RustConnection,
-                image: &mut x11rb::image::Image,
+                image: &mut Option<x11rb::image::Image>,
                 pixels: &mut Vec<u32>,
                 password: &PasswordBuffer,
                 failed: bool,
@@ -449,21 +467,23 @@ pub fn run() -> Result<()> {
             crate::util::Rect::new(panel_x, panel_y, panel_w as u32, panel_h as u32),
             30,
         );
-        let draw_centered = |pixels: &mut Vec<u32>, font: &FontSet, y: i32, text: &str, fg: u32| {
-            let tw = font.text_width(text);
-            let x = (center_x - tw as i32 / 2).max(0);
-            font.draw_text_at(
-                Canvas::new(pixels, width, height),
-                TextPlacement {
-                    x,
-                    y,
-                    width: tw + 2,
-                    lpad: 0,
-                },
-                text,
-                fg,
-            );
-        };
+        let draw_centered =
+            |pixels: &mut Vec<u32>, font: &Option<FontSet>, y: i32, text: &str, fg: u32| {
+                let Some(font) = font else { return };
+                let tw = font.text_width(text);
+                let x = (center_x - tw as i32 / 2).max(0);
+                font.draw_text_at(
+                    Canvas::new(pixels, width, height),
+                    TextPlacement {
+                        x,
+                        y,
+                        width: tw + 2,
+                        lpad: 0,
+                    },
+                    text,
+                    fg,
+                );
+            };
         draw_centered(pixels, &font, center_y - 185, "LOCKED", colors.norm_border);
         draw_centered(pixels, &big_font, center_y - 150, clock, colors.sel_fg);
         draw_centered(pixels, &font, center_y - 82, date, colors.norm_fg);
@@ -490,42 +510,44 @@ pub fn run() -> Result<()> {
             (box_h - 4) as u32,
             dim_pixel(bg, 45),
         );
-        let text_y = box_y + (box_h - font.height as i32) / 2;
-        if password.is_empty() {
-            font.draw_text_at(
-                Canvas::new(pixels, width, height),
-                TextPlacement {
-                    x: box_x + 14,
-                    y: text_y,
-                    width: (box_w - 28).max(0) as u32,
-                    lpad: 0,
-                },
-                "Password",
-                colors.norm_border,
-            );
-        } else {
-            let dots = "•".repeat(password.len_chars());
-            let dots_w = font.text_width(&dots);
-            font.draw_text_at(
-                Canvas::new(pixels, width, height),
-                TextPlacement {
-                    x: box_x + 14,
-                    y: text_y,
-                    width: dots_w + 2,
-                    lpad: 0,
-                },
-                &dots,
-                colors.norm_fg,
-            );
-            // Caret just after the last dot.
-            FontSet::fill_rect(
-                Canvas::new(pixels, width, height),
-                box_x + 14 + dots_w as i32 + 4,
-                text_y + 2,
-                2,
-                (font.height - 4).max(1),
-                colors.sel_fg,
-            );
+        if let Some(font) = &font {
+            let text_y = box_y + (box_h - font.height as i32) / 2;
+            if password.is_empty() {
+                font.draw_text_at(
+                    Canvas::new(pixels, width, height),
+                    TextPlacement {
+                        x: box_x + 14,
+                        y: text_y,
+                        width: (box_w - 28).max(0) as u32,
+                        lpad: 0,
+                    },
+                    "Password",
+                    colors.norm_border,
+                );
+            } else {
+                let dots = "•".repeat(password.len_chars());
+                let dots_w = font.text_width(&dots);
+                font.draw_text_at(
+                    Canvas::new(pixels, width, height),
+                    TextPlacement {
+                        x: box_x + 14,
+                        y: text_y,
+                        width: dots_w + 2,
+                        lpad: 0,
+                    },
+                    &dots,
+                    colors.norm_fg,
+                );
+                // Caret just after the last dot.
+                FontSet::fill_rect(
+                    Canvas::new(pixels, width, height),
+                    box_x + 14 + dots_w as i32 + 4,
+                    text_y + 2,
+                    2,
+                    (font.height - 4).max(1),
+                    colors.sel_fg,
+                );
+            }
         }
         if !grabbed {
             draw_centered(
@@ -560,11 +582,13 @@ pub fn run() -> Result<()> {
                 colors.norm_border,
             );
         }
-        write_pixels(image, pixels.as_slice());
-        // A failed draw must never unlock the session: log and continue.
-        // The event loop exits only when the connection itself is gone.
-        if let Err(error) = present::put_image(conn, window, gc, screen.root_depth, image) {
-            tracing::warn!("locker draw failed (continuing): {error:#}");
+        // Without an image buffer the window's bg pixel (solid colour)
+        // is the fallback cover; a failed draw likewise never unlocks.
+        if let Some(image) = image.as_mut() {
+            write_pixels(image, pixels.as_slice());
+            if let Err(error) = present::put_image(conn, window, gc, screen.root_depth, image) {
+                tracing::warn!("locker draw failed (continuing): {error:#}");
+            }
         }
     };
     draw(
@@ -626,6 +650,7 @@ pub fn run() -> Result<()> {
             }
             match event {
                 Event::KeyPress(e) if grabbed => {
+                    let Some(map) = map.as_ref() else { return };
                     let sym = map.lookup(e.detail, 0).unwrap_or(0);
                     match sym {
                         XK_ESCAPE => {
@@ -688,7 +713,7 @@ pub fn run() -> Result<()> {
                 }
                 Event::MappingNotify(_) => {
                     if let Ok(new_map) = keymap(&conn) {
-                        map = new_map;
+                        map = Some(new_map);
                     }
                 }
                 Event::UnmapNotify(e) if e.window == window => {

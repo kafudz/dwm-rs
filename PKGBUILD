@@ -16,7 +16,7 @@ makedepends=('cargo' 'git' 'rust' 'clang')
 checkdepends=('ttf-dejavu' 'fontconfig')
 
 optdepends=(
-  'Strust: default terminal bound to Mod+Return and Terminal=true applications'
+  'strust: default terminal bound to Mod+Return and Terminal=true applications'
   'xorg-xinit: for starting the X server and WM via startx'
   'networkmanager: Wi-Fi/ethernet status and network popup (nmcli)'
   'libpulse: volume status and controls (pactl)'

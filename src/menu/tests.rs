@@ -6,7 +6,7 @@ fn terminal_desktop_entries_use_strust() {
     assert_eq!(
         terminal_argv(&command),
         vec![
-            "Strust".to_owned(),
+            "strust".to_owned(),
             "-e".to_owned(),
             "top".to_owned(),
             "-b".to_owned()
