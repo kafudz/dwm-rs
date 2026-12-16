@@ -1,12 +1,12 @@
 use super::*;
 
 #[test]
-fn terminal_desktop_entries_use_st_rs() {
+fn terminal_desktop_entries_use_strust() {
     let command = vec!["top".to_owned(), "-b".to_owned()];
     assert_eq!(
         terminal_argv(&command),
         vec![
-            "st-rs".to_owned(),
+            "strust".to_owned(),
             "-e".to_owned(),
             "top".to_owned(),
             "-b".to_owned()

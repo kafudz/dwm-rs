@@ -33,7 +33,7 @@ const VOL_DOWN: &[&str] = &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"]
 const VOL_MUTE: &[&str] = &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"];
 const BRIGHTER: &[&str] = &["brightnessctl", "set", "10%+"];
 const DIMMER: &[&str] = &["brightnessctl", "set", "10%-"];
-pub const DEFAULT_TERMINAL: &str = "st-rs";
+pub const DEFAULT_TERMINAL: &str = "strust";
 /// Window title identifying the scratchpad terminal (see `Action::ToggleScratchpad`).
 pub const SCRATCHPAD_TITLE: &str = "scratchpad";
 const TERM: &[&str] = &[DEFAULT_TERMINAL];
@@ -674,8 +674,8 @@ mod tests {
     }
 
     #[test]
-    fn default_terminal_is_st_rs() {
-        assert_eq!(DEFAULT_TERMINAL, "st-rs");
+    fn default_terminal_is_strust() {
+        assert_eq!(DEFAULT_TERMINAL, "strust");
         assert_eq!(TERM, &[DEFAULT_TERMINAL][..]);
     }
 
