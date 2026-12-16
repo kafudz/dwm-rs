@@ -1,14 +1,14 @@
 //! Native screen locker: `dwm-rs --lock`, spawned by the system popup's
-//! Lock action (or by hand). A fullscreen override-redirect window grabs
-//! keyboard and pointer, collects a password, and verifies it through PAM
-//! (service `dwm-rs`, falling back to `login` when no service file exists
-//! and PAM's `other` stack denies). No external locker is involved unless
-//! `Config::lock_cmd` names one.
+//! Lock action (or by hand). A fullscreen override-redirect window is
+//! mapped immediately (covering the desktop), then keyboard and pointer
+//! grabs are acquired with retries; password input is accepted only once
+//! both grabs succeed. Verification goes through PAM (dedicated
+//! `dwm-rs` service when installed, otherwise `login`). No external
+//! locker is involved unless `Config::lock_cmd` names one.
 //!
-//! Safety properties, mirroring slock: the prompt is only shown after
-//! both grabs succeed (a failed grab aborts before mapping), input goes
-//! nowhere else while grabbed, and a wrong password costs PAM's failure
-//! delay before the next attempt.
+//! Safety properties, mirroring slock: input goes nowhere else while
+//! grabbed, a wrong password costs PAM's failure delay before the next
+//! attempt, and draw failures are logged rather than unlocking.
 
 use std::time::Duration;
 
@@ -34,9 +34,8 @@ const XK_RETURN: u32 = 0xff0d;
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_BACKSPACE: u32 = 0xff08;
 
-/// Generous cap (passphrases are far shorter); input beyond it is
-/// silently not appended, but the dots display shows the true length
-/// received so far up to clipping at the box edge.
+/// Generous cap (passphrases are far shorter than this). Input beyond
+/// it is not appended and flashes the field border instead.
 const MAX_PASSWORD_CHARS: usize = 1024;
 const INVALID_COLOR: u32 = 0x00d0_5050;
 const GRAB_ATTEMPTS: u32 = 50;
@@ -54,9 +53,13 @@ const PAM_SERVICE_FALLBACK: &str = "login";
 struct PasswordBuffer(zeroize::Zeroizing<String>);
 
 impl PasswordBuffer {
-    fn push(&mut self, c: char) {
+    /// Append if under the cap; `false` means the character was rejected.
+    fn push(&mut self, c: char) -> bool {
         if self.0.chars().count() < MAX_PASSWORD_CHARS {
             self.0.push(c);
+            true
+        } else {
+            false
         }
     }
 
@@ -281,10 +284,47 @@ fn raise_lock_window(conn: &RustConnection, window: Window) {
     .ok();
 }
 
+/// Try to acquire both grabs. On partial success (keyboard only) the
+/// keyboard grab is released again so a retry starts clean.
+fn try_grabs(conn: &RustConnection, root: Window) -> bool {
+    let keyboard = conn
+        .grab_keyboard(
+            false,
+            root,
+            x11rb::CURRENT_TIME,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+        )
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_some_and(|r| r.status == GrabStatus::SUCCESS);
+    let pointer = keyboard
+        && conn
+            .grab_pointer(
+                false,
+                root,
+                EventMask::BUTTON_PRESS | EventMask::BUTTON_MOTION,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                root,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.status == GrabStatus::SUCCESS);
+    if !pointer && keyboard {
+        let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+    }
+    pointer
+}
+
 pub fn run() -> Result<()> {
-    // Best-effort OOM protection (slock does the same): as an unprivileged
-    // process lowering oom_score_adj usually fails with EPERM and is
-    // ignored; when it succeeds the kernel kills anything else first.
+    // Best-effort OOM protection (slock does the same where it can):
+    // lowering oom_score_adj below 0 needs CAP_SYS_RESOURCE, so for an
+    // unprivileged locker this write normally fails with EPERM and is a
+    // no-op. Real protection would need a privileged helper or a systemd
+    // unit setting OOMScoreAdjust); noted here rather than claimed.
     let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
 
     let user = current_username();
@@ -306,52 +346,6 @@ pub fn run() -> Result<()> {
     let height = u32::from(screen.height_in_pixels);
     let colors = DEFAULT_CONFIG.colors;
     let bg = colors.norm_bg & 0x00ff_ffff;
-
-    // Grab first, prompt second: if another client (e.g. the system popup
-    // still releasing its grabs) holds the keyboard, retry briefly. Never
-    // show a password prompt without the grabs in place.
-    let mut grabbed = false;
-    for _ in 0..GRAB_ATTEMPTS {
-        let keyboard = conn
-            .grab_keyboard(
-                false,
-                root,
-                x11rb::CURRENT_TIME,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-            )
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .is_some_and(|r| r.status == GrabStatus::SUCCESS);
-        let pointer = keyboard
-            && conn
-                .grab_pointer(
-                    false,
-                    root,
-                    EventMask::BUTTON_PRESS | EventMask::BUTTON_MOTION,
-                    GrabMode::ASYNC,
-                    GrabMode::ASYNC,
-                    root,
-                    x11rb::NONE,
-                    x11rb::CURRENT_TIME,
-                )
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some_and(|r| r.status == GrabStatus::SUCCESS);
-        if pointer {
-            grabbed = true;
-            break;
-        }
-        if keyboard {
-            let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    if !grabbed {
-        return Err(anyhow!(
-            "could not grab keyboard/pointer for the lock screen"
-        ));
-    }
 
     let font = FontSet::load_sized(DEFAULT_CONFIG.font, Some(16.0))?;
     // The big clock face is best-effort: fall back to the main size (which
@@ -388,13 +382,32 @@ pub fn run() -> Result<()> {
     conn.map_window(window)?;
     conn.flush()?;
 
-    // Decode/scale the wallpaper only after the grabs and the solid lock
-    // window are in place, so input is already locked while this runs.
+    // The solid lock window is already covering the desktop. Now retry
+    // the grabs (another client, e.g. the system popup, may still be
+    // releasing its own): the window stays mapped and inert meanwhile,
+    // and no password input is accepted until both grabs succeed.
+    let mut grabbed = false;
+    for _ in 0..GRAB_ATTEMPTS {
+        if try_grabs(&conn, root) {
+            grabbed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !grabbed {
+        // Fail closed: keep the covering window mapped and keep retrying
+        // in the background instead of exiting to an unlocked desktop.
+        // A fresh attempt is made on every idle wake-up below.
+        tracing::error!("locker could not grab keyboard/pointer; staying mapped and retrying");
+    }
+
+    // Decode/scale the wallpaper behind the already-mapped lock window.
     let wallpaper = load_wallpaper(DEFAULT_CONFIG.lock_wallpaper, width, height);
 
     let mut map = keymap(&conn)?;
     let mut password = PasswordBuffer::default();
     let mut failed = false;
+    let mut flash_border = false;
     let mut shown_clock = clock_text(false);
     let mut shown_date = date_line();
     let mut image = x11rb::image::Image::allocate_native(
@@ -409,6 +422,8 @@ pub fn run() -> Result<()> {
                 pixels: &mut Vec<u32>,
                 password: &PasswordBuffer,
                 failed: bool,
+                grabbed: bool,
+                flash_border: bool,
                 clock: &str,
                 date: &str| {
         match &wallpaper {
@@ -452,14 +467,20 @@ pub fn run() -> Result<()> {
         draw_centered(pixels, &font, center_y - 185, "LOCKED", colors.norm_border);
         draw_centered(pixels, &big_font, center_y - 150, clock, colors.sel_fg);
         draw_centered(pixels, &font, center_y - 82, date, colors.norm_fg);
-        // Long square password field: accent border, dark inset.
+        // Long square password field: accent border (red while a grab is
+        // still pending or input was rejected at the length cap), dark inset.
+        let border_color = if flash_border || !grabbed {
+            INVALID_COLOR
+        } else {
+            colors.sel_border
+        };
         FontSet::fill_rect(
             Canvas::new(pixels, width, height),
             box_x,
             box_y,
             box_w as u32,
             box_h as u32,
-            colors.sel_border,
+            border_color,
         );
         FontSet::fill_rect(
             Canvas::new(pixels, width, height),
@@ -506,12 +527,28 @@ pub fn run() -> Result<()> {
                 colors.sel_fg,
             );
         }
-        if failed {
+        if !grabbed {
+            draw_centered(
+                pixels,
+                &font,
+                box_y + box_h + 12,
+                "Securing input…",
+                INVALID_COLOR,
+            );
+        } else if failed {
             draw_centered(
                 pixels,
                 &font,
                 box_y + box_h + 12,
                 "Invalid password",
+                INVALID_COLOR,
+            );
+        } else if flash_border {
+            draw_centered(
+                pixels,
+                &font,
+                box_y + box_h + 12,
+                "Maximum length reached",
                 INVALID_COLOR,
             );
         } else {
@@ -536,6 +573,8 @@ pub fn run() -> Result<()> {
         &mut pixels,
         &password,
         failed,
+        grabbed,
+        flash_border,
         &shown_clock,
         &shown_date,
     );
@@ -545,11 +584,17 @@ pub fn run() -> Result<()> {
         let event = match conn.poll_for_event() {
             Ok(Some(event)) => event,
             Ok(None) => {
-                // Idle wake-up once a second: repaint when the minute
+                // Idle wake-up once a second: retry pending grabs, clear
+                // any rejected-input flash, and repaint when the minute
                 // flips so the clock stays live without busy polling.
+                if !grabbed && try_grabs(&conn, root) {
+                    grabbed = true;
+                }
                 wait_for_x_input(&conn, Duration::from_secs(1)).ok();
+                let cleared_flash = flash_border;
+                flash_border = false;
                 let now = clock_text(false);
-                if now != shown_clock {
+                if now != shown_clock || cleared_flash || !grabbed {
                     shown_clock = now;
                     shown_date = date_line();
                     draw(
@@ -558,6 +603,8 @@ pub fn run() -> Result<()> {
                         &mut pixels,
                         &password,
                         failed,
+                        grabbed,
+                        flash_border,
                         &shown_clock,
                         &shown_date,
                     );
@@ -578,22 +625,26 @@ pub fn run() -> Result<()> {
                 _ => {}
             }
             match event {
-                Event::KeyPress(e) => {
+                Event::KeyPress(e) if grabbed => {
                     let sym = map.lookup(e.detail, 0).unwrap_or(0);
                     match sym {
                         XK_ESCAPE => {
                             password.clear();
                             failed = false;
+                            flash_border = false;
                         }
                         XK_BACKSPACE => {
                             password.pop();
+                            flash_border = false;
                         }
                         XK_RETURN | XK_KP_ENTER => {
                             if pam_verify(&user, password.as_str()) {
                                 unlocked = true;
+                            } else {
+                                failed = true;
                             }
                             password.clear();
-                            failed = true;
+                            flash_border = false;
                         }
                         _ => {
                             // Character entry must honour Shift/Caps Lock
@@ -603,8 +654,10 @@ pub fn run() -> Result<()> {
                                 .lookup_for_event(e.detail, u16::from(e.state))
                                 .unwrap_or(0);
                             if let Some(c) = keysym_to_char(sym) {
-                                password.push(c);
-                                failed = false;
+                                flash_border = !password.push(c);
+                                if !flash_border {
+                                    failed = false;
+                                }
                             }
                         }
                     }
@@ -614,6 +667,8 @@ pub fn run() -> Result<()> {
                         &mut pixels,
                         &password,
                         failed,
+                        grabbed,
+                        flash_border,
                         &shown_clock,
                         &shown_date,
                     );
@@ -625,6 +680,8 @@ pub fn run() -> Result<()> {
                         &mut pixels,
                         &password,
                         failed,
+                        grabbed,
+                        flash_border,
                         &shown_clock,
                         &shown_date,
                     );
@@ -644,6 +701,8 @@ pub fn run() -> Result<()> {
                         &mut pixels,
                         &password,
                         failed,
+                        grabbed,
+                        flash_border,
                         &shown_clock,
                         &shown_date,
                     );
@@ -735,14 +794,16 @@ mod tests {
     fn password_buffer_edits_by_char_and_caps_length() {
         let mut pw = PasswordBuffer::default();
         assert!(pw.is_empty());
-        pw.push('a');
-        pw.push('é');
+        assert!(pw.push('a'));
+        assert!(pw.push('é'));
         assert_eq!(pw.len_chars(), 2);
         pw.pop();
         assert_eq!(pw.as_str(), "a");
+        let mut rejected = false;
         for _ in 0..(MAX_PASSWORD_CHARS + 10) {
-            pw.push('x');
+            rejected = !pw.push('x') || rejected;
         }
+        assert!(rejected, "input past the cap must be reported rejected");
         assert_eq!(pw.len_chars(), MAX_PASSWORD_CHARS);
         pw.clear();
         assert!(pw.is_empty());
@@ -764,7 +825,7 @@ mod tests {
         // The successful-unlock path, opt-in like the rejection test:
         // set DWMR_LOCKER_SELFTEST_USER/PASSWORD for a=(throwaway)
         // account with a known password (CI creates one; see
-        // .woodpecker.yml). Skipped silently without them.
+        // .gitlab-ci.yml). Skipped silently without them.
         let (Ok(user), Ok(password)) = (
             std::env::var("DWMR_LOCKER_SELFTEST_USER"),
             std::env::var("DWMR_LOCKER_SELFTEST_PASSWORD"),

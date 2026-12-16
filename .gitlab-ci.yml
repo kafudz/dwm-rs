@@ -1,6 +1,5 @@
-# GitLab CI pipeline, migrated from the former Woodpecker config
-# (.woodpecker.yml on Codeberg). Same steps, same order:
-# fmt -> clippy -> test -> (msrv, audit, smoke) -> build.
+# GitLab CI pipeline.
+# Steps: fmt -> clippy -> test -> (msrv, audit, smoke) -> build.
 
 workflow:
   rules:
@@ -82,11 +81,13 @@ audit:
   script:
     - pacman -Syu --noconfirm --needed rust
     - cargo install cargo-audit --locked
-    # The users advisories below arrive only transitively via the pam
-    # crate's client feature (our direct use migrated to uzers); the
-    # unsound-read path is in users' passwd parsing, which pam's
-    # conversation-based authenticate does not exercise. Revisit if pam
-    # drops the users dependency.
+    # Standing exception, re-check on every pam update: the users
+    # advisories below arrive only transitively via the pam crate's
+    # client feature (our direct use migrated to uzers). The unsound
+    # read is in users' passwd parsing, which pam's conversation-based
+    # authenticate does not exercise — but this reasoning is unverified,
+    # so the ignores must be revisited whenever pam changes, and removed
+    # if pam drops the users dependency.
     - cargo audit --ignore RUSTSEC-2025-0040 --ignore RUSTSEC-2023-0059 --ignore RUSTSEC-2023-0040
 
 smoke:
