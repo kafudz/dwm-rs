@@ -299,29 +299,23 @@ fn try_grab_keyboard(conn: &RustConnection, root: Window) -> bool {
     .is_some_and(|r| r.status == GrabStatus::SUCCESS)
 }
 
-/// Try to acquire both grabs. On partial success (keyboard only) the
-/// keyboard grab is released again so a retry starts clean.
-fn try_grabs(conn: &RustConnection, root: Window) -> bool {
-    let keyboard = try_grab_keyboard(conn, root);
-    let pointer = keyboard
-        && conn
-            .grab_pointer(
-                false,
-                root,
-                EventMask::BUTTON_PRESS | EventMask::BUTTON_MOTION,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-                root,
-                x11rb::NONE,
-                x11rb::CURRENT_TIME,
-            )
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .is_some_and(|r| r.status == GrabStatus::SUCCESS);
-    if !pointer && keyboard {
-        let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
-    }
-    pointer
+/// Try to acquire the pointer grab (assumes the keyboard grab is held;
+/// on failure the keyboard grab is kept — releasing it would reopen the
+/// keystroke-leak window this ordering exists to close).
+fn try_grab_pointer(conn: &RustConnection, root: Window) -> bool {
+    conn.grab_pointer(
+        false,
+        root,
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_MOTION,
+        GrabMode::ASYNC,
+        GrabMode::ASYNC,
+        root,
+        x11rb::NONE,
+        x11rb::CURRENT_TIME,
+    )
+    .ok()
+    .and_then(|c| c.reply().ok())
+    .is_some_and(|r| r.status == GrabStatus::SUCCESS)
 }
 
 pub fn run() -> Result<()> {
@@ -385,14 +379,13 @@ pub fn run() -> Result<()> {
         root,
         &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
     )?;
-    conn.map_window(window)?;
-    conn.flush()?;
 
-    // Keyboard first, before the window is shown: retry briefly (another
-    // client, e.g. the system popup, may still be releasing its grab) so
-    // no keystroke can leak to the app underneath the cover. The solid
-    // window is already mapped by now; until the pointer grab also
-    // succeeds, no password input is accepted.
+    // Keyboard grab FIRST, before mapping: retry briefly (another
+    // client, e.g. the system popup, may still be releasing its grab)
+    // so no keystroke can reach the app underneath while grabs are
+    // pending. The window is mapped only once the keyboard is ours;
+    // until the pointer grab also succeeds, no password input is
+    // accepted, and a held keyboard grab is never released for a retry.
     let mut keyboard_grabbed = false;
     for _ in 0..GRAB_ATTEMPTS {
         if try_grab_keyboard(&conn, root) {
@@ -401,13 +394,10 @@ pub fn run() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    // try_grabs re-acquires the keyboard grab (idempotent for the owner)
-    // and adds the pointer grab; release a partial keyboard-only grab so
-    // retries below start clean.
-    let mut grabbed = try_grabs(&conn, root);
-    if !grabbed && keyboard_grabbed {
-        let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
-    }
+    conn.map_window(window)?;
+    conn.flush()?;
+
+    let mut grabbed = keyboard_grabbed && try_grab_pointer(&conn, root);
     if !grabbed {
         // Fail closed: keep the covering window mapped and keep retrying
         // in the background instead of exiting to an unlocked desktop.
@@ -611,7 +601,7 @@ pub fn run() -> Result<()> {
                 // Idle wake-up once a second: retry pending grabs, clear
                 // any rejected-input flash, and repaint when the minute
                 // flips so the clock stays live without busy polling.
-                if !grabbed && try_grabs(&conn, root) {
+                if !grabbed && try_grab_keyboard(&conn, root) && try_grab_pointer(&conn, root) {
                     grabbed = true;
                 }
                 wait_for_x_input(&conn, Duration::from_secs(1)).ok();
