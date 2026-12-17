@@ -243,7 +243,7 @@ impl Wm {
         for win in [root, wm_check] {
             atoms.set_window(conn, win, atoms.net_supporting_wm_check, &[wm_check])?;
         }
-        atoms.set_utf8(conn, wm_check, atoms.net_wm_name, "dwm-rs")?;
+        atoms.set_utf8(conn, wm_check, atoms.net_wm_name, "rwm")?;
         Ok(())
     }
 

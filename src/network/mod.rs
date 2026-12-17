@@ -5,7 +5,7 @@
 //! NetworkManager restarts), so the bar never calls it from the event loop:
 //! the clock/network ticker thread polls it and publishes the label on the
 //! root window. Each textual status label opens the same popup as its former
-//! icon, a short-lived child like the menu and the calendar: `dwm-rs --network`
+//! icon, a short-lived child like the menu and the calendar: `rwm --network`
 //! (status, Wi-Fi, connection editor, Bluetooth), `--volume` and `--system`
 //! (brightness, battery and the power and session buttons).
 
@@ -46,8 +46,8 @@ use crate::menu::{
 use crate::present;
 use crate::util::{wait_for_x_input, Rect};
 
-const NET_WM_CLASS: &[u8] = b"dwm-rs-network\0dwm-rs-network\0";
-const NET_TITLE: &[u8] = b"dwm-rs network";
+const NET_WM_CLASS: &[u8] = b"rwm-network\0rwm-network\0";
+const NET_TITLE: &[u8] = b"rwm network";
 
 const XK_ESCAPE: u32 = 0xff1b;
 const ASCII_Q: u32 = 0x0071;
@@ -588,7 +588,7 @@ fn native_lock_exe() -> std::path::PathBuf {
 
 fn run_power(action: Power) -> Result<()> {
     if action == Power::Lock {
-        // Empty lock_cmd: the built-in locker (`dwm-rs --lock`). A named
+        // Empty lock_cmd: the built-in locker (`rwm --lock`). A named
         // program replaces it (e.g. "i3lock"). Stderr stays inherited so a
         // locker that fails to start (missing binary, broken shim) leaves
         // a visible trace in the session log instead of failing silently.
@@ -802,14 +802,14 @@ fn connect_with_password(ssid: &str, password: &[u8]) -> Result<()> {
 pub(crate) fn report_action_error(action: &str, error: anyhow::Error) {
     let message = error.to_string();
     match Command::new(DEFAULT_CONFIG.notify_cmd)
-        .args(["-a", "dwm-rs", action, message.as_str()])
+        .args(["-a", "rwm", action, message.as_str()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
     {
         Ok(child) => reap_in_background(child),
-        Err(_) => eprintln!("dwm-rs: {action}: {message}"),
+        Err(_) => eprintln!("rwm: {action}: {message}"),
     }
 }
 

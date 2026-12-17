@@ -1,4 +1,4 @@
-# dwm-rs
+# rwm
 
 A dynamic window manager for X11 written in safe Rust (`x11rb`, `fontdue`),
 with a built-in tear-free compositor, status bar and application launcher.
@@ -7,7 +7,7 @@ Our own code contains no `unsafe`; the only C library linked is libpam
 
 ## Platform
 
-Linux only. dwm-rs uses `pidfd_open` (kernel ≥ 5.3) via `rustix` for
+Linux only. rwm uses `pidfd_open` (kernel ≥ 5.3) via `rustix` for
 child reaping and scans `/proc` to adopt inherited children, and speaks
 X11 directly, so it needs a running X server (Xorg or compatible) — no
 Wayland. CI and the PKGBUILD are Arch-oriented, but the crate builds on
@@ -22,9 +22,9 @@ cargo build --release
 Building also needs `clang` and the PAM headers (`libpam`) for the
 locker's PAM bindings — on Arch: `sudo pacman -S clang pam`.
 
-Run it from `~/.xinitrc` with `exec dwm-rs`. The display-manager session
-(`contrib/dwm-rs-session`, installed as `dwm-rs-session` by the PKGBUILD)
-runs `~/.xinitrc` when present and falls back to starting `dwm-rs` directly.
+Run it from `~/.xinitrc` with `exec rwm`. The display-manager session
+(`contrib/rwm-session`, installed as `rwm-session` by the PKGBUILD)
+runs `~/.xinitrc` when present and falls back to starting `rwm` directly.
 
 ## Runtime dependencies
 
@@ -45,7 +45,7 @@ running. Program names are `Config` fields in `src/config.rs` (`nmcli_cmd`,
 - `pactl` (PipeWire/PulseAudio) — volume display and keys
 - `brightnessctl` — brightness keys and the system popup
 - `bluetoothctl` + `rfkill` (BlueZ) — Bluetooth status and controls
-- screen lock is built in (`dwm-rs --lock`, PAM-verified; set `lock_cmd`
+- screen lock is built in (`rwm --lock`, PAM-verified; set `lock_cmd`
   in `src/config.rs` to use an external locker such as `i3lock` instead);
   `loginctl`/`systemctl` (systemd) — power actions;
   `notify-send` (libnotify) — notifications

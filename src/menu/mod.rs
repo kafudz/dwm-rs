@@ -41,8 +41,8 @@ use crate::keys::{KeyMap, MenuMode, CLEANMASK, CONTROL, MOD4, SHIFT};
 use crate::present;
 use crate::util::Rect;
 
-const MENU_WM_CLASS: &[u8] = b"dwm-rs-menu\0dwm-rs-menu\0";
-const MENU_TITLE: &[u8] = b"dwm-rs menu";
+const MENU_WM_CLASS: &[u8] = b"rwm-menu\0rwm-menu\0";
+const MENU_TITLE: &[u8] = b"rwm menu";
 
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_TAB: u32 = 0xff09;

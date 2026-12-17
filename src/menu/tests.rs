@@ -96,7 +96,7 @@ fn parses_working_directory() {
 
 #[test]
 fn loader_recurses_and_dedups_by_desktop_id() {
-    let base = std::env::temp_dir().join(format!("dwm-rs-menu-test-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("rwm-menu-test-{}", std::process::id()));
     let top = base.join("applications");
     let sub = top.join("sub");
     std::fs::create_dir_all(&sub).unwrap();

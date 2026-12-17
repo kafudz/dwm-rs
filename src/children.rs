@@ -1,4 +1,4 @@
-//! Centralized, low-overhead reaping for child processes owned by dwm-rs.
+//! Centralized, low-overhead reaping for child processes owned by rwm.
 //!
 //! Fire-and-forget children are registered with one process-wide worker. On
 //! kernels with `pidfd_open`, the worker sleeps in `poll(2)` until a registered
@@ -159,7 +159,7 @@ fn reaper_client() -> io::Result<ReaperClient> {
     let (sender, receiver) = mpsc::channel();
     let worker_wake = Arc::clone(&wake);
     thread::Builder::new()
-        .name("dwm-rs-child-reaper".into())
+        .name("rwm-child-reaper".into())
         .stack_size(REAPER_STACK)
         .spawn(move || reaper_loop(receiver, worker_wake))?;
 
@@ -281,7 +281,7 @@ fn fallback_wait(child: Child) {
     let shared = Arc::new(Mutex::new(Some(child)));
     let worker_shared = Arc::clone(&shared);
     match thread::Builder::new()
-        .name("dwm-rs-child-reaper-fallback".into())
+        .name("rwm-child-reaper-fallback".into())
         .stack_size(REAPER_STACK)
         .spawn(move || {
             if let Some(mut child) = worker_shared

@@ -1,4 +1,4 @@
-//! dwm-rs is a dynamic window manager for X11 written in safe Rust.
+//! rwm is a dynamic window manager for X11 written in safe Rust.
 //!
 //! The X11 protocol layer is provided by `x11rb`; our own code contains no
 //! `unsafe` at all (the only C library linked is libpam, via the `pam`

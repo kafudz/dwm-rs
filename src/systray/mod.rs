@@ -208,7 +208,7 @@ pub struct Systray {
     /// Last geometry/icon set applied to X, so refresh after a layout or tag
     /// change does not generate another Configure/MapNotify storm.
     applied: Option<AppliedLayout>,
-    /// Icon windows last written to the `_DWM_RS_TRAY_ICONS` root property.
+    /// Icon windows last written to the `_RWM_TRAY_ICONS` root property.
     published_icons: Vec<Window>,
 }
 
@@ -399,7 +399,7 @@ impl Systray {
         // _XEMBED_INFO when their host window dies, which would hide them
         // from the property scan below), then any remaining root children
         // still carrying _XEMBED_INFO.
-        for icon in atoms.get_u32(conn, root, atoms.dwm_rs_tray_icons) {
+        for icon in atoms.get_u32(conn, root, atoms.rwm_tray_icons) {
             if icon != window {
                 if let Err(err) = tray.handle_dock_request(conn, atoms, icon, root, config) {
                     tracing::debug!(window = icon, %err, "could not re-adopt saved tray icon");
@@ -864,7 +864,7 @@ impl Systray {
         Ok(())
     }
 
-    /// Record the docked icon windows on the root (`_DWM_RS_TRAY_ICONS`) so
+    /// Record the docked icon windows on the root (`_RWM_TRAY_ICONS`) so
     /// a restarted WM can re-adopt them even if their apps clear
     /// `_XEMBED_INFO` when this tray window dies. Writes only on change.
     pub fn publish_icon_list(
@@ -875,7 +875,7 @@ impl Systray {
     ) -> Result<()> {
         let ids: Vec<Window> = self.icons.iter().map(|i| i.window).collect();
         if ids != self.published_icons {
-            atoms.set_u32_as(conn, root, atoms.dwm_rs_tray_icons, atoms.cardinal, &ids)?;
+            atoms.set_u32_as(conn, root, atoms.rwm_tray_icons, atoms.cardinal, &ids)?;
             self.published_icons = ids;
         }
         Ok(())

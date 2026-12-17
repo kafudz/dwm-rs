@@ -69,7 +69,7 @@ impl Wm {
 
     /// Re-dock tray icons that ended up orphaned on the root window (their
     /// tray host died or was recreated and the app did not re-embed).
-    /// Candidates are windows recorded in `_DWM_RS_TRAY_ICONS` or still
+    /// Candidates are windows recorded in `_RWM_TRAY_ICONS` or still
     /// carrying `_XEMBED_INFO`, excluding managed clients and our own
     /// bar/check windows. Scans are throttled to one per 30 s and skipped
     /// entirely while every saved icon is already docked.
@@ -87,7 +87,7 @@ impl Wm {
         }
         let saved = self
             .atoms
-            .get_u32(&self.conn, self.root, self.atoms.dwm_rs_tray_icons);
+            .get_u32(&self.conn, self.root, self.atoms.rwm_tray_icons);
         let missing_saved = saved.iter().any(|id| !tray.is_icon(*id));
         if !missing_saved && !tray.icons.is_empty() {
             return;

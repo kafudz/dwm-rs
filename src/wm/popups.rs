@@ -73,7 +73,7 @@ impl Wm {
         self.spawn_status_popup(PopupKind::Network, "--network", StatusIcon::Bluetooth);
     }
 
-    /// Start `dwm-rs <flag> --geometry <work area> [--bottom]` as a child.
+    /// Start `rwm <flag> --geometry <work area> [--bottom]` as a child.
     pub(crate) fn spawn_popup(
         &mut self,
         kind: PopupKind,

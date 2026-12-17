@@ -1,12 +1,12 @@
 [package]
-name = "dwm-rs"
+name = "rwm"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
 description = "A dynamic window manager for X11 written in safe Rust (no unsafe in our code) with a built-in compositor; links libpam for the screen locker"
 readme = "README.md"
-repository = "https://github.com/kafudz/dwm-rs"
+repository = "https://github.com/kafudz/rwm"
 
 [dependencies]
 anyhow = "1"

@@ -1,9 +1,9 @@
-//! Native screen locker: `dwm-rs --lock`, spawned by the system popup's
+//! Native screen locker: `rwm --lock`, spawned by the system popup's
 //! Lock action (or by hand). A fullscreen override-redirect window is
 //! mapped immediately (covering the desktop), then keyboard and pointer
 //! grabs are acquired with retries; password input is accepted only once
 //! both grabs succeed. Verification goes through PAM (dedicated
-//! `dwm-rs` service when installed, otherwise `login`). No external
+//! `rwm` service when installed, otherwise `login`). No external
 //! locker is involved unless `Config::lock_cmd` names one.
 //!
 //! Safety properties, mirroring slock: input goes nowhere else while
@@ -41,8 +41,8 @@ const INVALID_COLOR: u32 = 0x00d0_5050;
 const GRAB_ATTEMPTS: u32 = 50;
 
 /// Dedicated PAM service for the locker, used when
-/// `/etc/pam.d/dwm-rs` exists (see `pam_verify`).
-const PAM_SERVICE_DEDICATED: &str = "dwm-rs";
+/// `/etc/pam.d/rwm` exists (see `pam_verify`).
+const PAM_SERVICE_DEDICATED: &str = "rwm";
 /// Fallback PAM service when no dedicated service file is installed.
 const PAM_SERVICE_FALLBACK: &str = "login";
 
@@ -110,7 +110,7 @@ fn pam_authenticate(service: &str, user: &str, password: &str) -> Option<bool> {
     Some(client.authenticate().is_ok())
 }
 
-/// Which PAM service is primary: the dedicated `dwm-rs` service when
+/// Which PAM service is primary: the dedicated `rwm` service when
 /// its service file is installed, otherwise `login` (never the implicit
 /// `other` stack, which is deny-by-default on some systems and could be
 /// permissive on others — fail closed either way).
@@ -126,7 +126,7 @@ fn pam_primary_service(dedicated_exists: bool) -> &'static str {
 /// attempt: trying a second would double both the failure delay and
 /// the `pam_faillock` strike count.
 fn pam_verify(user: &str, password: &str) -> bool {
-    let dedicated = std::path::Path::new("/etc/pam.d/dwm-rs").exists();
+    let dedicated = std::path::Path::new("/etc/pam.d/rwm").exists();
     let primary = pam_primary_service(dedicated);
     match pam_authenticate(primary, user, password) {
         Some(ok) => ok,
@@ -878,6 +878,6 @@ mod tests {
         if user.is_empty() {
             return;
         }
-        assert!(!pam_verify(&user, "dwm-rs-locker-selftest-wrong-password"));
+        assert!(!pam_verify(&user, "rwm-locker-selftest-wrong-password"));
     }
 }

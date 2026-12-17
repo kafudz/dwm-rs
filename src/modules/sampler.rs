@@ -265,7 +265,7 @@ pub(super) fn run_script(argv: &[&str], timeout_ms: u64) -> Option<String> {
     // pipe. Bound retained output to 4 KiB regardless of what it prints.
     let stdout = child.stdout.take()?;
     let reader = thread::Builder::new()
-        .name("dwm-rs-module-output".into())
+        .name("rwm-module-output".into())
         .spawn(move || {
             let mut stdout = stdout;
             // Continue draining after the display limit. Stopping at 4 KiB

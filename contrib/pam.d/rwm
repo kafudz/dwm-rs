@@ -1,7 +1,7 @@
 #%PAM-1.0
-# dwm-rs screen locker: same authentication stack as a local login
+# rwm screen locker: same authentication stack as a local login
 # (pam_unix with faillock throttling on Arch). Installed to
-# /etc/pam.d/dwm-rs by the PKGBUILD; without it the locker falls back
+# /etc/pam.d/rwm by the PKGBUILD; without it the locker falls back
 # to the `login` service.
 auth    include     system-auth
 account include     system-auth

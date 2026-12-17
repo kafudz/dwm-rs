@@ -500,7 +500,7 @@ pub fn spawn_ticker(
     utf8_string: u32,
 ) -> std::io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
-        .name("dwm-rs-clock-ticker".into())
+        .name("rwm-clock-ticker".into())
         .spawn(move || {
             let Ok((conn, _)) = RustConnection::connect(None) else {
                 return;
@@ -511,7 +511,7 @@ pub fn spawn_ticker(
             // heartbeat and therefore makes the bar clock visibly stutter.
             let (status_tx, status_rx) = mpsc::channel();
             let _status_worker = match thread::Builder::new()
-                .name("dwm-rs-status-poller".into())
+                .name("rwm-status-poller".into())
                 .spawn(move || loop {
                     if status_tx.send(status_text()).is_err() {
                         break;
@@ -531,7 +531,7 @@ pub fn spawn_ticker(
             let (module_tx, module_rx) = mpsc::sync_channel(1);
             let _module_worker = if crate::modules::has_enabled_modules() {
                 match thread::Builder::new()
-                    .name("dwm-rs-module-poller".into())
+                    .name("rwm-module-poller".into())
                     .spawn(move || {
                         let mut sampler = crate::modules::Sampler::default();
                         loop {

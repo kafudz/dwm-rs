@@ -551,7 +551,7 @@ fn network_counter_reader_can_sample_procfs() {
     let (rx, tx) =
         network_counters(None).expect("Linux procfs network counters should be readable");
     assert!(rx > 0 || tx > 0 || network_counters(Some("lo")).is_none());
-    assert!(network_counters(Some("dwm-rs-no-such-interface")).is_none());
+    assert!(network_counters(Some("rwm-no-such-interface")).is_none());
 }
 
 #[test]

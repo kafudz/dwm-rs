@@ -1,11 +1,11 @@
 #!/bin/sh
-# Headless smoke test: boot dwm-rs on a private Xvfb display, exercise the
+# Headless smoke test: boot rwm on a private Xvfb display, exercise the
 # bar, menu, calendar and workspace cycling, spawn a client if xterm is
 # available, then quit cleanly. Skips (exit 0) when Xvfb/xdotool or the
 # binary are unavailable so minimal images stay green.
 set -u
 
-BIN=${1:-./target/release/dwm-rs}
+BIN=${1:-./target/release/rwm}
 # Optional second argument: the tray-dock test client (examples/tray-client).
 TRAY_CLIENT=${2:-}
 if ! command -v Xvfb >/dev/null 2>&1; then
@@ -68,16 +68,16 @@ fi
 # Menu opens on Mod+P and closes on Escape.
 xdotool key --clearmodifiers alt+p
 sleep 2
-[ -n "$(win 'dwm-rs menu')" ] || fail "menu did not open"
+[ -n "$(win 'rwm menu')" ] || fail "menu did not open"
 xdotool key Escape
 sleep 1
-[ -z "$(win 'dwm-rs menu')" ] || fail "menu did not close"
+[ -z "$(win 'rwm menu')" ] || fail "menu did not close"
 
 # Calendar opens on clock click (centre of the bar) and closes on Escape.
 xdotool mousemove --sync 640 18
 xdotool click 1
 sleep 3
-[ -n "$(win 'dwm-rs calendar')" ] || fail "calendar did not open"
+[ -n "$(win 'rwm calendar')" ] || fail "calendar did not open"
 xdotool key Escape
 sleep 1
 

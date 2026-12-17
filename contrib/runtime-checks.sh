@@ -1,23 +1,23 @@
 #!/bin/sh
-# Manual runtime checks for dwm-rs on a live X session (run from a terminal
+# Manual runtime checks for rwm on a live X session (run from a terminal
 # inside it). Nothing here is destructive; it reports PASS/FAIL per check.
-# Needs: xdotool, xrandr, journalctl (or set DWM_RS_LOG to a log file).
+# Needs: xdotool, xrandr, journalctl (or set RWM_LOG to a log file).
 set -u
 fail=0
 pass() { printf 'PASS  %s\n' "$1"; }
 bad()  { printf 'FAIL  %s\n' "$1"; fail=1; }
-log() { if [ -n "${DWM_RS_LOG:-}" ]; then cat "$DWM_RS_LOG"; else journalctl --user -b --no-pager 2>/dev/null; fi; }
+log() { if [ -n "${RWM_LOG:-}" ]; then cat "$RWM_LOG"; else journalctl --user -b --no-pager 2>/dev/null; fi; }
 
-pid=$(pgrep -x dwm-rs | head -n1)
-[ -n "$pid" ] && pass "dwm-rs running (pid $pid)" || { bad "dwm-rs not running"; exit 1; }
+pid=$(pgrep -x rwm | head -n1)
+[ -n "$pid" ] && pass "rwm running (pid $pid)" || { bad "rwm not running"; exit 1; }
 
-# 1. zombie cleanup: no defunct direct children of dwm-rs after launching and
+# 1. zombie cleanup: no defunct direct children of rwm after launching and
 #    closing a few short-lived programs.
 for _ in 1 2 3 4 5; do (setsid true >/dev/null 2>&1 &) ; done
 sh -c 'exit 0' & wait
 sleep 1
 z=$(ps -o stat= --ppid "$pid" | grep -c '^Z')
-[ "$z" -eq 0 ] && pass "no zombie children of dwm-rs" || bad "$z zombie children of dwm-rs"
+[ "$z" -eq 0 ] && pass "no zombie children of rwm" || bad "$z zombie children of rwm"
 
 # 2. resize: drag-resize the active window with the keyboard-free xdotool path
 #    and confirm the compositor did not disable itself.

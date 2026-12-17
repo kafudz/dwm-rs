@@ -41,7 +41,7 @@ use crate::network::{status_label_foreground, status_label_kind, StatusIcon};
 use crate::present;
 
 /// `WM_CLASS` advertised by every bar window.
-pub const BAR_WM_CLASS: &[u8] = b"dwm-rs\0dwm-rs\0";
+pub const BAR_WM_CLASS: &[u8] = b"rwm\0rwm\0";
 /// `STATUSGAP` from `dwm.c`.
 pub const STATUS_GAP: u32 = 7;
 /// Horizontal gap between independently rendered status modules.

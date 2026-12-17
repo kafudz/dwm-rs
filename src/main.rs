@@ -3,7 +3,7 @@
 use std::env;
 
 use anyhow::Result;
-use dwm_rs::{calendar, children, config::DEFAULT_CONFIG, menu, network, wm::Wm};
+use rwm::{calendar, children, config::DEFAULT_CONFIG, menu, network, wm::Wm};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<()> {
@@ -15,18 +15,18 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("dwm_rs=warn")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("rwm=warn")),
         )
         .init();
 
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
-        println!("dwm-rs {}", env!("CARGO_PKG_VERSION"));
+        println!("rwm {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     // The system popup's Lock action spawns this same executable as the
     // native screen locker.
     if args.first().map(String::as_str) == Some("--lock") {
-        return dwm_rs::locker::run();
+        return rwm::locker::run();
     }
 
     // The WM launches this same executable as a short-lived menu child. It
@@ -44,7 +44,7 @@ fn main() -> Result<()> {
         return network::run(mode, invocation);
     }
     if !args.is_empty() {
-        eprintln!("ignoring unknown dwm-rs arguments: {}", args.join(" "));
+        eprintln!("ignoring unknown rwm arguments: {}", args.join(" "));
     }
 
     // Start the shared pidfd-based reaper and register direct children left

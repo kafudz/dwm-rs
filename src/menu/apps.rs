@@ -70,7 +70,7 @@ impl DesktopApp {
             .spawn()
         {
             Ok(child) => crate::network::reap_in_background(child),
-            Err(error) => eprintln!("dwm-rs: could not launch {:?}: {error}", self.name),
+            Err(error) => eprintln!("rwm: could not launch {:?}: {error}", self.name),
         }
     }
 }

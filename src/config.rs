@@ -94,7 +94,7 @@ pub struct Config {
     pub bluetooth_cmd: &'static str,
     pub rfkill_cmd: &'static str,
     /// Screen locker program for the system popup's Lock action. Empty (the
-    /// default) means the built-in dwm-rs locker (`dwm-rs --lock`, PAM
+    /// default) means the built-in rwm locker (`rwm --lock`, PAM
     /// verified) — set a program name such as `"i3lock"` to use an
     /// external locker instead.
     pub lock_cmd: &'static str,
@@ -482,7 +482,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     bluetooth_cmd: "bluetoothctl",
     rfkill_cmd: "rfkill",
     lock_cmd: "",
-    lock_wallpaper: "~/.config/dwm-rs/locker.png",
+    lock_wallpaper: "~/.config/rwm/locker.png",
     loginctl_cmd: "loginctl",
     systemctl_cmd: "systemctl",
     notify_cmd: "notify-send",

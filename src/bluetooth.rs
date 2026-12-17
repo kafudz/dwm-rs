@@ -276,7 +276,7 @@ pub fn read_state() -> Option<BtState> {
             let tasks = Arc::clone(&tasks);
             let tx = tx.clone();
             let worker = thread::Builder::new()
-                .name(format!("dwm-rs-bt-info-{worker_index}"))
+                .name(format!("rwm-bt-info-{worker_index}"))
                 .spawn_scoped(scope, move || loop {
                     let task = tasks
                         .lock()

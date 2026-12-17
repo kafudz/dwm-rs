@@ -37,7 +37,7 @@ pub(crate) fn relay_click_to_wm(conn: &RustConnection, window: Window, press: &B
         return;
     };
     let Some(atom) = conn
-        .intern_atom(false, b"_DWM_RS_POPUP_CLICK")
+        .intern_atom(false, b"_RWM_POPUP_CLICK")
         .ok()
         .and_then(|cookie| cookie.reply().ok())
         .map(|reply| reply.atom)
@@ -178,11 +178,11 @@ impl<'a> PopupSession<'a> {
 
 /// Make a popup process exit when the window manager that started it is gone
 /// (crash, kill, replaced by another WM). Without this a popup could outlive
-/// dwm-rs and sit on the screen of the next session.
+/// rwm and sit on the screen of the next session.
 pub(crate) fn exit_when_orphaned() {
     let parent = std::os::unix::process::parent_id();
     let result = std::thread::Builder::new()
-        .name("dwm-rs-popup-parent-watch".into())
+        .name("rwm-popup-parent-watch".into())
         .stack_size(128 * 1024)
         .spawn(move || watch_parent_exit(parent));
     if let Err(error) = result {
@@ -244,8 +244,8 @@ fn watch_parent_exit(parent: u32) {
 
 /// Closes a popup when the user switches workspace.
 ///
-/// dwm-rs publishes the tag set shown on every monitor in
-/// `_DWM_RS_SELECTED_TAGS` on the root window. The popup watches it itself, so
+/// rwm publishes the tag set shown on every monitor in
+/// `_RWM_SELECTED_TAGS` on the root window. The popup watches it itself, so
 /// it goes away on a workspace change even if the window manager could not
 /// stop it.
 pub(crate) struct WorkspaceWatch {
@@ -257,7 +257,7 @@ pub(crate) struct WorkspaceWatch {
 impl WorkspaceWatch {
     pub(crate) fn new(conn: &RustConnection, root: Window) -> Option<Self> {
         let atom = conn
-            .intern_atom(false, b"_DWM_RS_SELECTED_TAGS")
+            .intern_atom(false, b"_RWM_SELECTED_TAGS")
             .ok()?
             .reply()
             .ok()?

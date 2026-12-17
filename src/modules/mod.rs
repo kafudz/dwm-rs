@@ -29,7 +29,7 @@ pub enum Alignment {
     Right,
 }
 
-/// Built-in module presets. Select one with `DWM_RS_BAR_PROFILE` at startup:
+/// Built-in module presets. Select one with `RWM_BAR_PROFILE` at startup:
 /// `compact`, `balanced` (default), or `dashboard`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarProfile {
@@ -64,7 +64,7 @@ static ACTIVE_PROFILE: OnceLock<BarProfile> = OnceLock::new();
 /// fall back to the balanced preset.
 pub fn active_profile() -> BarProfile {
     *ACTIVE_PROFILE.get_or_init(|| {
-        std::env::var("DWM_RS_BAR_PROFILE")
+        std::env::var("RWM_BAR_PROFILE")
             .ok()
             .and_then(|value| BarProfile::parse(&value))
             .unwrap_or(BarProfile::Balanced)

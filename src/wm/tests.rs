@@ -171,12 +171,12 @@ fn next_layout_cycles_every_configured_layout() {
 #[test]
 fn restart_path_ignores_deleted_suffix() {
     assert_eq!(
-        strip_deleted_suffix(PathBuf::from("/usr/bin/dwm-rs (deleted)")),
-        PathBuf::from("/usr/bin/dwm-rs")
+        strip_deleted_suffix(PathBuf::from("/usr/bin/rwm (deleted)")),
+        PathBuf::from("/usr/bin/rwm")
     );
     assert_eq!(
-        strip_deleted_suffix(PathBuf::from("/usr/bin/dwm-rs")),
-        PathBuf::from("/usr/bin/dwm-rs")
+        strip_deleted_suffix(PathBuf::from("/usr/bin/rwm")),
+        PathBuf::from("/usr/bin/rwm")
     );
 }
 

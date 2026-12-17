@@ -65,7 +65,7 @@ pub struct Atoms {
     /// Root property listing docked tray icon windows, so a restarted WM
     /// can re-adopt icons whose apps clear `_XEMBED_INFO` when their tray
     /// host window dies.
-    pub dwm_rs_tray_icons: Atom,
+    pub rwm_tray_icons: Atom,
 }
 
 impl Atoms {
@@ -86,7 +86,7 @@ impl Atoms {
             net_client_list_stacking: intern(conn, b"_NET_CLIENT_LIST_STACKING")?,
             net_active_window: intern(conn, b"_NET_ACTIVE_WINDOW")?,
             net_current_desktop: intern(conn, b"_NET_CURRENT_DESKTOP")?,
-            dwm_selected_tags: intern(conn, b"_DWM_RS_SELECTED_TAGS")?,
+            dwm_selected_tags: intern(conn, b"_RWM_SELECTED_TAGS")?,
             net_number_of_desktops: intern(conn, b"_NET_NUMBER_OF_DESKTOPS")?,
             net_desktop_names: intern(conn, b"_NET_DESKTOP_NAMES")?,
             net_workarea: intern(conn, b"_NET_WORKAREA")?,
@@ -107,16 +107,16 @@ impl Atoms {
             manager: intern(conn, b"MANAGER")?,
             xembed: intern(conn, b"_XEMBED")?,
             xembed_info: intern(conn, b"_XEMBED_INFO")?,
-            popup_click: intern(conn, b"_DWM_RS_POPUP_CLICK")?,
+            popup_click: intern(conn, b"_RWM_POPUP_CLICK")?,
             utf8_string: intern(conn, b"UTF8_STRING")?,
             cardinal: AtomEnum::CARDINAL.into(),
             window: AtomEnum::WINDOW.into(),
             atom: AtomEnum::ATOM.into(),
             string: AtomEnum::STRING.into(),
-            clock_tick: intern(conn, b"_DWM_RS_CLOCK_TICK")?,
-            network_status: intern(conn, b"_DWM_RS_NETWORK")?,
-            system_status: intern(conn, b"_DWM_RS_SYSTEM_STATUS")?,
-            dwm_rs_tray_icons: intern(conn, b"_DWM_RS_TRAY_ICONS")?,
+            clock_tick: intern(conn, b"_RWM_CLOCK_TICK")?,
+            network_status: intern(conn, b"_RWM_NETWORK")?,
+            system_status: intern(conn, b"_RWM_SYSTEM_STATUS")?,
+            rwm_tray_icons: intern(conn, b"_RWM_TRAY_ICONS")?,
         })
     }
 

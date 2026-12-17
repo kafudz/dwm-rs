@@ -95,7 +95,7 @@ jobs:
       - run: useradd -m lockertest && printf 'lockertest:correct horse battery staple\n' | chpasswd
       - run: cargo build --locked --release
       - run: cargo build --example tray-client
-      - run: DWMR_SMOKE_LOCK_USER=lockertest DWMR_SMOKE_LOCK_PASSWORD='correct horse battery staple' ./contrib/smoke-test.sh ./target/release/dwm-rs ./target/debug/examples/tray-client
+      - run: DWMR_SMOKE_LOCK_USER=lockertest DWMR_SMOKE_LOCK_PASSWORD='correct horse battery staple' ./contrib/smoke-test.sh ./target/release/rwm ./target/debug/examples/tray-client
       - if: always()
         run: userdel -r lockertest || true
 

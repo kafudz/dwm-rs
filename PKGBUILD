@@ -1,11 +1,11 @@
 # Maintainer: koi (GitHub: kafudz)
-_pkgname=dwm-rs
+_pkgname=rwm
 pkgname=$_pkgname-git
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Dynamic window manager for X11 with a built-in status bar and screen locker"
 arch=('x86_64' 'aarch64')
-url="https://github.com/kafudz/dwm-rs"
+url="https://github.com/kafudz/rwm"
 license=('MIT')
 
 # Pure Rust X11 protocol implementation (x11rb) means no libX11 runtime dependency.
@@ -34,7 +34,7 @@ conflicts=("$_pkgname")
 options=('!strip' '!lto' '!debug')
 
 # Override to build from a local clone (committed state only), e.g.:
-#   _repo=file:///home/koi/Github/dwm-rs makepkg -sri
+#   _repo=file:///home/koi/Github/rwm makepkg -sri
 _repo=${_repo:-$url.git}
 # VCS package: tracks main and regenerates pkgver from git history in
 # pkgver() below, so checksums are SKIP (a moving branch has no fixed hash).
@@ -89,7 +89,7 @@ package() {
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   
   # Display-manager session: the wrapper runs ~/.xinitrc when present
-  # (same setup as startx), otherwise dwm-rs directly.
+  # (same setup as startx), otherwise rwm directly.
   install -Dm755 contrib/$_pkgname-session "$pkgdir/usr/bin/$_pkgname-session"
   install -Dm644 contrib/$_pkgname.desktop "$pkgdir/usr/share/xsessions/$_pkgname.desktop"
 
@@ -97,4 +97,4 @@ package() {
   install -Dm644 contrib/pam.d/$_pkgname "$pkgdir/etc/pam.d/$_pkgname"
 }
 
-backup=('etc/pam.d/dwm-rs')
+backup=('etc/pam.d/rwm')

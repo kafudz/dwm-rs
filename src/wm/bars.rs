@@ -489,7 +489,7 @@ impl Wm {
         let net_wm_name = self
             .atoms
             .get_text_opt(&self.conn, self.root, self.atoms.net_wm_name);
-        // No built-in "dwm-rs <version>" label: with nothing set on the root
+        // No built-in "rwm <version>" label: with nothing set on the root
         // window the right-hand status area stays empty.
         let external = resolve_status_text(wm_name.as_deref(), net_wm_name.as_deref());
         let legacy_modules = if self.system_text.starts_with("@dwm-modules-v1\n") {

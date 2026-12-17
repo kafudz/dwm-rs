@@ -1,7 +1,7 @@
 //! Month-calendar popup opened by clicking the bar clock.
 //!
 //! Like the application menu, the popup is the same executable started as a
-//! short-lived child (`dwm-rs --calendar --geometry x,y,w,h [--bottom]`), so a
+//! short-lived child (`rwm --calendar --geometry x,y,w,h [--bottom]`), so a
 //! slow or crashing popup can never stall or take down the window manager.
 //! It is an override-redirect window that grabs the pointer: a click outside
 //! it, or Escape, closes it.
@@ -39,8 +39,8 @@ use crate::util::{wait_for_x_input, Rect};
 /// How often the idle calendar wakes to refresh its clock line.
 const CLOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-const CAL_WM_CLASS: &[u8] = b"dwm-rs-calendar\0dwm-rs-calendar\0";
-const CAL_TITLE: &[u8] = b"dwm-rs calendar";
+const CAL_WM_CLASS: &[u8] = b"rwm-calendar\0rwm-calendar\0";
+const CAL_TITLE: &[u8] = b"rwm calendar";
 
 const XK_ESCAPE: u32 = 0xff1b;
 const XK_HOME: u32 = 0xff50;

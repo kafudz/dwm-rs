@@ -116,7 +116,7 @@ impl Wm {
         }
     }
 
-    /// Re-select the workspaces recorded by the previous dwm-rs process.
+    /// Re-select the workspaces recorded by the previous rwm process.
     pub(crate) fn restore_selected_tags(&mut self, saved: &[u32]) {
         for (mon, &mask) in self.monitors.iter_mut().zip(saved) {
             let mask = mask & TAGMASK;
@@ -172,7 +172,7 @@ impl Wm {
         self.refresh();
         self.draw_all_bars();
         self.present_compositor();
-        Err(anyhow!("failed to restart dwm-rs: {err}"))
+        Err(anyhow!("failed to restart rwm: {err}"))
     }
 
     pub fn refresh(&mut self) {

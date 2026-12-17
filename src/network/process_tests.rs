@@ -85,13 +85,13 @@ fn bluetooth_device_battery_warning_uses_twenty_percent_threshold() {
 #[test]
 fn command_output_is_captured_without_a_reader_thread() {
     let output = output_with_timeout(
-        Command::new("sh").args(["-c", "printf 'dwm-rs'"]),
+        Command::new("sh").args(["-c", "printf 'rwm'"]),
         Duration::from_secs(2),
     )
     .expect("short command should complete");
 
     assert!(output.status.success());
-    assert_eq!(output.stdout.as_slice(), b"dwm-rs");
+    assert_eq!(output.stdout.as_slice(), b"rwm");
     assert!(output.stderr.is_empty());
 }
 
@@ -132,16 +132,16 @@ fn exited_helper_cannot_leave_a_descendant_holding_stdout_open() {
         .expect("system clock should be after epoch")
         .as_nanos();
     let pid_file = std::env::temp_dir().join(format!(
-        "dwm-rs-command-descendant-{}-{nonce}.pid",
+        "rwm-command-descendant-{}-{nonce}.pid",
         std::process::id()
     ));
     let mut command = Command::new("sh");
     command
         .args([
             "-c",
-            "sleep 30 & echo $! > \"$DWM_RS_TEST_CHILD_PID_FILE\"; exit 0",
+            "sleep 30 & echo $! > \"$RWM_TEST_CHILD_PID_FILE\"; exit 0",
         ])
-        .env("DWM_RS_TEST_CHILD_PID_FILE", &pid_file);
+        .env("RWM_TEST_CHILD_PID_FILE", &pid_file);
 
     let error = output_with_timeout(&mut command, Duration::from_secs(2))
         .expect_err("an inherited pipe should be closed after its grace period");

@@ -2,8 +2,8 @@ use super::*;
 use crate::clock::LAUNCHER_ICON;
 
 #[test]
-fn bar_class_matches_dwm_rs_name() {
-    assert_eq!(BAR_WM_CLASS, b"dwm-rs\0dwm-rs\0");
+fn bar_class_matches_rwm_name() {
+    assert_eq!(BAR_WM_CLASS, b"rwm\0rwm\0");
 }
 
 #[test]

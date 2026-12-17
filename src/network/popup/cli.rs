@@ -129,7 +129,7 @@ pub fn run(mode: PopupMode, invocation: CalendarInvocation) -> Result<()> {
     let data_thread = {
         let read_data = Arc::clone(&read_data);
         thread::Builder::new()
-            .name("dwm-rs-popup-data".into())
+            .name("rwm-popup-data".into())
             .spawn(move || read_data())
             .ok()
     };
