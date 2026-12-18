@@ -142,19 +142,28 @@ if [ -n "$TRAY_CLIENT" ] && [ -x "$TRAY_CLIENT" ]; then
 fi
 
 # Native locker: grabs input and shows its prompt, accepts typed input.
-# With DWMR_SMOKE_LOCK_USER/PASSWORD set (CI creates a throwaway user),
-# exercise a real unlock: type the known password, press Enter, and
-# require the locker process to exit. Without them, never submit:
-# a wrong password would burn a pam_faillock strike on machines where
-# this script runs against the developer's real account (CI containers
-# are disposable, laptops aren't). The PAM accept/reject path is also
-# covered by the opt-in unit tests in src/locker.rs.
-"$BIN" --lock >/tmp/smoke-lock.log 2>&1 &
+# With RWM_SMOKE_LOCK_USER/PASSWORD set (CI creates a throwaway user),
+# exercise a real unlock: the locker verifies the user it runs as, so
+# it must run as that user (runuser), never as root. Type the known
+# password, press Enter, and require the locker process to exit.
+# Without them, never submit: a wrong password would burn a
+# pam_faillock strike on machines where this script runs against the
+# developer's real account (CI containers are disposable, laptops
+# aren't). The PAM accept/reject path is also covered by the opt-in
+# unit tests in src/locker.rs.
+LOCK_USER=${RWM_SMOKE_LOCK_USER:-}
+LOCK_PASSWORD=${RWM_SMOKE_LOCK_PASSWORD:-}
+if [ -n "$LOCK_PASSWORD" ]; then
+    [ -n "$LOCK_USER" ] || fail "RWM_SMOKE_LOCK_USER must be set with RWM_SMOKE_LOCK_PASSWORD"
+    runuser -u "$LOCK_USER" -- env DISPLAY="$DISPLAY" "$BIN" --lock >/tmp/smoke-lock.log 2>&1 &
+else
+    "$BIN" --lock >/tmp/smoke-lock.log 2>&1 &
+fi
 LOCK_PID=$!
 sleep 2
 kill -0 "$LOCK_PID" 2>/dev/null || fail "native locker exited at startup (see /tmp/smoke-lock.log)"
-if [ -n "${DWMR_SMOKE_LOCK_PASSWORD:-}" ]; then
-    xdotool type --delay 50 "$DWMR_SMOKE_LOCK_PASSWORD"
+if [ -n "$LOCK_PASSWORD" ]; then
+    xdotool type --delay 50 "$LOCK_PASSWORD"
     sleep 0.5
     xdotool key Return
     sleep 4

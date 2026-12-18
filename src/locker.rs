@@ -394,10 +394,18 @@ pub fn run() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    conn.map_window(window)?;
-    conn.flush()?;
-
-    let mut grabbed = keyboard_grabbed && try_grab_pointer(&conn, root);
+    // Map only under a held keyboard grab. If even the retry loop could
+    // not take the keyboard, stay unmapped and keep retrying (in the
+    // idle loop below) rather than mapping an ungrabbed cover that
+    // would let keystrokes leak underneath; the desktop is no more
+    // exposed than before the locker started.
+    let mut mapped = false;
+    if keyboard_grabbed {
+        conn.map_window(window)?;
+        conn.flush()?;
+        mapped = true;
+    }
+    let mut grabbed = keyboard_grabbed && mapped && try_grab_pointer(&conn, root);
     if !grabbed {
         // Fail closed: keep the covering window mapped and keep retrying
         // in the background instead of exiting to an unlocked desktop.
@@ -601,8 +609,15 @@ pub fn run() -> Result<()> {
                 // Idle wake-up once a second: retry pending grabs, clear
                 // any rejected-input flash, and repaint when the minute
                 // flips so the clock stays live without busy polling.
-                if !grabbed && try_grab_keyboard(&conn, root) && try_grab_pointer(&conn, root) {
-                    grabbed = true;
+                if !grabbed && try_grab_keyboard(&conn, root) {
+                    if !mapped {
+                        conn.map_window(window).ok();
+                        conn.flush().ok();
+                        mapped = true;
+                    }
+                    if try_grab_pointer(&conn, root) {
+                        grabbed = true;
+                    }
                 }
                 wait_for_x_input(&conn, Duration::from_secs(1)).ok();
                 let cleared_flash = flash_border;
@@ -838,12 +853,12 @@ mod tests {
     #[test]
     fn pam_accepts_correct_password_when_provided() {
         // The successful-unlock path, opt-in like the rejection test:
-        // set DWMR_LOCKER_SELFTEST_USER/PASSWORD for a=(throwaway)
+        // set RWM_LOCKER_SELFTEST_USER/PASSWORD for a throwaway
         // account with a known password (CI creates one; see
-        // .gitlab-ci.yml). Skipped silently without them.
+        // .github/workflows/ci.yml). Skipped silently without them.
         let (Ok(user), Ok(password)) = (
-            std::env::var("DWMR_LOCKER_SELFTEST_USER"),
-            std::env::var("DWMR_LOCKER_SELFTEST_PASSWORD"),
+            std::env::var("RWM_LOCKER_SELFTEST_USER"),
+            std::env::var("RWM_LOCKER_SELFTEST_PASSWORD"),
         ) else {
             return;
         };
@@ -860,8 +875,8 @@ mod tests {
         // pam_faillock tally on the machine running the test, so running
         // this unguarded on a developer machine can lock the developer
         // out (deny zone is typically 3 strikes). Set
-        // DWMR_RUN_PAM_SELFTEST=1 to run it deliberately.
-        if std::env::var_os("DWMR_RUN_PAM_SELFTEST").is_none() {
+        // RWM_RUN_PAM_SELFTEST=1 to run it deliberately.
+        if std::env::var_os("RWM_RUN_PAM_SELFTEST").is_none() {
             return;
         }
         let user = current_username();

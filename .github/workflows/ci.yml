@@ -50,7 +50,7 @@ jobs:
       # is opt-in only, since failed attempts burn faillock strikes on
       # developer machines — containers are disposable, laptops aren't).
       - run: useradd -m lockertest && printf 'lockertest:correct horse battery staple\n' | chpasswd
-      - run: DWMR_LOCKER_SELFTEST_USER=lockertest DWMR_LOCKER_SELFTEST_PASSWORD='correct horse battery staple' cargo test --locked pam_accepts_correct_password
+      - run: RWM_LOCKER_SELFTEST_USER=lockertest RWM_LOCKER_SELFTEST_PASSWORD='correct horse battery staple' cargo test --locked pam_accepts_correct_password
       - if: always()
         run: userdel -r lockertest || true
 
@@ -95,7 +95,7 @@ jobs:
       - run: useradd -m lockertest && printf 'lockertest:correct horse battery staple\n' | chpasswd
       - run: cargo build --locked --release
       - run: cargo build --example tray-client
-      - run: DWMR_SMOKE_LOCK_USER=lockertest DWMR_SMOKE_LOCK_PASSWORD='correct horse battery staple' ./contrib/smoke-test.sh ./target/release/rwm ./target/debug/examples/tray-client
+      - run: RWM_SMOKE_LOCK_USER=lockertest RWM_SMOKE_LOCK_PASSWORD='correct horse battery staple' ./contrib/smoke-test.sh ./target/release/rwm ./target/debug/examples/tray-client
       - if: always()
         run: userdel -r lockertest || true
 
