@@ -1,12 +1,12 @@
 use super::*;
 
 #[test]
-fn terminal_desktop_entries_use_strust() {
+fn terminal_desktop_entries_use_vexterm() {
     let command = vec!["top".to_owned(), "-b".to_owned()];
     assert_eq!(
         terminal_argv(&command),
         vec![
-            "strust".to_owned(),
+            "vexterm".to_owned(),
             "-e".to_owned(),
             "top".to_owned(),
             "-b".to_owned()

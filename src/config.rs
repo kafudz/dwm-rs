@@ -33,7 +33,7 @@ const VOL_DOWN: &[&str] = &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"]
 const VOL_MUTE: &[&str] = &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"];
 const BRIGHTER: &[&str] = &["brightnessctl", "set", "10%+"];
 const DIMMER: &[&str] = &["brightnessctl", "set", "10%-"];
-pub const DEFAULT_TERMINAL: &str = "strust";
+pub const DEFAULT_TERMINAL: &str = "vexterm";
 /// Window title identifying the scratchpad terminal (see `Action::ToggleScratchpad`).
 pub const SCRATCHPAD_TITLE: &str = "scratchpad";
 const TERM: &[&str] = &[DEFAULT_TERMINAL];
@@ -674,8 +674,8 @@ mod tests {
     }
 
     #[test]
-    fn default_terminal_is_strust() {
-        assert_eq!(DEFAULT_TERMINAL, "strust");
+    fn default_terminal_is_vexterm() {
+        assert_eq!(DEFAULT_TERMINAL, "vexterm");
         assert_eq!(TERM, &[DEFAULT_TERMINAL][..]);
     }
 
