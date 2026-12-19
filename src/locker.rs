@@ -380,12 +380,25 @@ pub fn run() -> Result<()> {
         &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
     )?;
 
-    // Keyboard grab FIRST, before mapping: retry briefly (another
-    // client, e.g. the system popup, may still be releasing its grab)
-    // so no keystroke can reach the app underneath while grabs are
-    // pending. The window is mapped only once the keyboard is ours;
-    // until the pointer grab also succeeds, no password input is
-    // accepted, and a held keyboard grab is never released for a retry.
+    // Cover the desktop immediately, before any grab attempt that could
+    // take seconds. The pointer grab comes next (clicks cannot reach the
+    // desktop once it lands, and they were never going to unlock). The
+    // keyboard grab is then retried briefly (another client, e.g. the
+    // system popup, may still be releasing its grab): once acquired it
+    // is HELD across all later retries — never released — so no
+    // keystroke can leak to the app underneath after that point. Until
+    // both grabs succeed, no password input is accepted (KeyPress is
+    // gated on `grabbed` below).
+    //
+    // Residual window: between process start and the first successful
+    // keyboard grab, a keystroke typed by the user could still reach
+    // the focused app. X11 has no atomic "grab + map" primitive; this
+    // ordering (cover mapped, pointer grabbed, keyboard grabbed with
+    // retries, input inert until then) shrinks it to the grab latency
+    // instead of the full startup sequence.
+    conn.map_window(window)?;
+    conn.flush()?;
+    let _ = try_grab_pointer(&conn, root);
     let mut keyboard_grabbed = false;
     for _ in 0..GRAB_ATTEMPTS {
         if try_grab_keyboard(&conn, root) {
@@ -394,18 +407,7 @@ pub fn run() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    // Map only under a held keyboard grab. If even the retry loop could
-    // not take the keyboard, stay unmapped and keep retrying (in the
-    // idle loop below) rather than mapping an ungrabbed cover that
-    // would let keystrokes leak underneath; the desktop is no more
-    // exposed than before the locker started.
-    let mut mapped = false;
-    if keyboard_grabbed {
-        conn.map_window(window)?;
-        conn.flush()?;
-        mapped = true;
-    }
-    let mut grabbed = keyboard_grabbed && mapped && try_grab_pointer(&conn, root);
+    let mut grabbed = keyboard_grabbed && try_grab_pointer(&conn, root);
     if !grabbed {
         // Fail closed: keep the covering window mapped and keep retrying
         // in the background instead of exiting to an unlocked desktop.
@@ -609,13 +611,12 @@ pub fn run() -> Result<()> {
                 // Idle wake-up once a second: retry pending grabs, clear
                 // any rejected-input flash, and repaint when the minute
                 // flips so the clock stays live without busy polling.
-                if !grabbed && try_grab_keyboard(&conn, root) {
-                    if !mapped {
-                        conn.map_window(window).ok();
-                        conn.flush().ok();
-                        mapped = true;
-                    }
-                    if try_grab_pointer(&conn, root) {
+                if !grabbed {
+                    // Re-acquiring the keyboard grab is idempotent for
+                    // the current owner, and a held grab is never
+                    // released here — retrying can only add the missing
+                    // pointer grab.
+                    if try_grab_keyboard(&conn, root) && try_grab_pointer(&conn, root) {
                         grabbed = true;
                     }
                 }
